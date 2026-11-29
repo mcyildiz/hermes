@@ -69,6 +69,8 @@ class App final : public ViewApi {
   // ViewApi
   void zoom_fit() override;
   void zoom_to(const Rect& world) override;
+  void zoom_by(double factor) override;
+  bool zoom_back() override;
   bool set_layer(std::string_view name, int visible, int selectable, std::string* why) override;
   std::string layer_list() const override;
   bool select_cell(std::string_view name, bool zoom, std::string* why) override;
@@ -140,8 +142,14 @@ class App final : public ViewApi {
   Point screen_to_world(double sx, double sy) const;  ///< Framebuffer pixels.
   void zoom_at(double sx, double sy, double factor);
   void pan_px(double dx, double dy);
+  /// Marks the start of a continuous move for B / Backspace (back).
+  void remember_view();
   void select(Selection s, bool zoom = false);
-  void zoom_to_selection();
+  /// animate: a short ease (mouse/keys); scripts and commands jump.
+  void zoom_to_selection(bool animate = false);
+  void fit_view(bool animate);
+  /// Rubber band being dragged: 0 = left (Shift), 1 = right, -1 = none.
+  int box_button() const;
   std::string describe(const Selection& s) const;
   double now_ms() const;
   void toast(std::string text, int kind = 0);
@@ -152,7 +160,11 @@ class App final : public ViewApi {
   // Mouse/keyboard (from main.cpp, in framebuffer pixels).
   void on_mouse_button(int button, bool down, double x, double y, int mods);
   void on_mouse_move(double x, double y);
-  void on_scroll(double dy, double x, double y);
+  /// Wheel/trackpad scroll in ImGui units. precise = trackpad (pans);
+  /// otherwise a mouse wheel (zooms at the cursor).
+  void on_scroll(double dx, double dy, double x, double y, int mods, bool precise);
+  /// Trackpad pinch: magnification (+0.1 = 10% closer) around (x, y).
+  void on_pinch(double magnification, double x, double y);
   void on_key(int key, int mods);
   double mouse_x = 0, mouse_y = 0;
   bool dragging_cell() const { return drag_cell_ != kInvalidId; }
@@ -173,6 +185,25 @@ class App final : public ViewApi {
   std::unique_ptr<SceneWorker> worker_;
   std::function<void()> wakeup_;
   ViewXform view_;
+  /// Camera (center + scale) for view history and eased moves.
+  struct Cam {
+    double cx = 0, cy = 0, scale = 1;
+  };
+  Cam cam() const { return {view_.cx, view_.cy, view_.scale}; }
+  Cam cam_target() const { return anim_active_ ? anim_to_ : cam(); }
+  Cam fit_cam(const Rect& r) const;
+  Rect fit_rect() const;
+  double clamp_scale(double s) const;
+  /// Moves the camera; remember = push the current view on the back stack.
+  void go_to(const Cam& c, bool animate, bool remember);
+  void finish_anim();
+  void step_anim();
+  void push_history();
+  bool anim_active_ = false;
+  Cam anim_from_, anim_to_;
+  double anim_t0_ = 0;
+  std::vector<Cam> back_;
+  double last_burst_ms_ = -1e9;
   bool have_view_ = false;
   bool fit_pending_ = true;
   std::uint64_t generation_ = 0;
@@ -193,6 +224,8 @@ class App final : public ViewApi {
   std::uint64_t sel_version_ = 0;
   // Interaction.
   bool left_down_ = false, panning_ = false, box_zoom_ = false;
+  bool right_down_ = false, right_box_ = false;
+  double rdown_x_ = 0, rdown_y_ = 0;
   double down_x_ = 0, down_y_ = 0, last_x_ = 0, last_y_ = 0;
   double last_move_ms_ = 0;
   bool hover_done_ = true;

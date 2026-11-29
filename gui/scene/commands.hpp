@@ -26,6 +26,10 @@ class ViewApi {
   virtual ~ViewApi() = default;
   virtual void zoom_fit() = 0;
   virtual void zoom_to(const Rect& world) = 0;
+  /// Zoom about the view center (factor > 1 = closer).
+  virtual void zoom_by(double /*factor*/) {}
+  /// Back to the previous view (before the last fit/box/zoom jump).
+  virtual bool zoom_back() { return false; }
   virtual bool set_layer(std::string_view name, int visible, int selectable, std::string* why) = 0;
   virtual std::string layer_list() const = 0;
   virtual bool select_cell(std::string_view name, bool zoom, std::string* why) = 0;

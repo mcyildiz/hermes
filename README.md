@@ -516,11 +516,24 @@ cmake -S . -B build && cmake --build build -j --target hermes_gui
 ./build/hermes_gui d.hdb --screenshot view.png      # render once, save a PNG, quit (add --hidden for no window)
 ```
 
-Mouse: drag pans, wheel zooms at the cursor, click selects, double-click zooms
-to the selection, Shift-drag zooms to a box, Ctrl/Cmd-drag moves the selected
-cell (Ctrl/Cmd-Z undoes). Keys: F fit, Z zoom to selection, Esc clear,
-`` ` `` console, L layers panel, I inspector, A assistant, +/- zoom, arrows pan. Dropping a
-directory or file on the window opens it.
+Zoom and pan (EDA-style; ignored while the mouse or keyboard is in a panel):
+
+| Action | Mouse / trackpad | Keys |
+|---|---|---|
+| Zoom in / out | wheel (about the cursor); Mac: pinch, or Cmd + two-finger scroll | `=`/`+`, `-`, PageUp/PageDown (about the center) |
+| Zoom to a box | right-drag, or Shift + left-drag | |
+| Pan | left-drag on the canvas, middle-drag; Mac: two-finger scroll; Shift + wheel sideways | arrows (15% of the window), Shift + arrows (50%) |
+| Fit the whole design | | `F`, Home, Ctrl/Cmd + 0 |
+| Zoom to the selection | double-click | `Z` |
+| Previous view | | `B`, Backspace |
+
+Key zooms, fit and box zooms ease over 160 ms; the wheel and pinch act at
+once. "Previous view" steps back through fits, box zooms and each burst of
+wheel / key / drag moves. Console: `zoom fit | in|out [factor] | back | x0 y0 x1 y1`.
+
+Mouse: click selects, Ctrl/Cmd-drag moves the selected cell (Ctrl/Cmd-Z
+undoes). Keys: Esc clear, `` ` `` console, L layers panel, I inspector,
+A assistant. Dropping a directory or file on the window opens it.
 
 Panels float over the full-window canvas: a top bar (open, run flow, place,
 QoR, cancel, progress), **Layers** (show / pick per layer, colors, counts,

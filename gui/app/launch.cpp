@@ -14,6 +14,7 @@
 #include <GLFW/glfw3.h>
 
 #include "gui/app/app.hpp"
+#include "gui/app/platform_input.hpp"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -40,22 +41,31 @@ void handle_input(App& app, float sc) {
     py = my;
   }
   const int mods = io.KeyMods;
+  // Pinch is read every frame so a gesture over a panel does not pile up.
+  const double pinch = platform_take_magnify();
   if (!io.WantCaptureMouse) {
     if (ImGui::IsMouseClicked(0)) app.on_mouse_button(0, true, mx, my, mods);
-    if (ImGui::IsMouseDoubleClicked(0)) app.zoom_to_selection();
-    if (io.MouseWheel != 0) app.on_scroll(io.MouseWheel, mx, my);
-    for (int b : {1, 2})
-      if (ImGui::IsMouseDragging(b, 0.0f)) {
-        const ImVec2 d = io.MouseDelta;
-        app.pan_px(d.x * sc, d.y * sc);
-      }
+    if (ImGui::IsMouseClicked(1)) app.on_mouse_button(1, true, mx, my, mods);
+    if (ImGui::IsMouseDoubleClicked(0)) app.zoom_to_selection(true);
+    if (io.MouseWheel != 0 || io.MouseWheelH != 0)
+      app.on_scroll(io.MouseWheelH, io.MouseWheel, mx, my, mods, platform_last_scroll_precise());
+    if (pinch != 0) app.on_pinch(pinch, mx, my);
+    // Middle-button drag pans (right-button drag is the zoom box).
+    if (ImGui::IsMouseClicked(2)) app.remember_view();
+    if (ImGui::IsMouseDragging(2, 0.0f)) {
+      const ImVec2 d = io.MouseDelta;
+      app.pan_px(d.x * sc, d.y * sc);
+    }
   }
   if (ImGui::IsMouseReleased(0)) app.on_mouse_button(0, false, mx, my, mods);
+  if (ImGui::IsMouseReleased(1)) app.on_mouse_button(1, false, mx, my, mods);
   if (!io.WantCaptureKeyboard) {
     static const ImGuiKey keys[] = {ImGuiKey_F,     ImGuiKey_Escape,     ImGuiKey_GraveAccent, ImGuiKey_L,
                                     ImGuiKey_I,     ImGuiKey_A,     ImGuiKey_Z,          ImGuiKey_Equal,       ImGuiKey_KeypadAdd,
                                     ImGuiKey_Minus, ImGuiKey_KeypadSubtract, ImGuiKey_LeftArrow, ImGuiKey_RightArrow,
-                                    ImGuiKey_UpArrow, ImGuiKey_DownArrow};
+                                    ImGuiKey_UpArrow, ImGuiKey_DownArrow,
+                                    ImGuiKey_Home,  ImGuiKey_PageUp, ImGuiKey_PageDown, ImGuiKey_B,
+                                    ImGuiKey_Backspace, ImGuiKey_0, ImGuiKey_Keypad0};
     for (ImGuiKey k : keys)
       if (ImGui::IsKeyPressed(k)) app.on_key(k, mods);
   } else if (ImGui::IsKeyPressed(ImGuiKey_Escape) && app.show_console) {
@@ -139,6 +149,7 @@ int run_gui(const GuiLaunch& L) {
     load_fonts(app, fb_scale);
     apply_theme(fb_scale);
     ImGui_ImplGlfw_InitForOpenGL(win, true);
+    platform_input_install();
     ImGui_ImplOpenGL3_Init("#version 330 core");
     std::string why;
     if (!app.init_renderer(&why)) {

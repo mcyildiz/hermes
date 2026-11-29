@@ -332,6 +332,10 @@ struct StubView : ViewApi {
   bool quit = false;
   void zoom_fit() override {}
   void zoom_to(const Rect&) override {}
+  double zoom_factor = 1.0;
+  int backs = 0;
+  void zoom_by(double f) override { zoom_factor *= f; }
+  bool zoom_back() override { return ++backs <= 1; }
   bool set_layer(std::string_view n, int v, int, std::string* why) override {
     if (n != "macros") {
       *why = "no layer";
@@ -361,6 +365,12 @@ void test_commands() {
   CommandRegistry reg;
   CHECK(reg.run(ctx, "layer macros off").ok);
   CHECK(v.layers["macros"] == 0);
+  CHECK(reg.run(ctx, "zoom in").ok && v.zoom_factor == 2.0);
+  CHECK(reg.run(ctx, "zoom out 4").ok && v.zoom_factor == 0.5);
+  CHECK(!reg.run(ctx, "zoom in x").ok);
+  CHECK(reg.run(ctx, "zoom back").ok);
+  CHECK(!reg.run(ctx, "zoom back").ok);  // stack empty
+  CHECK(reg.run(ctx, "zoom fit").ok);
   CHECK(!reg.run(ctx, "layer nope off").ok);
   CHECK(!reg.run(ctx, "bogus").ok);
   CHECK(reg.run(ctx, "# comment").ok);

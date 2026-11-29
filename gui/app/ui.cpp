@@ -534,7 +534,7 @@ void inspector_panel(App& app, float x, float y, float h) {
   const Selection sel = app.selection;
   if (!snap || sel.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped(snap ? "Click a cell, macro, pin or wire to inspect it. Shift-drag to zoom to a box, F to fit."
+    ImGui::TextWrapped(snap ? "Click a cell, macro, pin or wire to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back."
                             : "Open a design to start.");
     ImGui::PopStyleColor();
   } else if (sel.kind == PickResult::Kind::Cell && static_cast<std::size_t>(sel.id) < snap->num_cells()) {
@@ -545,7 +545,7 @@ void inspector_panel(App& app, float x, float y, float h) {
     pin_details(app, *snap, sel.id);
   }
   if (snap && !sel.empty()) {
-    if (ImGui::Button("Zoom to  Z")) app.zoom_to_selection();
+    if (ImGui::Button("Zoom to  Z")) app.zoom_to_selection(true);
     ImGui::SameLine();
     if (ImGui::Button("Clear  Esc")) app.clear_selection();
   }
@@ -1017,10 +1017,10 @@ void draw_ui(App& app) {
     const std::string t = app.describe(app.hover);
     if (!t.empty()) ImGui::SetTooltip("%s", t.c_str());
   }
-  if (io.KeyShift && io.MouseDown[0] && !io.WantCaptureMouse) {
+  if (const int bb = app.box_button(); bb >= 0) {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
-    dl->AddRect(io.MouseClickedPos[0], io.MousePos, ImGui::ColorConvertFloat4ToU32(kAccent), 3, 0, 1.5f);
-    dl->AddRectFilled(io.MouseClickedPos[0], io.MousePos, ImGui::ColorConvertFloat4ToU32(ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.08f)));
+    dl->AddRect(io.MouseClickedPos[bb], io.MousePos, ImGui::ColorConvertFloat4ToU32(kAccent), 3, 0, 1.5f);
+    dl->AddRectFilled(io.MouseClickedPos[bb], io.MousePos, ImGui::ColorConvertFloat4ToU32(ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.08f)));
   }
   // Toasts.
   float ty = 62;

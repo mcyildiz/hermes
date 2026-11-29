@@ -516,13 +516,24 @@ CommandRegistry::CommandRegistry() {
          c.view.clear_selection();
          return ok();
        }});
-  add({"zoom", "fit | <x0> <y0> <x1> <y1> (um)", "Zoom to the whole die or a window in microns", false,
+  add({"zoom", "fit | in|out [factor] | back | <x0> <y0> <x1> <y1> (um)",
+       "Zoom to the whole die, in/out about the center, back to the previous view, or a window in microns", false,
        [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() == 2 && a[1] == "fit") {
            c.view.zoom_fit();
            return ok();
          }
-         if (a.size() != 5) return fail("usage: zoom fit | zoom <x0> <y0> <x1> <y1>");
+         if (a.size() >= 2 && a.size() <= 3 && (a[1] == "in" || a[1] == "out")) {
+           double f = 2.0;
+           if (a.size() == 3 && (!parse_double(a[2], f) || f <= 0)) return fail("bad factor");
+           c.view.zoom_by(a[1] == "in" ? f : 1.0 / f);
+           return ok();
+         }
+         if (a.size() == 2 && a[1] == "back") {
+           if (!c.view.zoom_back()) return fail("no previous view");
+           return ok();
+         }
+         if (a.size() != 5) return fail("usage: zoom fit | zoom in|out [factor] | zoom back | zoom <x0> <y0> <x1> <y1>");
          double v[4];
          for (int i = 0; i < 4; ++i)
            if (!parse_double(a[static_cast<std::size_t>(i) + 1], v[i])) return fail("bad number");

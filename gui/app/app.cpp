@@ -260,31 +260,137 @@ void App::pull_log() {
 
 // --- ViewApi --------------------------------------------------------------------
 
+Rect App::fit_rect() const {
+  const Rect d = scene_->die;
+  const double m = 0.04;
+  return {d.xlo - static_cast<Dbu>(d.width() * m), d.ylo - static_cast<Dbu>(d.height() * m),
+          d.xhi + static_cast<Dbu>(d.width() * m), d.yhi + static_cast<Dbu>(d.height() * m)};
+}
+
 void App::zoom_fit() {
   if (!scene_) {
     fit_pending_ = true;
     return;
   }
-  const Rect d = scene_->die;
-  const double m = 0.04;
-  zoom_to({d.xlo - static_cast<Dbu>(d.width() * m), d.ylo - static_cast<Dbu>(d.height() * m),
-           d.xhi + static_cast<Dbu>(d.width() * m), d.yhi + static_cast<Dbu>(d.height() * m)});
-  fit_pending_ = false;
+  zoom_to(fit_rect());
 }
 
-void App::zoom_to(const Rect& r) {
+void App::fit_view(bool animate) {
+  if (!scene_) {
+    fit_pending_ = true;
+    return;
+  }
+  go_to(fit_cam(fit_rect()), animate, true);
+}
+
+App::Cam App::fit_cam(const Rect& r) const {
   const double w = std::max<double>(1.0, static_cast<double>(r.width()));
   const double h = std::max<double>(1.0, static_cast<double>(r.height()));
-  view_.cx = 0.5 * (static_cast<double>(r.xlo) + static_cast<double>(r.xhi));
-  view_.cy = 0.5 * (static_cast<double>(r.ylo) + static_cast<double>(r.yhi));
+  Cam c;
+  c.cx = 0.5 * (static_cast<double>(r.xlo) + static_cast<double>(r.xhi));
+  c.cy = 0.5 * (static_cast<double>(r.ylo) + static_cast<double>(r.yhi));
   // Leave room for the side panels when they are shown.
   const double usable_w = std::max(100.0, view_.fb_w - (show_layers ? 290.0 * ui_scale : 0.0) -
                                               (show_inspector ? 350.0 * ui_scale : 0.0));
   const double usable_h = std::max(100.0, view_.fb_h - 90.0 * ui_scale);
-  view_.scale = std::min(usable_w / w, usable_h / h);
-  view_.cx -= ((show_layers ? 290.0 * ui_scale : 0.0) - (show_inspector ? 350.0 * ui_scale : 0.0)) * 0.5 / view_.scale;
+  c.scale = std::min(usable_w / w, usable_h / h);
+  c.cx -= ((show_layers ? 290.0 * ui_scale : 0.0) - (show_inspector ? 350.0 * ui_scale : 0.0)) * 0.5 / c.scale;
+  return c;
+}
+
+void App::zoom_to(const Rect& r) {
+  // Script/command path: jumps (no ease), but "zoom back" can return.
+  go_to(fit_cam(r), false, have_view_);
+}
+
+void App::zoom_by(double f) { go_to({cam_target().cx, cam_target().cy, clamp_scale(cam_target().scale * f)}, false, false); }
+
+bool App::zoom_back() {
+  if (back_.empty()) return false;
+  const Cam c = back_.back();
+  back_.pop_back();
+  go_to(c, false, false);
+  return true;
+}
+
+// --- Camera ----------------------------------------------------------------------
+//
+// Eased moves interpolate scale in log space over kAnimMs; a frame costs the
+// same as a pan, so they stay smooth on 1M-cell designs (LOD per frame).
+
+namespace {
+constexpr double kAnimMs = 160.0;
+constexpr std::size_t kMaxBack = 64;
+}  // namespace
+
+double App::clamp_scale(double s) const {
+  if (!scene_) return s;
+  const double die = std::max<double>(scene_->die.width(), scene_->die.height());
+  return std::clamp(s, 0.02 * view_.fb_w / std::max(1.0, die), 64.0);  // at most 64 px per DBU
+}
+
+void App::remember_view() {
+  // A burst of wheel/key/drag moves is one step back (B / Backspace).
+  if (now_ms() - last_burst_ms_ > 700) push_history();
+  last_burst_ms_ = now_ms();
+}
+
+void App::push_history() {
+  if (!have_view_) return;
+  const Cam c = cam_target();
+  if (!back_.empty()) {
+    const Cam& b = back_.back();
+    if (std::abs(b.scale - c.scale) < 1e-9 * c.scale && std::abs(b.cx - c.cx) * c.scale < 2 &&
+        std::abs(b.cy - c.cy) * c.scale < 2)
+      return;
+  }
+  back_.push_back(c);
+  if (back_.size() > kMaxBack) back_.erase(back_.begin());
+}
+
+void App::go_to(const Cam& c, bool animate, bool remember) {
+  if (remember) push_history();
+  if (animate && have_view_ && !g_bench_active) {
+    anim_from_ = cam();
+    anim_to_ = c;
+    anim_t0_ = now_ms();
+    anim_active_ = true;
+  } else {
+    anim_active_ = false;
+    view_.cx = c.cx;
+    view_.cy = c.cy;
+    view_.scale = c.scale;
+  }
   have_view_ = true;
   fit_pending_ = false;
+}
+
+void App::finish_anim() {
+  if (!anim_active_) return;
+  anim_active_ = false;
+  view_.cx = anim_to_.cx;
+  view_.cy = anim_to_.cy;
+  view_.scale = anim_to_.scale;
+}
+
+void App::step_anim() {
+  if (!anim_active_) return;
+  const double t = std::clamp((now_ms() - anim_t0_) / kAnimMs, 0.0, 1.0);
+  if (t >= 1.0) {
+    finish_anim();
+    return;
+  }
+  const double e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);  // ease-out cubic
+  const double ls = std::log(anim_from_.scale) + (std::log(anim_to_.scale) - std::log(anim_from_.scale)) * e;
+  view_.scale = std::exp(ls);
+  view_.cx = anim_from_.cx + (anim_to_.cx - anim_from_.cx) * e;
+  view_.cy = anim_from_.cy + (anim_to_.cy - anim_from_.cy) * e;
+}
+
+int App::box_button() const {
+  if (left_down_ && box_zoom_) return 0;
+  if (right_down_ && right_box_) return 1;
+  return -1;
 }
 
 bool App::set_layer(std::string_view name, int visible, int selectable, std::string* why) {
@@ -344,7 +450,7 @@ void App::select(Selection s, bool zoom) {
   if (zoom) zoom_to_selection();
 }
 
-void App::zoom_to_selection() {
+void App::zoom_to_selection(bool animate) {
   auto snap = session.snapshot();
   if (!snap || selection.empty()) return;
   Rect r;
@@ -361,7 +467,7 @@ void App::zoom_to_selection() {
     const Dbu m = std::max<Dbu>(snap->row_height() * 6, 100);
     r = {p.x - m, p.y - m, p.x + m, p.y + m};
   }
-  zoom_to(r);
+  go_to(fit_cam(r), animate, true);
 }
 
 void App::sync_heatmaps() {
@@ -409,7 +515,7 @@ bool App::screenshot(const std::string& path, std::string* why) {
 
 bool App::view_settled() const {
   if (!session.has_design()) return !session.busy();
-  if (session.busy()) return false;
+  if (session.busy() || anim_active_) return false;
   auto snap = session.snapshot();
   if (!scene_ || !snap || scene_->version != snap->version()) return false;
   if (!worker_->idle()) return false;
@@ -512,19 +618,17 @@ Point App::screen_to_world(double sx, double sy) const {
 }
 
 void App::zoom_at(double sx, double sy, double f) {
+  finish_anim();
   const double wx = view_.cx + (sx - view_.fb_w * 0.5) / view_.scale;
   const double wy = view_.cy - (sy - view_.fb_h * 0.5) / view_.scale;
-  double s = view_.scale * f;
-  if (scene_) {
-    const double die = std::max<double>(scene_->die.width(), scene_->die.height());
-    s = std::clamp(s, 0.02 * view_.fb_w / std::max(1.0, die), 64.0);  // at most 64 px per DBU
-  }
+  const double s = clamp_scale(view_.scale * f);
   view_.scale = s;
   view_.cx = wx - (sx - view_.fb_w * 0.5) / s;
   view_.cy = wy + (sy - view_.fb_h * 0.5) / s;
 }
 
 void App::pan_px(double dx, double dy) {
+  finish_anim();
   view_.cx -= dx / view_.scale;
   view_.cy += dy / view_.scale;
 }
@@ -537,6 +641,8 @@ void App::sync_design() {
   detail_.reset();
   selection = hover = {};
   sel_built_ = {};
+  back_.clear();
+  anim_active_ = false;
   requested_scene_version_ = ~std::uint64_t{0};
   if (auto t = session.tech()) layers.set_metals(t->routes.stack());
   fit_pending_ = true;
@@ -702,6 +808,7 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
     if (t_scene_ms < 0) t_scene_ms = now_ms();
   }
   if (scene_ && (fit_pending_ || !have_view_)) zoom_fit();
+  step_anim();
   view_.origin = scene_ ? scene_->origin : Point{};
 
   // Level of detail.
@@ -962,14 +1069,18 @@ void App::after_frame() {
 
 bool App::animating() const {
   return session.busy() || !worker_->idle() || script_running() || g_bench_active || !screenshot_path_.empty() ||
-         !toasts.empty() || left_down_ || !hover_done_ || detail_pending_ || session.has_design() != (scene_ != nullptr);
+         !toasts.empty() || left_down_ || right_down_ || anim_active_ || !hover_done_ || detail_pending_ || session.has_design() != (scene_ != nullptr);
 }
 
 // --- Input -----------------------------------------------------------------------
 
 void App::on_mouse_move(double x, double y) {
+  if (right_down_ && !right_box_ && std::hypot(x - rdown_x_, y - rdown_y_) > 6) right_box_ = true;
   if (left_down_ && !box_zoom_ && drag_cell_ == kInvalidId) {
-    if (!panning_ && std::hypot(x - down_x_, y - down_y_) > 4) panning_ = true;
+    if (!panning_ && std::hypot(x - down_x_, y - down_y_) > 4) {
+      panning_ = true;
+      remember_view();
+    }
     if (panning_) pan_px(x - last_x_, y - last_y_);
   }
   last_x_ = x;
@@ -978,11 +1089,27 @@ void App::on_mouse_move(double x, double y) {
   mouse_y = y;
   last_move_ms_ = now_ms();
   hover_done_ = false;
-  if (!left_down_) hover = {};
+  if (!left_down_ && !right_down_) hover = {};
 }
 
 void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
   const bool shift = mods & ImGuiMod_Shift, ctrl = (mods & ImGuiMod_Ctrl) || (mods & ImGuiMod_Super);
+  // Right button: drag a box to zoom into it (KLayout/Virtuoso style).
+  if (button == 1) {
+    if (down) {
+      right_down_ = true;
+      right_box_ = false;
+      rdown_x_ = x;
+      rdown_y_ = y;
+    } else if (right_down_) {
+      if (right_box_ && std::hypot(x - rdown_x_, y - rdown_y_) > 6) {
+        const Point a = screen_to_world(rdown_x_, rdown_y_), b = screen_to_world(x, y);
+        go_to(fit_cam({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}), true, true);
+      }
+      right_down_ = right_box_ = false;
+    }
+    return;
+  }
   if (button == 0 && down) {
     left_down_ = true;
     panning_ = false;
@@ -1026,7 +1153,7 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
     } else if (box_zoom_) {
       if (std::hypot(x - down_x_, y - down_y_) > 6) {
         const Point a = screen_to_world(down_x_, down_y_), b = screen_to_world(x, y);
-        zoom_to({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)});
+        go_to(fit_cam({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}), true, true);
       }
     } else if (!panning_ && scene_) {
       PickContext ctx{scene_.get(), detail_wanted_ ? detail_.get() : nullptr, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale)};
@@ -1037,16 +1164,66 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
   }
 }
 
-void App::on_scroll(double dy, double x, double y) {
-  if (dy == 0) return;
-  zoom_at(x, y, std::pow(1.0015, dy * 120.0));
+void App::on_scroll(double dx, double dy, double x, double y, int mods, bool precise) {
+  if (dx == 0 && dy == 0) return;
+  const bool ctrl = (mods & ImGuiMod_Ctrl) || (mods & ImGuiMod_Super);
+  const bool shift = mods & ImGuiMod_Shift;
+  remember_view();
+  if (precise && !ctrl) {
+    // Trackpad two-finger scroll pans; content follows the fingers.
+    // (GLFW scales precise deltas by 0.1, so x10 = points.)
+    pan_px(dx * 10.0 * ui_scale, dy * 10.0 * ui_scale);
+    return;
+  }
+  if (shift || (dy == 0 && dx != 0)) {
+    // Shift+wheel or a tilt wheel pans sideways, 10% of the window a notch.
+    const double h = dx != 0 ? dx : dy;
+    pan_px(h * view_.fb_w * 0.1, 0);
+    return;
+  }
+  // Mouse wheel (or Ctrl/Cmd + trackpad scroll) zooms about the cursor.
+  zoom_at(x, y, std::pow(1.0015, dy * (precise ? 30.0 : 120.0)));
+}
+
+void App::on_pinch(double m, double x, double y) {
+  if (m == 0) return;
+  remember_view();
+  zoom_at(x, y, std::exp(m));
 }
 
 void App::on_key(int key, int mods) {
   const bool ctrl = (mods & ImGuiMod_Ctrl) || (mods & ImGuiMod_Super);
+  const bool shift = mods & ImGuiMod_Shift;
+  // Keyboard moves ease and stack: holding a key keeps going from the target.
+  const auto zoom_step = [&](double f) {
+    remember_view();
+    const Cam t = cam_target();
+    go_to({t.cx, t.cy, clamp_scale(t.scale * f)}, true, false);
+  };
+  const auto pan_step = [&](double fx, double fy) {
+    remember_view();
+    const Cam t = cam_target();
+    const double k = shift ? 0.5 : 0.15;  // fraction of the window
+    go_to({t.cx + fx * k * view_.fb_w / t.scale, t.cy + fy * k * view_.fb_h / t.scale, t.scale}, true, false);
+  };
   switch (key) {
     case ImGuiKey_F:
-      zoom_fit();
+    case ImGuiKey_Home:
+      fit_view(true);
+      break;
+    case ImGuiKey_0:
+    case ImGuiKey_Keypad0:
+      if (ctrl) fit_view(true);
+      break;
+    case ImGuiKey_B:
+    case ImGuiKey_Backspace:
+      if (back_.empty()) {
+        toast("No previous view", 1);
+      } else {
+        const Cam c = back_.back();
+        back_.pop_back();
+        go_to(c, true, false);
+      }
       break;
     case ImGuiKey_Escape:
       clear_selection();
@@ -1068,28 +1245,30 @@ void App::on_key(int key, int mods) {
         std::string why;
         if (!session.undo(&why)) toast(why, 1);
       } else {
-        zoom_to_selection();
+        zoom_to_selection(true);
       }
       break;
     case ImGuiKey_Equal:
     case ImGuiKey_KeypadAdd:
-      zoom_at(view_.fb_w * 0.5, view_.fb_h * 0.5, 1.25);
+    case ImGuiKey_PageUp:
+      zoom_step(1.5);
       break;
     case ImGuiKey_Minus:
     case ImGuiKey_KeypadSubtract:
-      zoom_at(view_.fb_w * 0.5, view_.fb_h * 0.5, 0.8);
+    case ImGuiKey_PageDown:
+      zoom_step(1.0 / 1.5);
       break;
     case ImGuiKey_LeftArrow:
-      pan_px(view_.fb_w * 0.1, 0);
+      pan_step(-1, 0);
       break;
     case ImGuiKey_RightArrow:
-      pan_px(-view_.fb_w * 0.1, 0);
+      pan_step(1, 0);
       break;
     case ImGuiKey_UpArrow:
-      pan_px(0, view_.fb_h * 0.1);
+      pan_step(0, 1);
       break;
     case ImGuiKey_DownArrow:
-      pan_px(0, -view_.fb_h * 0.1);
+      pan_step(0, -1);
       break;
     default:
       break;

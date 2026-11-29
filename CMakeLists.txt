@@ -234,6 +234,13 @@ if(HERMES_BUILD_GUI)
       gui/app/app.cpp
       gui/app/gl_renderer.cpp
       gui/app/ui.cpp)
+    if(APPLE)
+      # Trackpad pinch and scroll-source detection (AppKit event monitor).
+      enable_language(OBJCXX)
+      target_sources(hermes_gui_app PRIVATE gui/app/platform_input.mm)
+      set_source_files_properties(gui/app/platform_input.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+      target_link_libraries(hermes_gui_app PUBLIC "-framework AppKit")
+    endif()
     target_include_directories(hermes_gui_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${HERMES_GUI_GEN})
     target_link_libraries(hermes_gui_app PUBLIC hermes_gui_scene hermes_assist hermes_imgui)

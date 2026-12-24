@@ -167,6 +167,9 @@ void test_orient_offset_roundtrip() {
   CHECK(orient_offset(p, w, h, Orient::FN) == (Point{9, 3}));
   CHECK(orient_offset(p, w, h, Orient::W) == (Point{1, 1}));
   CHECK(orient_offset(p, w, h, Orient::E) == (Point{3, 9}));
+  // FE = MY90 and FW = MX90: mirror, then rotate 90 degrees counterclockwise.
+  CHECK(orient_offset(p, w, h, Orient::FE) == (Point{1, 9}));
+  CHECK(orient_offset(p, w, h, Orient::FW) == (Point{3, 1}));
 }
 
 void test_errors() {

@@ -224,8 +224,8 @@ bool parse_orient(std::string_view s, Orient& out) {
       {"FN", Orient::FN}, {"FS", Orient::FS}, {"FE", Orient::FE}, {"FW", Orient::FW},
       // LEF-style aliases sometimes seen in DEF writers.
       {"R0", Orient::N},  {"R180", Orient::S}, {"R270", Orient::E}, {"R90", Orient::W},
-      {"MY", Orient::FN}, {"MX", Orient::FS},  {"MX90", Orient::FE}, {"MXR90", Orient::FE},
-      {"MY90", Orient::FW}, {"MYR90", Orient::FW},
+      {"MY", Orient::FN}, {"MX", Orient::FS},  {"MX90", Orient::FW}, {"MXR90", Orient::FW},
+      {"MY90", Orient::FE}, {"MYR90", Orient::FE},
   };
   for (const auto& [name, o] : kTable) {
     if (s == name) {
@@ -255,8 +255,8 @@ Point orient_offset(Point p, Dbu w, Dbu h, Orient o) {
     case Orient::E:  return {p.y, w - p.x};
     case Orient::FN: return {w - p.x, p.y};
     case Orient::FS: return {p.x, h - p.y};
-    case Orient::FW: return {h - p.y, w - p.x};
-    case Orient::FE: return {p.y, p.x};
+    case Orient::FW: return {p.y, p.x};              // Mirror in y, then W.
+    case Orient::FE: return {h - p.y, w - p.x};      // Mirror in x, then W.
   }
   return p;
 }

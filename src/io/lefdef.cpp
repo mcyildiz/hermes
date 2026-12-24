@@ -90,8 +90,8 @@ static Point orient_about_origin(Point p, Orient o) {
     case Orient::E:  return {p.y, -p.x};
     case Orient::FN: return {-p.x, p.y};
     case Orient::FS: return {p.x, -p.y};
-    case Orient::FW: return {-p.y, -p.x};
-    case Orient::FE: return {p.y, p.x};
+    case Orient::FW: return {p.y, p.x};
+    case Orient::FE: return {-p.y, -p.x};
   }
   return p;
 }

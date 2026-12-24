@@ -5,6 +5,8 @@
 //                              [--gcell-rows R] [--threads 1,4,0] [--seed S]
 //                              [--inc-penalty P]   (0 = the full route's final penalty)
 //                              [--repair-iters N] [--skip-sweep]
+//                              [--full-only] [--iters N] [--stall N]
+//                              [--first-layer L]   (higher = fewer tracks, a more congested case)
 //
 // <input> is anything hermes reads (Bookshelf dir/.aux, LEF/DEF dir, .hdb).
 // Without a placement in the input (or with --place) it runs the placer
@@ -15,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,19 +50,33 @@ std::vector<int> parse_list(const char* s) {
   return v;
 }
 
+/// Equal for two routers exactly when (up to collisions) all routes and layers are.
+std::uint64_t route_hash(const Design& d, const GlobalRouter& r) {
+  std::uint64_t h = 0xcbf29ce484222325ULL;
+  auto mix = [&](std::uint64_t v) { h = (h ^ v) * 0x100000001b3ULL; };
+  for (std::size_t n = 0; n < d.num_nets(); ++n) {
+    mix(n);
+    for (std::uint32_t e : r.net_edges(static_cast<Id>(n))) mix(e);
+    for (std::uint8_t l : r.net_layers(static_cast<Id>(n))) mix(l);
+  }
+  return h;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
                  "usage: %s <input> [--place] [--save out.hdb] [--gcell-rows R] [--threads 1,4,0] [--seed S]\n"
-                 "       [--inc-penalty P] [--repair-iters N] [--skip-sweep]\n",
+                 "       [--inc-penalty P] [--repair-iters N] [--skip-sweep]\n"
+                 "       [--full-only] [--iters N] [--stall N] [--first-layer L]\n",
                  argv[0]);
     return 2;
   }
   log::set_level("", log::Level::Warn);
   std::string input = argv[1], save;
-  bool place = false, skip_sweep = false;
+  bool place = false, skip_sweep = false, full_only = false;
+  int iters = -1, stall = -1, first_layer = -1;
   double gcell_rows = 6.0;
   std::vector<int> threads = {1, 4, 0};
   unsigned seed = 5;
@@ -74,6 +91,10 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--inc-penalty") && i + 1 < argc) inc_penalty = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--repair-iters") && i + 1 < argc) repair_iters = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--skip-sweep")) skip_sweep = true;
+    else if (!std::strcmp(argv[i], "--full-only")) full_only = true;
+    else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--stall") && i + 1 < argc) stall = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--first-layer") && i + 1 < argc) first_layer = std::atoi(argv[++i]);
   }
   auto t0 = Clock::now();
   Design d = io::is_design_file(input) ? io::load_design(input) : io::load_input(input);
@@ -104,10 +125,14 @@ int main(int argc, char** argv) {
   if (inc_penalty >= 0) ro.incremental_penalty = inc_penalty;
   if (repair_iters >= 0) ro.repair_iterations = repair_iters;
 
+  if (iters >= 0) ro.max_iterations = iters;
+  if (stall >= 0) ro.stall_iterations = stall;
+  if (first_layer >= 0) ro.first_routing_layer = first_layer;
+
   // --- Full route: threads -------------------------------------------------------
   std::printf("full route, %.1f rows per GCell\n", gcell_rows);
   std::printf("%8s %8s %10s %10s %10s %12s %10s %5s  %s\n", "threads", "grid", "total ms", "pattern", "rrr", "wirelength",
-              "overflow", "iter", "vias / 3-D overflow");
+              "overflow", "iter", "vias / 3-D overflow / route hash");
   GlobalRouter best(ro);
   for (int t : threads) {
     par::set_num_threads(t);
@@ -120,11 +145,13 @@ int main(int argc, char** argv) {
         if (s.name == k) return s.wall_s * 1000.0;
       return 0.0;
     };
-    std::printf("%8d %4dx%-4d %10.1f %10.1f %10.1f %12.6g %10.4g %5d  %llu / %.4g\n", par::num_threads(),
+    std::printf("%8d %4dx%-4d %10.1f %10.1f %10.1f %12.6g %10.4g %5d  %llu / %.4g / %016llx\n", par::num_threads(),
                 r.graph()->nx(), r.graph()->ny(), ms, sec("pattern route"), sec("rip-up and reroute"), res.wirelength,
-                res.total_overflow, res.iterations, static_cast<unsigned long long>(res.vias), res.layer_overflow);
+                res.total_overflow, res.iterations, static_cast<unsigned long long>(res.vias), res.layer_overflow,
+                static_cast<unsigned long long>(route_hash(d, r)));
     if (t == threads.back()) best = std::move(r);
   }
+  if (full_only) return 0;
   // GCell size sweep at the last thread count.
   std::printf("\nGCell size (threads %d)\n", par::num_threads());
   for (double rows : skip_sweep ? std::vector<double>{} : std::vector<double>{3.0, 4.0, 6.0, 10.0}) {

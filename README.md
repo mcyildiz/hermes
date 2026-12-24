@@ -317,7 +317,7 @@ efficiency cores, count as busy too. Python: `print(report.runtime[0])`.
 | Poisson solve (DCT/DST) | Excellent | Batched 1-D FFTs (cuFFT / MPSGraph / vDSP). Grid sizes are powers of two already. |
 | Density gradient, Nesterov updates, HPWL | Excellent | Embarrassingly parallel per cell / per net; memory-bound vector ops. |
 | RUDY / pin-density congestion maps | Excellent | Per-net rectangles into a grid (same scatter as density). |
-| Global routing (pattern routes, maze with negotiated costs) | Good | Batches of non-overlapping nets in parallel (GAMER, FastGR-style); rip-up loop stays on CPU. |
+| Global routing (pattern routes, maze with negotiated costs) | Good | On the CPU: chunks of nets are rerouted in parallel against frozen congestion, then committed in a fixed order; conflicting nets retry. |
 | STA (graph propagation) | Good | Level-by-level arrival/required propagation over large designs (GPU OpenTimer/INSTA style); small designs are latency-bound, keep CPU. |
 | Detailed placement (ISM, global swap) | Partial | Independent sets of cells are matched in parallel (ABCDPlace); sequential parts stay on CPU. |
 | Legalization (std-cell rows, macro LG) | Poor | Sequential clustering per row; parallelize by regions/rows on the CPU instead. |

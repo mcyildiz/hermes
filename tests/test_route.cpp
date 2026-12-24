@@ -232,6 +232,47 @@ void test_deterministic_across_threads() {
   CHECK(routes(d, a) == routes(d, b));
 }
 
+/// Rip-up and reroute with many conflicts, then incremental reroutes with
+/// repair: same routes with any number of threads; a trial restores them.
+void test_congested_reroute_deterministic() {
+  Design d = make(20000, 1500);
+  std::vector<Id> pick;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 7) pick.push_back(n);
+  const Rect& die = d.die();
+  const Rect area{die.xlo + die.width() / 4, die.ylo + die.height() / 4, die.xhi - die.width() / 4,
+                  die.yhi - die.height() / 4};
+  decltype(routes(d, GlobalRouter())) full, inc;
+  for (int threads : {1, 2, 3, 7, 0}) {
+    par::set_num_threads(threads);
+    GlobalRouterOptions o = opts();
+    o.max_iterations = 8;
+    GlobalRouter r(o);
+    const GlobalRouteResult res = r.route(d);
+    CHECK(res.total_overflow > 0);  // congested to the end
+    const auto a = routes(d, r);
+    r.begin_trial();
+    RerouteRequest req;
+    req.nets = pick;
+    r.reroute(d, req);
+    r.reroute_region(d, area);
+    const auto b = routes(d, r);
+    CHECK(usage_consistent(d, r));
+    if (threads == 1) {
+      full = a;
+      inc = b;
+      CHECK(a != b);
+      CHECK(all_connected(d, r));
+    } else {
+      CHECK(a == full);
+      CHECK(b == inc);
+    }
+    r.rollback_trial();
+    CHECK(routes(d, r) == a);
+    CHECK(usage_consistent(d, r));
+  }
+  par::set_num_threads(0);
+}
+
 void test_rip_up_and_reroute_reduces_overflow() {
   // Random placement with coarse pitches: heavily congested.
   Design d = make(20000, 1100);
@@ -601,6 +642,7 @@ int main(int argc, char** argv) {
       {"capacity_snaps_blocked_gcells", test_capacity_snaps_blocked_gcells},
       {"full_route_connects_and_is_consistent", test_full_route_connects_and_is_consistent},
       {"deterministic_across_threads", test_deterministic_across_threads},
+      {"congested_reroute_deterministic", test_congested_reroute_deterministic},
       {"rip_up_and_reroute_reduces_overflow", test_rip_up_and_reroute_reduces_overflow},
       {"reroute_nets_changes_only_scope", test_reroute_nets_changes_only_scope},
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},

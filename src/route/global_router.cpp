@@ -80,18 +80,60 @@ struct Region {
   bool full(int gx, int gy) const { return !mask && b.x0 == 0 && b.y0 == 0 && b.x1 == gx - 1 && b.y1 == gy - 1; }
 };
 
+/// 4-ary min-heap of (priority >= 0, node), ordered by priority, then node.
+/// Both are packed into one integer: the bits of non-negative floats sort
+/// like the floats.
+class MinHeap {
+ public:
+  void clear() { v_.clear(); }
+  bool empty() const { return v_.empty(); }
+  void push(float f, int n) {
+    const std::uint64_t k = (std::uint64_t{std::bit_cast<std::uint32_t>(f)} << 32) | static_cast<std::uint32_t>(n);
+    std::size_t i = v_.size();
+    v_.push_back(k);
+    while (i > 0) {
+      const std::size_t p = (i - 1) / 4;
+      if (v_[p] <= k) break;
+      v_[i] = v_[p];
+      i = p;
+    }
+    v_[i] = k;
+  }
+  std::pair<float, int> pop() {
+    const std::uint64_t top = v_.front(), k = v_.back();
+    v_.pop_back();
+    if (const std::size_t n = v_.size(); n > 0) {
+      std::size_t i = 0;
+      for (;;) {
+        const std::size_t c = 4 * i + 1;
+        if (c >= n) break;
+        std::size_t m = c;
+        for (std::size_t j = c + 1; j < std::min(c + 4, n); ++j) m = v_[j] < v_[m] ? j : m;
+        if (v_[m] >= k) break;
+        v_[i] = v_[m];
+        i = m;
+      }
+      v_[i] = k;
+    }
+    return {std::bit_cast<float>(static_cast<std::uint32_t>(top >> 32)), static_cast<int>(static_cast<std::uint32_t>(top))};
+  }
+
+ private:
+  std::vector<std::uint64_t> v_;
+};
+
 /// Per-thread search scratch, sized to the largest grid seen. Stamps avoid
 /// clearing arrays between searches.
 struct Scratch {
   std::vector<std::uint32_t> nstamp;  // dist/prev valid
   std::vector<float> dist;
   std::vector<int> prev;
-  std::vector<std::uint32_t> estamp;  // edge is the current net's own
+  std::vector<std::uint32_t> estamp;  // es: edge is the current net's own; es + 1: it was, before this reroute
   std::vector<std::uint32_t> mstamp;  // node -> local id valid
   std::vector<int> local;
   std::vector<std::int8_t> lmin, lmax;  // via computation
-  std::uint32_t ns = 0, es = 0, ms = 0;
-  std::vector<std::pair<float, int>> heap;
+  std::uint32_t ns = 0, es = 0xffffffffu, ms = 0;
+  MinHeap heap;
   std::vector<int> uf;
 
   void ensure(std::size_t nodes, std::size_t edges) {
@@ -107,14 +149,12 @@ struct Scratch {
     }
     if (estamp.size() < edges) {
       estamp.assign(edges, 0);
-      es = 0;
+      es = 0xffffffffu;  // next_net(): 1
     }
   }
   void next_net() {
-    if (++es == 0) {
-      std::fill(estamp.begin(), estamp.end(), 0);
-      es = 1;
-    }
+    es += 2;  // odd, so es + 1 never wraps
+    if (es == 1) std::fill(estamp.begin(), estamp.end(), 0);
     if (++ms == 0) {
       std::fill(mstamp.begin(), mstamp.end(), 0);
       ms = 1;
@@ -210,6 +250,8 @@ struct GlobalRouter::State {
   float penalty = 4.0f;  // where the last full route's negotiation ended
   std::vector<std::uint8_t> oflag;  // scratch: overflowed edge in the current window
   std::vector<std::uint8_t> mask;   // scratch: repair region GCells
+  std::vector<float> cost;          // scratch: edge costs during a speculative reroute
+  std::vector<std::int32_t> grown;  // scratch: edge use change by the current chunk's commits (0 between chunks)
   std::vector<std::int32_t> base;   // scratch: edge use before an incremental reroute
   std::vector<std::uint8_t> retry_full;  // net failed a local reroute: next time whole
 
@@ -283,14 +325,22 @@ struct Ctx {
   Scratch& sc;
   const GlobalRouterOptions& o;
   float pen;
+  const float* cost = nullptr;  ///< Optional: present_cost() of every edge the search can reach.
 };
 
-inline float edge_cost(const Ctx& c, std::uint32_t e) {
-  if (c.sc.estamp[e] == c.sc.es) return 0.0f;  // already part of this net
-  const float over = static_cast<float>(c.g.use(e)) + 1.0f - c.g.cap(e);
-  float cost = 1.0f + c.g.hist(e);
-  if (over > 0.0f) cost *= 1.0f + c.pen * over;
+/// Cost of one more track on an edge that `use` nets use.
+inline float present_cost(const RouteGraph& g, float pen, std::uint32_t e, std::int32_t use) {
+  const float over = static_cast<float>(use) + 1.0f - g.cap(e);
+  float cost = 1.0f + g.hist(e);
+  if (over > 0.0f) cost *= 1.0f + pen * over;
   return cost;
+}
+
+inline float edge_cost(const Ctx& c, std::uint32_t e) {
+  const std::uint32_t own = c.sc.estamp[e] - c.sc.es;
+  if (own == 0) return 0.0f;                                             // already part of this net
+  if (own == 1) return present_cost(c.g, c.pen, e, c.g.use(e) - 1);      // still counted, but being ripped up
+  return c.cost ? c.cost[e] : present_cost(c.g, c.pen, e, c.g.use(e));
 }
 
 float hrun(const Ctx& c, int y, int xa, int xb) {
@@ -387,31 +437,26 @@ bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const in
   heap.clear();
   const int tx = g.node_x(target), ty = g.node_y(target);
   auto h = [&](int n) { return static_cast<float>(std::abs(g.node_x(n) - tx) + std::abs(g.node_y(n) - ty)); };
-  auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
-    return a.first > b.first || (a.first == b.first && a.second > b.second);
-  };
   for (int s : sources) {
     if (!w.contains(g.node_x(s), g.node_y(s)) || !F.contains(g.node_x(s), g.node_y(s))) continue;
     if (sc.nstamp[static_cast<std::size_t>(s)] == sc.ns) continue;
     sc.nstamp[static_cast<std::size_t>(s)] = sc.ns;
     sc.dist[static_cast<std::size_t>(s)] = 0.0f;
     sc.prev[static_cast<std::size_t>(s)] = -1;
-    heap.push_back({h(s), s});
-    std::push_heap(heap.begin(), heap.end(), cmp);
+    heap.push(h(s), s);
   }
   bool found = false;
   while (!heap.empty()) {
-    std::pop_heap(heap.begin(), heap.end(), cmp);
-    const auto [f, n] = heap.back();
-    heap.pop_back();
+    const auto [f, n] = heap.pop();
     const float dn = sc.dist[static_cast<std::size_t>(n)];
-    if (f > dn + h(n) + 1e-4f) continue;  // stale
+    const int x = g.node_x(n), y = g.node_y(n);
+    const int ax = std::abs(x - tx), ay = std::abs(y - ty);
+    if (f > dn + static_cast<float>(ax + ay) + 1e-4f) continue;  // stale
     if (n == target) {
       found = true;
       break;
     }
-    const int x = g.node_x(n), y = g.node_y(n);
-    auto relax = [&](int m, std::uint32_t e) {
+    auto relax = [&](int m, std::uint32_t e, int hm) {
       if (F.mask && !(*F.mask)[static_cast<std::size_t>(m)]) return;
       const float nd = dn + edge_cost(c, e);
       const std::size_t mi = static_cast<std::size_t>(m);
@@ -419,14 +464,13 @@ bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const in
         sc.nstamp[mi] = sc.ns;
         sc.dist[mi] = nd;
         sc.prev[mi] = n;
-        heap.push_back({nd + h(m), m});
-        std::push_heap(heap.begin(), heap.end(), cmp);
+        heap.push(nd + static_cast<float>(hm), m);
       }
     };
-    if (x > w.x0) relax(n - 1, g.h_edge(x - 1, y));
-    if (x < w.x1) relax(n + 1, g.h_edge(x, y));
-    if (y > w.y0) relax(n - g.nx(), g.v_edge(x, y - 1));
-    if (y < w.y1) relax(n + g.nx(), g.v_edge(x, y));
+    if (x > w.x0) relax(n - 1, g.h_edge(x - 1, y), std::abs(x - 1 - tx) + ay);
+    if (x < w.x1) relax(n + 1, g.h_edge(x, y), std::abs(x + 1 - tx) + ay);
+    if (y > w.y0) relax(n - g.nx(), g.v_edge(x, y - 1), ax + std::abs(y - 1 - ty));
+    if (y < w.y1) relax(n + g.nx(), g.v_edge(x, y), ax + std::abs(y + 1 - ty));
   }
   if (!found) return false;
   for (int n = target; sc.prev[static_cast<std::size_t>(n)] >= 0; n = sc.prev[static_cast<std::size_t>(n)]) {
@@ -896,90 +940,179 @@ double scan_overflow(GlobalRouter::State& s, const Region& w, double hist_inc, s
   return total;
 }
 
-/// Routes `nets` in parallel batches whose windows (everything a net's
-/// reroute may read or write) share no tile. `work(i, scratch)` reroutes
-/// nets[i]. Returns false if cancelled.
-template <class Work>
-bool run_batches(GlobalRouter::State& s, std::span<const Id> nets, std::span<const GBox> windows, RunControl* ctl,
-                 Work&& work) {
-  const RouteGraph& g = s.g;
-  constexpr int kTile = 4;
-  const int tx = (g.nx() + kTile - 1) / kTile, ty = (g.ny() + kTile - 1) / kTile;
-  std::vector<std::uint64_t> mask(static_cast<std::size_t>(tx) * ty);
-  std::vector<std::uint32_t> pending(nets.size()), next;
-  std::iota(pending.begin(), pending.end(), 0u);
-  std::vector<std::vector<std::uint32_t>> batches;
-  while (!pending.empty()) {
-    std::fill(mask.begin(), mask.end(), 0);
-    std::vector<std::vector<std::uint32_t>> round(64);
-    next.clear();
-    for (std::uint32_t n : pending) {
-      const GBox& w = windows[n];
-      if (w.empty()) {
-        round[0].push_back(n);
-        continue;
-      }
-      const int a0 = w.x0 / kTile, a1 = w.x1 / kTile, b0 = w.y0 / kTile, b1 = w.y1 / kTile;
-      std::uint64_t used = 0;
-      for (int b = b0; b <= b1; ++b)
-        for (int a = a0; a <= a1; ++a) used |= mask[static_cast<std::size_t>(b) * tx + a];
-      if (used == ~std::uint64_t{0}) {
-        next.push_back(n);
-        continue;
-      }
-      const int k = std::countr_one(used);
-      const std::uint64_t bit = std::uint64_t{1} << k;
-      for (int b = b0; b <= b1; ++b)
-        for (int a = a0; a <= a1; ++a) mask[static_cast<std::size_t>(b) * tx + a] |= bit;
-      round[static_cast<std::size_t>(k)].push_back(n);
-    }
-    for (auto& r : round)
-      if (!r.empty()) batches.push_back(std::move(r));
-    pending.swap(next);
-  }
-  if (HLOG_ENABLED(log_rrr, Debug) && nets.size() > 1) {
-    std::size_t single = 0, largest = 0;
-    for (const auto& b : batches) {
-      single += b.size() == 1;
-      largest = std::max(largest, b.size());
-    }
-    HLOG_DEBUG(log_rrr, "  {} nets in {} parallel batches (largest {}, {} with one net)", nets.size(), batches.size(),
-               largest, single);
-  }
-  for (const auto& b : batches) {
-    if (ctl && ctl->cancelled()) return false;
-    // Trial records are written here, serially: rip() inside the parallel
-    // loop then finds them already saved.
-    if (s.trial)
-      for (std::uint32_t i : b) s.save(nets[i]);
-    par::parallel_for(0, b.size(), 4, [&](std::size_t lo, std::size_t hi) {
-      Scratch& sc = scratch(s.g);
-      for (std::size_t k = lo; k < hi; ++k) work(b[k], sc);
-    });
-  }
-  return true;
-}
+struct SpecStats {
+  std::size_t skipped = 0, conflicts = 0, resolved = 0, chunks = 0;
+  double commit_s = 0.0;
+  bool cancelled = false;
+};
 
-/// Rip up and reroute one net inside F with the maze; restores it if it
-/// cannot be connected inside F. Returns false then.
-bool reroute_one(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, float pen, Id net,
-                 const Region& F, bool la, Scratch& sc) {
-  std::vector<int> pins;
-  pin_nodes(d, s.g, net, pins);
-  std::vector<std::uint32_t> removed, added;
-  std::vector<std::uint8_t> removed_l;
-  rip(s, net, F, removed, removed_l);
-  sc.next_net();
-  const Ctx c{s.g, sc, o, pen};
-  const std::size_t i = static_cast<std::size_t>(net);
-  if (!connect_net(c, pins, s.edges[i], F, Mode::Maze, added)) {
-    add(s, net, removed, removed_l.data(), false);
-    return false;
+struct SpecNet {
+  std::uint32_t k = 0;
+  int tries = 0;
+  enum { Failed, Resolved, Routed } state = Failed;
+  GBox box;
+  std::vector<std::uint32_t> added, old;
+};
+
+/// Bulk-synchronous speculative rip-up and reroute of `nets` (net k inside
+/// region(k)). Nets are taken in order in chunks. The nets of a chunk are
+/// rerouted in parallel, all against the usage left by the chunk before
+/// (nothing is written meanwhile, so windows may overlap); then the new
+/// routes are committed one by one in order. A route that would overflow an
+/// edge on which this chunk's earlier commits took tracks was found with
+/// outdated costs: the net keeps its old route for now and leads the next
+/// chunk. The first net of a chunk always commits, so this ends. Chunks do
+/// not depend on the thread count, so neither does the result.
+/// With only_overflowed, a net whose old route inside its region no longer
+/// overflows (earlier nets moved away) keeps it. `reach`: box around all
+/// regions. done(k, ok) is called once per rerouted net, serially; ok is
+/// false if it cannot be connected inside its region (it keeps its route).
+template <class RegionOf, class Done>
+SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, float pen,
+                          std::span<const Id> nets, const GBox& reach, bool only_overflowed, bool la, RunControl* ctl,
+                          RegionOf&& region, Done&& done) {
+  SpecStats st;
+  if (nets.empty()) return st;
+  RouteGraph& g = s.g;
+  auto& use = g.use_vec();
+  // Edge costs, kept current by the commits.
+  const bool cached = nets.size() >= 64;
+  if (cached) {
+    if (s.cost.size() < g.num_edges()) s.cost.resize(g.num_edges());
+    par::parallel_for(static_cast<std::size_t>(reach.y0), static_cast<std::size_t>(reach.y1) + 1, 8,
+                      [&](std::size_t lo, std::size_t hi) {
+                        for (int y = static_cast<int>(lo); y < static_cast<int>(hi); ++y) {
+                          for (int x = reach.x0; x < reach.x1; ++x) {
+                            const std::uint32_t e = g.h_edge(x, y);
+                            s.cost[e] = present_cost(g, pen, e, use[e]);
+                          }
+                          if (y < reach.y1)
+                            for (int x = reach.x0; x <= reach.x1; ++x) {
+                              const std::uint32_t e = g.v_edge(x, y);
+                              s.cost[e] = present_cost(g, pen, e, use[e]);
+                            }
+                        }
+                      });
   }
-  add(s, net, added, nullptr, la);
-  s.recompute_box(net, pins);
-  if (la) s.vias[i] = net_vias(s.g, sc, pins, s.edges[i], s.layers[i], [](int, int, int) {});
-  return true;
+  const float* cost = cached ? s.cost.data() : nullptr;
+  if (s.grown.size() < g.num_edges()) s.grown.assign(g.num_edges(), 0);
+  const std::size_t chunk = static_cast<std::size_t>(std::max(1, o.chunk_nets));
+  std::vector<SpecNet> work(chunk);
+  std::vector<std::pair<std::uint32_t, int>> retry, again;
+  std::vector<std::uint32_t> touched, rem;
+  std::vector<std::uint8_t> reml;
+  auto overflowed = [&](std::span<const std::uint32_t> es) {
+    for (std::uint32_t e : es)
+      if (g.overflow(e) > 0.0f) return true;
+    return false;
+  };
+  for (std::size_t next = 0; next < nets.size() || !retry.empty();) {
+    if (ctl && ctl->cancelled()) {
+      st.cancelled = true;
+      break;
+    }
+    std::size_t m = 0;
+    for (; m < retry.size(); ++m) {
+      work[m].k = retry[m].first;
+      work[m].tries = retry[m].second;
+    }
+    for (; m < chunk && next < nets.size(); ++m, ++next) {
+      work[m].k = static_cast<std::uint32_t>(next);
+      work[m].tries = 0;
+    }
+    ++st.chunks;
+    par::parallel_for_each(0, m, [&](std::size_t i) {
+      SpecNet& w = work[i];
+      const Id net = nets[w.k];
+      const auto& E = s.edges[static_cast<std::size_t>(net)];
+      const Region F = region(w.k);
+      thread_local std::vector<int> pins;
+      thread_local std::vector<std::uint32_t> kept;
+      kept.clear();
+      w.old.clear();
+      for (std::uint32_t e : E) (s.edge_in(e, F) ? w.old : kept).push_back(e);
+      if (only_overflowed && !overflowed(w.old)) {
+        w.state = SpecNet::Resolved;
+        return;
+      }
+      pin_nodes(d, g, net, pins);
+      Scratch& sc = scratch(g);
+      sc.next_net();
+      for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
+      const Ctx c{g, sc, o, pen, cost};
+      w.state = connect_net(c, pins, kept, F, Mode::Maze, w.added) ? SpecNet::Routed : SpecNet::Failed;
+      if (w.state == SpecNet::Failed) return;
+      w.box = {};
+      for (int p : pins) w.box.add(g.node_x(p), g.node_y(p));
+      auto cover = [&](std::uint32_t e) {
+        const auto [a, b] = g.ends(e);
+        w.box.add(g.node_x(a), g.node_y(a));
+        w.box.add(g.node_x(b), g.node_y(b));
+      };
+      for (std::uint32_t e : kept) cover(e);
+      for (std::uint32_t e : w.added) cover(e);
+    });
+    const auto tc = Clock::now();
+    again.clear();
+    for (std::size_t i = 0; i < m; ++i) {
+      SpecNet& w = work[i];
+      const Id net = nets[w.k];
+      if (w.state == SpecNet::Routed && only_overflowed && !overflowed(w.old)) w.state = SpecNet::Resolved;
+      if (w.state == SpecNet::Resolved) {
+        ++st.resolved;
+        continue;
+      }
+      if (w.state == SpecNet::Failed) {
+        ++st.skipped;
+        done(w.k, false);
+        continue;
+      }
+      // `added` and `old` are sorted: edges in both do not change.
+      bool conflict = false;
+      if (w.tries < o.max_retries) {
+        std::size_t q = 0;
+        for (std::uint32_t e : w.added) {
+          while (q < w.old.size() && w.old[q] < e) ++q;
+          if (q < w.old.size() && w.old[q] == e) continue;
+          if (s.grown[e] > 0 && static_cast<float>(use[e]) + 1.0f - g.cap(e) > 1e-4f) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (conflict) {
+        ++st.conflicts;
+        again.push_back({w.k, w.tries + 1});
+        continue;
+      }
+      rip(s, net, region(w.k), rem, reml);
+      add(s, net, w.added, nullptr, la);
+      s.box[static_cast<std::size_t>(net)] = w.box;
+      for (std::uint32_t e : w.old) --s.grown[e];
+      for (std::uint32_t e : w.added) ++s.grown[e];
+      touched.insert(touched.end(), w.old.begin(), w.old.end());
+      touched.insert(touched.end(), w.added.begin(), w.added.end());
+      done(w.k, true);
+    }
+    for (std::uint32_t e : touched) {
+      s.grown[e] = 0;
+      if (cached) s.cost[e] = present_cost(g, pen, e, use[e]);
+    }
+    touched.clear();
+    retry.swap(again);
+    st.commit_s += since(tc);
+  }
+  if (la)
+    par::parallel_for(0, nets.size(), 64, [&](std::size_t lo, std::size_t hi) {
+      Scratch& sc = scratch(g);
+      std::vector<int> pins;
+      for (std::size_t k = lo; k < hi; ++k) {
+        const std::size_t i = static_cast<std::size_t>(nets[k]);
+        pin_nodes(d, g, nets[k], pins);
+        s.vias[i] = net_vias(g, sc, pins, s.edges[i], s.layers[i], [](int, int, int) {});
+      }
+    });
+  return st;
 }
 
 NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, const Scope& sc,
@@ -988,8 +1121,10 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
   float pen = static_cast<float>(pen0);
   std::vector<std::uint32_t> marked;
   const std::size_t nn = std::min(s.edges.size(), d.num_nets());
-  double best_of = std::numeric_limits<double>::max();
-  int stall = 0;
+  // best[i]: lowest overflow seen up to iteration i.
+  std::vector<double> best;
+  const std::size_t patience =
+      o.stall_iterations <= 0 ? 0 : static_cast<std::size_t>(std::min(o.stall_iterations, std::max(2, sc.iterations / 2)));
   for (int it = 0; it < sc.iterations; ++it) {
     if (ctl && ctl->cancelled()) {
       st.cancelled = true;
@@ -998,14 +1133,14 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     const auto t0 = Clock::now();
     const double of = scan_overflow(s, sc.window, o.history_increment, &marked, sc.base);
     if (of <= 0.0) break;
-    if (of < best_of * 0.99) {
-      best_of = of;
-      stall = 0;
-    } else if (o.stall_iterations > 0 && ++stall >= o.stall_iterations) {
+    best.push_back(best.empty() ? of : std::min(best.back(), of));
+    if (patience > 0 && best.size() > patience &&
+        best.back() > best[best.size() - 1 - patience] * (1.0 - o.stall_min_gain)) {
       for (std::uint32_t e : marked) s.oflag[e] = 0;
       HLOG_DEBUG_ID(log_rrr, "GRT-0011",
-                    "rrr stopped after {} iterations: overflow {:.4g}, not 1% below {:.4g} for {} iterations", it, of,
-                    best_of, stall);
+                    "rrr stopped after {} iterations: overflow {:.4g}, the last {} iterations lowered the best from "
+                    "{:.4g} to {:.4g} only",
+                    it, of, patience, best[best.size() - 1 - patience], best.back());
       break;
     }
     // Nets that use an overflowed edge, and the window each is rerouted in:
@@ -1069,19 +1204,18 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       cand[k] = cs[k].net;
       wins[k] = cs[k].w;
     }
-    std::atomic<std::size_t> skipped{0};
-    const bool done = run_batches(s, cand, wins, ctl, [&](std::uint32_t k, Scratch& scr) {
-      const Id n = cand[k];
-      const Region F(wins[k], sc.fence.mask, s.g.nx());
-      const bool ok = reroute_one(s, d, o, pen, n, F, sc.la, scr);
-      s.retry_full[static_cast<std::size_t>(n)] = !ok;
-      if (!ok) skipped.fetch_add(1, std::memory_order_relaxed);
-    });
+    const SpecStats sp = run_speculative(
+        s, d, o, pen, cand, sc.fence.b, true, sc.la, ctl,
+        [&](std::uint32_t k) { return Region(wins[k], sc.fence.mask, s.g.nx()); },
+        [&](std::uint32_t k, bool ok) { s.retry_full[static_cast<std::size_t>(cand[k])] = !ok; });
+    const bool done = !sp.cancelled;
     st.ripped += cand.size();
     ++st.iterations;
     HLOG_DEBUG_ID(log_rrr, "GRT-0010",
-                  "rrr iteration {}: overflow {:.4g} on {} edges, rerouted {} nets ({} kept), penalty {:.3g}, {:.3f} s",
-                  it + 1, of, marked.size(), cand.size(), skipped.load(), pen, since(t0));
+                  "rrr iteration {}: overflow {:.4g} on {} edges, {} nets in {} chunks ({} kept, {} already resolved, {} "
+                  "retries), penalty {:.3g}, {:.3f} s ({:.3f} s committing)",
+                  it + 1, of, marked.size(), cand.size(), sp.chunks, sp.skipped, sp.resolved, sp.conflicts, pen,
+                  since(t0), sp.commit_s);
     if (ctl) ctl->stage_progress(prog_lo + (prog_hi - prog_lo) * (it + 1) / std::max(1, sc.iterations),
                                  std::format("rip-up and reroute {}: overflow {:.4g}", it + 1, of));
     if (!done) {
@@ -1332,16 +1466,13 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
 
   // Reroute the selected nets (maze, layers inline).
   if (ctl) ctl->stage_progress(0.0, std::format("reroute {} nets", nets.size()));
-  std::atomic<std::size_t> skipped{0};
+  std::size_t skipped = 0;
   const float pen = opts_.incremental_penalty > 0 ? static_cast<float>(opts_.incremental_penalty) : s.penalty;
   const Region Fr(F, nullptr, s.g.nx());
-  std::vector<GBox> wins(nets.size());
-  for (std::size_t k = 0; k < nets.size(); ++k)
-    wins[k] = s.box[static_cast<std::size_t>(nets[k])].expanded(opts_.maze_margin, s.g.nx(), s.g.ny()).intersect(F);
-  bool ok = run_batches(s, nets, wins, ctl, [&](std::uint32_t k, Scratch& scr) {
-    if (!reroute_one(s, design, opts_, pen, nets[k], Fr, opts_.layer_assignment, scr))
-      skipped.fetch_add(1, std::memory_order_relaxed);
-  });
+  bool ok = !run_speculative(
+                 s, design, opts_, pen, nets, F, false, opts_.layer_assignment, ctl, [&](std::uint32_t) { return Fr; },
+                 [&](std::uint32_t, bool routed) { skipped += !routed; })
+                 .cancelled;
   // Pin keys of the nets now routed to their current pins.
   par::parallel_for(0, nets.size(), 256, [&](std::size_t lo, std::size_t hi) {
     std::vector<int> pins;
@@ -1350,8 +1481,8 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
       s.key[static_cast<std::size_t>(nets[k])] = pin_key(pins);
     }
   });
-  res.nets_rerouted = nets.size() - skipped.load();
-  res.nets_skipped = skipped.load();
+  res.nets_rerouted = nets.size() - skipped;
+  res.nets_skipped = skipped;
   const double t_reroute = since(t0);
 
   // Repair the overflow the reroute caused in the region: only nets with

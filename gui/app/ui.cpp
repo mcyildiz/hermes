@@ -599,6 +599,7 @@ void inspector_panel(App& app, float x, float y, float h) {
 
 int console_callback(ImGuiInputTextCallbackData* d) {
   App& app = *static_cast<App*>(d->UserData);
+  if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) return d->EventChar == '`';  // toggles the console
   if (d->EventFlag == ImGuiInputTextFlags_CallbackHistory && !app.history.empty()) {
     const int n = static_cast<int>(app.history.size());
     if (d->EventKey == ImGuiKey_UpArrow) g_history_pos = g_history_pos < 0 ? n - 1 : std::max(0, g_history_pos - 1);
@@ -655,8 +656,8 @@ void console_panel(App& app, float x, float y, float w, float h) {
   ImGui::PopStyleColor();
   ImGui::SameLine();
   ImGui::SetNextItemWidth(-1);
-  static bool refocus = true;
-  if (refocus) {
+  static bool refocus = false;
+  if (refocus || ImGui::IsWindowAppearing()) {  // ready to type each time it opens
     ImGui::SetKeyboardFocusHere();
     refocus = false;
   }
@@ -664,7 +665,7 @@ void console_panel(App& app, float x, float y, float w, float h) {
                                         : "command (help, place, global_route, timing, qor, save, source, ...)";
   if (ImGui::InputTextWithHint("##in", hint, g_console, sizeof g_console,
                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory |
-                                   ImGuiInputTextFlags_CallbackCompletion,
+                                   ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackCharFilter,
                                console_callback, &app)) {
     std::string line = g_console;
     if (!line.empty()) {
@@ -675,6 +676,7 @@ void console_panel(App& app, float x, float y, float w, float h) {
     g_history_pos = -1;
     refocus = true;
   }
+  app.console_typing = ImGui::IsItemActive();
   if (app.font_mono) ImGui::PopFont();
   ImGui::End();
 }
@@ -1009,6 +1011,7 @@ void draw_ui(App& app) {
     const float cx = app.session.has_design() && app.show_inspector ? W - 342 - 10 - cw : W - 12 - cw;
     chat_panel(app, cx, top, cw, panel_h);
   }
+  app.console_typing = false;
   if (app.show_console) console_panel(app, 12, H - bottom - console_h, W - 24, console_h);
   status_bar(app, W, H);
 

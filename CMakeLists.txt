@@ -137,7 +137,8 @@ if(HERMES_BUILD_GUI OR HERMES_BUILD_TESTS OR HERMES_BUILD_APPS OR HERMES_BUILD_P
     gui/scene/scene.cpp
     gui/scene/session.cpp
     gui/scene/worker.cpp
-    gui/scene/commands.cpp)
+    gui/scene/commands.cpp
+    gui/scene/line_reader.cpp)
   target_include_directories(hermes_gui_scene PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(hermes_gui_scene PUBLIC hermes::core)
   if(NOT MSVC)

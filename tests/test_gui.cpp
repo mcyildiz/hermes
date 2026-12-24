@@ -5,6 +5,7 @@
 // edits refused while a job runs), and console commands.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,7 +16,10 @@
 #include <string>
 #include <thread>
 
+#include <unistd.h>
+
 #include "gui/scene/commands.hpp"
+#include "gui/scene/line_reader.hpp"
 #include "gui/scene/scene.hpp"
 #include "gui/scene/session.hpp"
 #include "gui/scene/worker.hpp"
@@ -493,6 +497,45 @@ void test_route_standalone() {
   CHECK(s.last_route() && s.last_route()->stats.nets_routed > 0);
 }
 
+void test_line_reader() {
+  int p[2];
+  CHECK(pipe(p) == 0);
+  const auto send = [&](const std::string& s) { CHECK(write(p[1], s.data(), s.size()) == static_cast<ssize_t>(s.size())); };
+  std::atomic<int> wakes{0};
+  std::vector<std::string> got;
+  {
+    LineReader r(p[0], [&] { ++wakes; });
+    const auto collect = [&](std::size_t n) {
+      for (const double t0 = now_ms(); got.size() < n && now_ms() - t0 < 5000;) {
+        for (auto& l : r.take()) got.push_back(std::move(l));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    };
+    const double t0 = now_ms();
+    CHECK(r.take().empty());  // No input yet: returns at once.
+    CHECK(now_ms() - t0 < 100);
+    send("place route=1\nhe");
+    collect(1);
+    CHECK(got == std::vector<std::string>{"place route=1"});
+    send("lp\r\n\nqor");  // Split line, CRLF, empty line, no final newline.
+    collect(3);
+    CHECK(!r.ended());
+    close(p[1]);
+    collect(4);
+    CHECK((got == std::vector<std::string>{"place route=1", "help", "", "qor"}));
+    CHECK(r.ended());
+    CHECK(wakes >= 3);
+  }
+  close(p[0]);
+  // Stops while it waits for input that never comes.
+  CHECK(pipe(p) == 0);
+  const double t0 = now_ms();
+  { LineReader r(p[0], {}); }
+  CHECK(now_ms() - t0 < 1000);
+  close(p[0]);
+  close(p[1]);
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +557,7 @@ int main() {
       {"commands", test_commands},
       {"step_commands", test_step_commands},
       {"route_standalone", test_route_standalone},
+      {"line_reader", test_line_reader},
   };
   for (const auto& t : tests) {
     const int before = g_failures;

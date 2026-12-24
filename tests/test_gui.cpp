@@ -20,11 +20,13 @@
 
 #include "gui/scene/commands.hpp"
 #include "gui/scene/layer_info.hpp"
+#include "gui/scene/layer_usage.hpp"
 #include "gui/scene/line_reader.hpp"
 #include "gui/scene/scene.hpp"
 #include "gui/scene/session.hpp"
 #include "gui/scene/worker.hpp"
 #include "hermes/db/geometry.hpp"
+#include "hermes/qor/qor.hpp"
 #include "hermes/db/synthetic.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/log/log.hpp"
@@ -637,6 +639,53 @@ void test_route_standalone() {
   CHECK(s.last_route() && s.last_route()->stats.nets_routed > 0);
 }
 
+// The overflow view: the QoR report's numbers for one layer, sums within a
+// direction, never across directions; and routes bring their usage along.
+void test_overflow_view() {
+  Session s;
+  s.adopt(small(3000, SyntheticOptions::Placement::Ordered));
+  CHECK(!s.usage());
+  StubView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  ScriptRunner sr;
+  sr.add({"global_route", "qor"});
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && s.qor());
+  const auto u = s.usage();
+  CHECK(u != nullptr);
+  if (!u || !s.qor()) return;
+  // Less room, so that something overflows.
+  RouteUsage3D t = *u;
+  for (auto& c : t.capacity)
+    for (std::size_t k = 0; k < c.size(); ++k) c[k] *= k % 3 ? 0.2f : 1.0f;
+  Design d = small(3000, SyntheticOptions::Placement::Ordered);
+  const QorReport q = compute_qor(d, {}, &t);
+  CHECK(q.congestion.total_overflow > 0);
+  const int L = t.num_layers();
+  for (int l = 0; l < L; ++l) {
+    const ScalarImage img = overflow_image(t, 1u << l);
+    double over = 0;
+    for (const float x : img.values) over += x > 0 ? x : 0;
+    CHECK(std::abs(over - q.congestion.layers[static_cast<std::size_t>(l)].overflow) <= 1e-4 * (1 + over));
+  }
+  std::uint32_t dir[2] = {0, 0};
+  for (int l = 0; l < L; ++l) dir[t.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical] |= 1u << l;
+  const ScalarImage h = overflow_image(t, dir[0]), w = overflow_image(t, dir[1]), both = overflow_image(t, dir[0] | dir[1]);
+  for (std::size_t k = 0; k < both.values.size(); ++k) {
+    float sum = 0;
+    for (int l = 0; l < L; ++l)
+      if ((dir[0] >> l) & 1u) sum += t.demand[static_cast<std::size_t>(l)][k] - t.capacity[static_cast<std::size_t>(l)][k];
+    CHECK(h.values[k] == kNoTracks || std::abs(h.values[k] - sum) < 1e-2f);
+    CHECK(both.values[k] == std::max(h.values[k], w.values[k]));
+  }
+  CHECK(overflow_text(t, dir[0] | dir[1], {t.grid.region().xlo - 1, 0}).empty());
+  const std::string text = overflow_text(t, dir[0] | dir[1], t.grid.bin_rect(1, 2).center());
+  CHECK(text.starts_with("GCell 1, 2\nH ") && text.find("\nV ") != std::string::npos);
+  s.adopt(small(300));
+  CHECK(!s.usage());
+}
+
 void test_line_reader() {
   int p[2];
   CHECK(pipe(p) == 0);
@@ -699,6 +748,7 @@ int main() {
       {"commands", test_commands},
       {"step_commands", test_step_commands},
       {"route_standalone", test_route_standalone},
+      {"overflow_view", test_overflow_view},
       {"line_reader", test_line_reader},
   };
   for (const auto& t : tests) {

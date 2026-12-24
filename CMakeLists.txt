@@ -134,6 +134,7 @@ if(HERMES_BUILD_GUI OR HERMES_BUILD_TESTS OR HERMES_BUILD_APPS OR HERMES_BUILD_P
   add_library(hermes_gui_scene STATIC
     gui/scene/layers.cpp
     gui/scene/layer_info.cpp
+    gui/scene/layer_usage.cpp
     gui/scene/scene.cpp
     gui/scene/session.cpp
     gui/scene/worker.cpp

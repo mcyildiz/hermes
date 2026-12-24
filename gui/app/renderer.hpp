@@ -54,6 +54,9 @@ struct ImageStyle {
   bool mono = false;            ///< Use `color` with alpha = value (density LOD) instead of the colormap.
   Color color;
   bool linear = false;          ///< Bilinear filtering (density LOD) instead of crisp bins.
+  /// Signed values: < 0 blue (deepest at vmin), > 0 yellow to red (at vmax).
+  /// Values below -1e29 draw nothing.
+  bool diverging = false;
   bool transparent_zero = true; ///< Values <= vmin draw nothing.
 };
 

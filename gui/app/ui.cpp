@@ -6,6 +6,7 @@
 #include <cstring>
 #include <format>
 
+#include "gui/scene/layer_usage.hpp"
 #include "gui/app/app.hpp"
 #include "hermes/par/parallel.hpp"
 #include "imgui.h"
@@ -68,6 +69,60 @@ ImU32 heat_color(float t) {
   const float u = (t - st[k].t) / (st[k + 1].t - st[k].t);
   auto l = [&](float a, float b) { return a + (b - a) * u; };
   return ImGui::ColorConvertFloat4ToU32(ImVec4(l(st[k].r, st[k + 1].r), l(st[k].g, st[k + 1].g), l(st[k].b, st[k + 1].b), 1));
+}
+
+/// The overflow view's colors (as in the image shader): v in tracks.
+ImU32 overflow_color(float v, float vmin, float vmax) {
+  const float s = v > 0 ? std::clamp(v / std::max(1e-6f, vmax), 0.0f, 1.0f) : std::clamp(v / std::min(-1e-6f, vmin), 0.0f, 1.0f);
+  const auto mix = [&](float a, float b) { return a + (b - a) * s; };
+  return ImGui::ColorConvertFloat4ToU32(v > 0 ? ImVec4(1, mix(0.82f, 0.1f), mix(0.2f, 0.16f), 1)
+                                              : ImVec4(mix(0.62f, 0.08f), mix(0.78f, 0.2f), mix(0.8f, 0.62f), 1));
+}
+
+/// Free tracks on the left, overflow on the right, both halves equally wide.
+void overflow_legend(float vmin, float vmax) {
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  const float w = ImGui::GetContentRegionAvail().x, h = 10;
+  const int n = 12;
+  for (int i = 0; i < n; ++i) {
+    const float a = p.x + 0.5f * w * i / n, b = p.x + 0.5f * w * (i + 1) / n;
+    dl->AddRectFilled({a, p.y}, {b, p.y + h}, overflow_color(vmin * (1 - (i + 0.5f) / n), vmin, vmax));
+    dl->AddRectFilled({a + 0.5f * w, p.y}, {b + 0.5f * w, p.y + h}, overflow_color(vmax * (i + 0.5f) / n, vmin, vmax));
+  }
+  ImGui::Dummy({w, h + 2});
+  ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+  ImGui::Text("%.4g free", -vmin);
+  const std::string right = std::format("{:.4g} over", vmax);
+  ImGui::SameLine(std::max(0.0f, w - ImGui::CalcTextSize(right.c_str()).x + ImGui::GetStyle().WindowPadding.x));
+  ImGui::TextUnformatted(right.c_str());
+  ImGui::PopStyleColor();
+}
+
+/// Under the heatmap choice while the overflow view is on.
+void overflow_notes(App& app) {
+  const auto u = app.session.usage();
+  const std::uint32_t metals = app.visible_metals();
+  ImGui::PushStyleColor(ImGuiCol_Text, app.session.routes_stale() ? kWarn : kMuted);
+  if (!u) ImGui::TextWrapped("No routes yet. Run Route to see the tracks they use.");
+  else if (!metals) ImGui::TextWrapped("Turn on one or more routing layers above.");
+  else {
+    if (app.session.routes_stale()) ImGui::TextWrapped("The design changed after routing. Run Route to update.");
+    static const void* of = nullptr;  // The text of the last (usage, layers): summing up is not free.
+    static std::uint32_t of_metals = 0;
+    static std::string text;
+    if (of != u.get() || of_metals != metals) {
+      text = overflow_summary(*u, metals) + "\nHover a GCell for its numbers.";
+      of = u.get();
+      of_metals = metals;
+    }
+    ImGui::TextWrapped("%s", text.c_str());
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Tracks used minus tracks available, per GCell (as in the QoR report).\n"
+                        "Layers of the same direction are added up. With H and V layers on,\n"
+                        "a GCell has the color of its worse direction.");
+  }
+  ImGui::PopStyleColor();
 }
 
 void legend(float vmin, float vmax, const std::string& unit) {
@@ -369,13 +424,13 @@ void layers_panel(App& app, float x, float y, float h) {
   if (ImGui::BeginCombo("##heat", cur)) {
     if (ImGui::Selectable("Off", app.heatmap < 0)) app.heatmap = -1;
     for (std::size_t i = 0; i < app.heatmaps.size(); ++i) {
-      if (i == 2) ImGui::Separator();
+      if (i == kLiveMaps) ImGui::Separator();
       if (ImGui::Selectable(app.heatmaps[i].name.c_str(), app.heatmap == static_cast<int>(i))) {
         std::string why;
         app.set_heatmap(app.heatmaps[i].key, &why);
       }
     }
-    if (app.heatmaps.size() <= 2) {
+    if (app.heatmaps.size() <= kLiveMaps) {
       ImGui::Separator();
       ImGui::BeginDisabled();
       ImGui::Selectable("QoR maps: run QoR or a flow");
@@ -386,11 +441,14 @@ void layers_panel(App& app, float x, float y, float h) {
   if (app.heatmap >= 0) {
     ImGui::SetNextItemWidth(-1);
     ImGui::SliderFloat("##alpha", &app.heat_alpha, 0.05f, 1.0f, "opacity %.2f");
-    legend(app.heat_vmin, app.heat_vmax, app.heatmaps[static_cast<std::size_t>(app.heatmap)].unit);
+    if (app.overflow_on()) overflow_legend(app.heat_vmin, app.heat_vmax);
+    else legend(app.heat_vmin, app.heat_vmax, app.heatmaps[static_cast<std::size_t>(app.heatmap)].unit);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::DragFloatRange2("##range", &app.heat_vmin, &app.heat_vmax, 0.01f, -1e9f, 1e9f, "min %.3g", "max %.3g"))
       app.heat_auto_range = false;
-    if (app.heatmaps[static_cast<std::size_t>(app.heatmap)].live) {
+    if (app.overflow_on()) {
+      overflow_notes(app);
+    } else if (app.heatmaps[static_cast<std::size_t>(app.heatmap)].live) {
       ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
       ImGui::TextWrapped("Live: follows the design while engines run.");
       ImGui::PopStyleColor();
@@ -1077,8 +1135,12 @@ void draw_ui(App& app) {
   status_bar(app, W, H);
 
   // Hover tooltip and box-zoom rubber band.
-  if (!app.hover.empty() && !io.WantCaptureMouse && !(app.hover == app.selection)) {
-    const std::string t = app.describe(app.hover);
+  if (!io.WantCaptureMouse) {
+    std::string t = app.hover.empty() || app.hover == app.selection ? std::string() : app.describe(app.hover);
+    if (const auto u = app.session.usage(); u && app.overflow_on() && app.visible_metals() && ImGui::IsMousePosValid()) {
+      const std::string g = overflow_text(*u, app.visible_metals(), app.screen_to_world(app.mouse_x, app.mouse_y));
+      if (!g.empty()) t = t.empty() ? g : g + "\n\n" + t;
+    }
     if (!t.empty()) ImGui::SetTooltip("%s", t.c_str());
   }
   if (const int bb = app.box_button(); bb >= 0) {

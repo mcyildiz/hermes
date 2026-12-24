@@ -117,6 +117,7 @@ void Session::install(std::unique_ptr<Loaded> l) {
   route_.reset();
   timing_.reset();
   routes_.reset();
+  usage_.reset();
   routes_version_ = 0;
   engines_ = std::make_unique<FlowEngines>();
   undo_.clear();
@@ -223,6 +224,7 @@ bool Session::start_task(std::string kind, SessionTask task, bool edits, std::st
           if (!edits && !out->route && !ctl.cancelled()) return;  // timing, QoR, save
           out->routes_changed = true;
           out->routes = eng->router.shapes(*d);
+          if (out->routes) out->usage = std::make_shared<RouteUsage3D>(eng->router.route_usage(*d));
           out->routes_version = eng->routed_version;
         };
         try {
@@ -335,6 +337,7 @@ void Session::poll() {
   std::shared_ptr<TaskOutput> out = std::move(task_out_);
   if (out && out->routes_changed) {
     routes_ = std::move(out->routes);
+    usage_ = std::move(out->usage);
     routes_version_ = out->routes_version;
   }
   if (out && st == JobState::Done) {

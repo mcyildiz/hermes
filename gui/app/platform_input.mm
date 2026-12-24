@@ -37,7 +37,8 @@ double platform_take_magnify() {
 bool platform_last_scroll_precise() { return g_precise; }
 
 void platform_set_app_icon() {
-  // An "H" of two cell columns joined by a wire with vias, on a dark tile.
+  // Rows of placed cells with one routed net stepping up through them. It has
+  // no letter, wing or staff: other Hermes and "H" logos use those.
   // Drawn on demand at whatever size macOS asks for, so there is no file.
   NSImage* icon = [NSImage imageWithSize:NSMakeSize(512, 512)
                                  flipped:NO
@@ -54,17 +55,37 @@ void platform_set_app_icon() {
                                   blue:(v & 255) / 255.0
                                  alpha:1.0];
     };
-    [rgb(0x18202c) setFill];
+    [rgb(0x2b1638) setFill];
     [box(50, 50, 412, 412, 92) fill];
-    [rgb(0x5b9cf0) setFill];
-    for (int i = 0; i < 3; ++i) {
-      [box(138, 132 + 86 * i, 76, 76, 10) fill];
-      [box(298, 132 + 86 * i, 76, 76, 10) fill];
+    // Cells, in four rows from the bottom, leaving channels for the wire.
+    struct Bar { int row, x, w, color; };
+    static constexpr Bar kCells[] = {
+        {0, 108, 88, 0xf2e6d8}, {0, 246, 60, 0xe8687a},  {0, 320, 84, 0x8d5a9e},
+        {1, 108, 88, 0x8d5a9e}, {1, 246, 98, 0xf2e6d8},  {1, 358, 46, 0xe8687a},
+        {2, 108, 88, 0xe8687a},
+        {3, 108, 60, 0xf2e6d8}, {3, 182, 120, 0x8d5a9e}, {3, 316, 88, 0xe8687a},
+    };
+    for (const Bar& c : kCells) {
+      [rgb(c.color) setFill];
+      [box(c.x, 112 + 76 * c.row, c.w, 60, 8) fill];
     }
-    [rgb(0xf5b942) setFill];
-    [box(166, 246, 180, 20, 0) fill];
-    [box(156, 236, 40, 40, 4) fill];
-    [box(316, 236, 40, 40, 4) fill];
+    // The net from a pin of the lower left cell to one of the upper right.
+    // `g` widens it: first a dark outline, then the wire.
+    const auto net = [&](CGFloat g) {
+      const auto bar = [&](CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1, CGFloat h) {
+        [box(x0 - h - g, y0 - h - g, x1 - x0 + 2 * (h + g), y1 - y0 + 2 * (h + g), 4) fill];
+      };
+      bar(152, 142, 221, 142, 11);
+      bar(221, 142, 221, 294, 11);
+      bar(221, 294, 360, 294, 11);
+      bar(360, 294, 360, 370, 11);
+      bar(152, 142, 152, 142, 19);
+      bar(360, 370, 360, 370, 19);
+    };
+    [rgb(0x2b1638) setFill];
+    net(7);
+    [rgb(0x35e0b0) setFill];
+    net(0);
     return YES;
   }];
   NSApp.applicationIconImage = icon;

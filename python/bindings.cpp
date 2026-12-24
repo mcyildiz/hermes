@@ -1222,7 +1222,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readonly("threads", &par::StageTime::threads);
 
   py::class_<RuntimeReport>(m, "RuntimeReport",
-                            "Runtime of one step: time per instance or net, threads, CPU vs wall time. str() is the table.")
+                            "Runtime of one step: seconds per 1M instances or nets (scaled from this run), threads, CPU vs wall time. str() is the table.")
       .def_readonly("step", &RuntimeReport::step)
       .def_readonly("item", &RuntimeReport::item)
       .def_readonly("items", &RuntimeReport::items)
@@ -1232,8 +1232,8 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readonly("gpu", &RuntimeReport::gpu)
       .def_readonly("gpu_threads", &RuntimeReport::gpu_threads)
       .def_property_readonly("total", &RuntimeReport::total)
-      .def_property_readonly("wall_us_per_item", &RuntimeReport::wall_us_per_item)
-      .def_property_readonly("cpu_us_per_item", &RuntimeReport::cpu_us_per_item)
+      .def_property_readonly("wall_s_per_million", &RuntimeReport::wall_s_per_million)
+      .def_property_readonly("cpu_s_per_million", &RuntimeReport::cpu_s_per_million)
       .def_property_readonly("cores_busy", &RuntimeReport::cores_busy)
       .def("__str__", &RuntimeReport::text);
 

@@ -27,8 +27,8 @@ par::StageTime RuntimeReport::total() const {
   return t;
 }
 
-double RuntimeReport::wall_us_per_item() const { return ratio(1e6 * total().wall_s, static_cast<double>(items)); }
-double RuntimeReport::cpu_us_per_item() const { return ratio(1e6 * total().cpu_s, static_cast<double>(items)); }
+double RuntimeReport::wall_s_per_million() const { return ratio(1e6 * total().wall_s, static_cast<double>(items)); }
+double RuntimeReport::cpu_s_per_million() const { return ratio(1e6 * total().cpu_s, static_cast<double>(items)); }
 double RuntimeReport::cores_busy() const {
   const par::StageTime t = total();
   return ratio(t.cpu_s, t.wall_s);
@@ -40,15 +40,16 @@ std::string RuntimeReport::text() const {
                                 items == 1 ? "" : "s");
   if (stages.empty()) return out + ", nothing measured";
   if (items > 0)
-    out += std::format(", {:.2f} us wall and {:.2f} us CPU per {}", wall_us_per_item(), cpu_us_per_item(), item);
+    out += std::format("; per 1M {}s: {:.2f} s wall, {:.2f} s CPU (scaled from this run's {}, not a measured 1M run)", item,
+                       wall_s_per_million(), cpu_s_per_million(), items);
   out += std::format("\n  CPU threads: {} used of {} allowed ({} cores); CPU time {:.3f} s / wall time {:.3f} s = {:.2f} cores busy ({:.0f}%)",
                      sum.threads, threads_available, cores, sum.cpu_s, sum.wall_s, cores_busy(),
                      100.0 * ratio(cores_busy(), threads_available));
   if (!gpu.empty())
     out += std::format("\n  GPU ({}): {} threads; busy {:.3f} s = {:.0f}% of wall time", gpu, gpu_threads, sum.gpu_s,
                        100.0 * ratio(sum.gpu_s, sum.wall_s));
-  out += std::format("\n  {:<22}{:>10}{:>10}{:>14}{:>14}{:>9}{:>10}", "step", "wall s", "CPU s", "wall us/" + item.substr(0, 4),
-                     "CPU us/" + item.substr(0, 4), "threads", "CPU/wall");
+  out += std::format("\n  {:<22}{:>10}{:>10}{:>14}{:>14}{:>9}{:>10}", "step", "wall s", "CPU s", "wall s/1M",
+                     "CPU s/1M", "threads", "CPU/wall");
   if (!gpu.empty()) out += std::format("{:>10}", "GPU s");
   auto row = [&](const par::StageTime& s) {
     const double n = static_cast<double>(items);

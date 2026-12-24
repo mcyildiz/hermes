@@ -16,7 +16,7 @@
 //   QorReport q = qor_design(d, eng);        // uses the router's routes when it has them
 //
 // Placement, legalization and routing steps end by logging a runtime report
-// (runtime_report.hpp): time per instance or net, threads, CPU vs wall time.
+// (runtime_report.hpp): time per 1M instances or nets, threads, CPU vs wall time.
 
 #include <optional>
 #include <string>

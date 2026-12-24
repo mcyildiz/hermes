@@ -40,7 +40,7 @@ struct FlowReport {
   bool has_qor = false;
   QorReport qor;            ///< End-of-run report (FlowOptions::report_qor).
   /// Runtime reports of the steps that ran, in order: placement, global
-  /// route, detailed route (time per instance / net, threads, CPU vs wall).
+  /// route, detailed route (time per 1M instances / nets, threads, CPU vs wall).
   std::vector<RuntimeReport> runtime;
   /// Wall time per stage, in order ("placement", "global route", ...).
   std::vector<std::pair<std::string, double>> stage_seconds;

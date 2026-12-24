@@ -1,7 +1,7 @@
 #pragma once
 
-// Runtime of one flow step: time per instance (placement) or per net
-// (routing) for each stage, threads used, and CPU time against wall time.
+// Runtime of one flow step: seconds per 1 million instances (placement) or
+// nets (routing), scaled linearly from this run, for each stage, threads used, and CPU time against wall time.
 // The steps (flow/steps.hpp) fill one, log it on channel "flow.runtime"
 // when they end, and return it with their result.
 
@@ -27,8 +27,10 @@ struct RuntimeReport {
 
   /// Sum over the stages; threads = most used by any stage.
   par::StageTime total() const;
-  double wall_us_per_item() const;
-  double cpu_us_per_item() const;
+  /// Seconds per 1 million items: this run's time / items * 1e6. A rate, not
+  /// a prediction for a design with 1M items.
+  double wall_s_per_million() const;
+  double cpu_s_per_million() const;
   /// CPU time / wall time: the average number of cores kept busy.
   double cores_busy() const;
   /// The table that is logged.

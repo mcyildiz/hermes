@@ -43,7 +43,7 @@ def test_flow():
     assert report.global_route.wirelength > 0
     place, route = report.runtime
     assert (place.item, route.item) == ("instance", "net")
-    assert place.wall_us_per_item > 0 and place.total.threads >= 1
+    assert place.wall_s_per_million > 0 and place.total.threads >= 1
     assert "global placement" in str(place)
     assert d.cell(1).fixed  # macro fixed after macro legalization
 

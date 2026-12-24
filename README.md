@@ -297,9 +297,10 @@ report = job.result()
 
 Placement, legalization and routing steps end with a table (log channel
 `flow.runtime`; `--log flow.runtime=off` hides it): wall and CPU time per
-stage and per instance (placement: movable cells and macros) or per net
-(routing: nets routed), CPU threads used, and CPU time / wall time, the
-average number of cores kept busy. A GPU backend gets its own line and column.
+stage, in seconds and in seconds per 1 million instances (placement: movable
+cells and macros) or nets (routing: nets routed), scaled from this run's size.
+It also gives the CPU threads used, and CPU time / wall time, the average number
+of cores kept busy. A GPU backend gets its own line and column.
 
 `par::StageClock` (`hermes/par/stage_clock.hpp`) measures it. CPU time covers
 the calling thread and the pool workers while they run this step's blocks, not

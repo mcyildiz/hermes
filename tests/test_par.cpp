@@ -750,7 +750,15 @@ void test_runtime_report() {
   // Nothing rerouted: no division by zero.
   RuntimeReport none = r.runtime[1];
   none.items = 0;
-  CHECK(none.wall_us_per_item() == 0.0 && none.text().find("nan") == std::string::npos);
+  // 0.5 s for 250k instances is a rate of 2 s per million.
+  RuntimeReport m;
+  m.step = "placement";
+  m.item = "instance";
+  m.items = 250000;
+  m.stages = {{.name = "global placement", .wall_s = 0.5, .cpu_s = 2.0, .threads = 4}};
+  CHECK(std::abs(m.wall_s_per_million() - 2.0) < 1e-12 && std::abs(m.cpu_s_per_million() - 8.0) < 1e-12);
+  CHECK(m.text().find("per 1M instances: 2.00 s wall, 8.00 s CPU (scaled") != std::string::npos);
+  CHECK(none.wall_s_per_million() == 0.0 && none.text().find("nan") == std::string::npos);
 }
 
 }  // namespace

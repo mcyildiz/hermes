@@ -31,7 +31,7 @@ struct ViewXform {
   double world_per_px() const { return 1.0 / scale; }
 };
 
-enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Count };
+enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Tracks, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Count };
 enum class ImageId : int { Density, Heatmap, Count };
 
 struct DrawStyle {
@@ -54,6 +54,9 @@ struct ImageStyle {
   bool mono = false;            ///< Use `color` with alpha = value (density LOD) instead of the colormap.
   Color color;
   bool linear = false;          ///< Bilinear filtering (density LOD) instead of crisp bins.
+  /// Signed values: < 0 blue (deepest at vmin), > 0 yellow to red (at vmax).
+  /// Values below -1e29 draw nothing.
+  bool diverging = false;
   bool transparent_zero = true; ///< Values <= vmin draw nothing.
 };
 

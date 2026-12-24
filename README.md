@@ -595,6 +595,24 @@ out live. While a job runs: view, zoom, pan, layers, select, inspect,
 heatmaps and read-only console commands all work; edits (move, undo, open,
 run) are refused with a message. Cancel stops the job at its next safe point.
 
+### Layer rules, tracks and overflow
+
+`layer_info [layer]` lists each routing layer's default width, spacing, pitch
+(when it is more than width + spacing), sheet resistance, area and edge
+capacitance, and tracks. They come from the technology LEF (or a Bookshelf
+`.route` file) and the DEF `TRACKS`; `*` marks a value hermes derived and `-` one
+the design does not give.
+
+**Tracks** (`layer tracks on`) draws the preferred-direction tracks of the
+visible routing layers once they are a few pixels apart. A design without
+`TRACKS` gets them from the pitch and the LEF `OFFSET`, and the panel says so.
+
+The **Overflow (visible layers)** heatmap (`heatmap overflow`) follows the
+visible routing layers after a global route: tracks used minus tracks available
+per GCell, blue where free, yellow to red where over. Layers of one direction are
+added up. With both directions on, a GCell has the color of its worse one; hover
+it for the exact numbers per direction and layer. They are the QoR report's.
+
 ### Wires
 
 The GUI draws the global router's own routes, each wire on the layer the router
@@ -643,7 +661,7 @@ One command registry serves the console, `-c`/`--script`, `hermes shell`,
 Python (`hermes.Console`) and the AI assistant's tools. `help` lists commands: the steps
 (`place global_place legalize global_route timing qor flow`), `open synth
 cancel wait settle report results save write source select find clear zoom
-zoomfrac click ndr layer layers heatmap heatmaps move undo info threads screenshot panel
+zoomfrac click ndr layer layers layer_info heatmap heatmaps move undo info threads screenshot panel
 frames sleep bench_frames bench_report echo quit`. One `ScriptRunner`
 (`gui/scene/commands.hpp`) runs startup commands, command files, queued
 console input and the headless modes the same way: a step waits for the

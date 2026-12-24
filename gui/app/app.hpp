@@ -38,6 +38,9 @@ struct HeatmapEntry {
   bool live = false;  ///< Follows the design while engines run.
 };
 
+/// Heatmaps that exist without a QoR report: cell density, pin density, overflow.
+inline constexpr std::size_t kLiveMaps = 3;
+
 struct FrameStats {
   double cpu_ms = 0;       ///< App update + draw submission (no vsync wait).
   double frame_ms = 0;     ///< Wall time between frames.
@@ -162,6 +165,12 @@ class App final : public ViewApi {
   const ViewXform& view() const { return view_; }
   bool density_mode() const { return density_mode_; }
   bool detail_wanted() const { return detail_wanted_; }
+  /// The overflow view (it follows the visible routing layers) is on.
+  bool overflow_on() const;
+  /// Visible routing layers, bit l = stack layer l.
+  std::uint32_t visible_metals() const { return layers.visible_mask() >> LayerSet::kFirstMetal; }
+  /// Tracks of a visible layer are too close together to draw at this zoom.
+  bool tracks_too_dense() const { return tracks_too_dense_; }
   Point screen_to_world(double sx, double sy) const;  ///< Framebuffer pixels.
   void zoom_at(double sx, double sy, double factor);
   void pan_px(double dx, double dy);
@@ -239,9 +248,11 @@ class App final : public ViewApi {
   std::shared_ptr<const Detail> detail_;
   const void* heat_src_ = nullptr;  // source of the uploaded heatmap image
   int heat_idx_ = -2;
+  std::uint32_t heat_metals_ = 0;   // layers in the uploaded overflow image
   std::uint64_t requested_scene_version_ = ~std::uint64_t{0};
   double last_scene_request_ms_ = 0, last_detail_request_ms_ = 0;
-  bool density_mode_ = false, detail_wanted_ = false;
+  bool density_mode_ = false, detail_wanted_ = false, tracks_too_dense_ = false;
+  std::vector<Instance> track_lines_;  ///< Reused every frame.
   Rect detail_window_;
   DetailOptions pending_detail_;
   std::uint64_t pending_detail_version_ = 0;

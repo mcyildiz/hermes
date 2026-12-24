@@ -152,6 +152,9 @@ class Design {
   /// Routing layers bottom to top (from a technology LEF; may be empty).
   void set_routing_layers(std::vector<RoutingLayer> layers);
   std::span<const RoutingLayer> routing_layers() const { return routing_layers_; }
+  /// Routing tracks of the input (DEF TRACKS; may be empty).
+  void set_tracks(std::vector<TrackGrid> tracks);
+  std::span<const TrackGrid> tracks() const { return tracks_; }
   /// Non-default routing rules of the input; nets refer to them by index
   /// (Net::rule).
   void set_route_rules(std::vector<RouteRule> rules);
@@ -382,6 +385,7 @@ class Design {
   NameTable site_names_;
   RouteGrid route_grid_;
   std::vector<RoutingLayer> routing_layers_;
+  std::vector<TrackGrid> tracks_;
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
   NameTable master_names_;

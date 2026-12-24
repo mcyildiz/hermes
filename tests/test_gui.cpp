@@ -19,11 +19,14 @@
 #include <unistd.h>
 
 #include "gui/scene/commands.hpp"
+#include "gui/scene/layer_info.hpp"
+#include "gui/scene/layer_usage.hpp"
 #include "gui/scene/line_reader.hpp"
 #include "gui/scene/scene.hpp"
 #include "gui/scene/session.hpp"
 #include "gui/scene/worker.hpp"
 #include "hermes/db/geometry.hpp"
+#include "hermes/qor/qor.hpp"
 #include "hermes/db/synthetic.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/log/log.hpp"
@@ -215,6 +218,41 @@ void test_detail_window() {
   o.max_segments = 10;
   auto small_det = build_detail(*sc, o);
   CHECK(small_det->truncated && small_det->wires.size() == 10);
+}
+
+// The layer report marks what the input does not give, and tracks come from
+// the design's TRACKS or else from the pitch.
+void test_layer_info() {
+  Design d = small(300);
+  auto has = [](const std::string& s, const char* w) { return s.find(w) != std::string::npos; };
+  const auto assumed = make_tech_info(d);
+  CHECK(has(layer_report(*assumed, 1.0), "assumed") && has(layer_report(*assumed, 1.0), "not given"));
+  CHECK(layer_report(*assumed, 1.0, "nosuch").empty() && layer_report(*assumed, 1.0, "tracks").empty());
+  for (std::size_t l = 0; l < assumed->rules.size(); ++l) CHECK(assumed->tracks_derived[l]);
+
+  RoutingLayer a, b;
+  a.name = "A", a.pitch = 200, a.width = 100, a.spacing = 100, a.res_sq = 0.2, a.cap_area = 1e-4, a.cap_edge = 5e-5;
+  b.name = "B", b.dir = LayerDir::Vertical, b.pitch = 250, b.width = 100, b.spacing = 100, b.offset = 50;
+  d.set_routing_layers({a, b});
+  const Rect die = d.die();
+  // The vertical TRACKS of a horizontal layer are not its wrong-way business.
+  d.set_tracks({{0, LayerDir::Horizontal, die.ylo + 70, 200, 5}, {0, LayerDir::Vertical, 0, 200, 9}});
+  const auto t = make_tech_info(d);
+  const std::string r = layer_report(*t, 1000.0);
+  CHECK(has(r, "= w+s") && has(r, "0.25") && has(r, "2*") && has(r, "0.11*"));  // 0.2 / 0.1; 1000 * (1e-5 + 1e-4)
+  CHECK(!has(layer_report(*t, 1000.0, "A"), "\nB "));
+  CHECK(!t->tracks_derived[0] && t->tracks_derived[1]);
+  std::vector<Instance> v;
+  CHECK(visible_tracks(*t, 0, die, {die.xlo, die.ylo}, 1.0, 5.0, v) && v.size() == 5);
+  CHECK(v[0].y0 == 70.0f && v[4].y0 == 870.0f && v[0].x1 == static_cast<float>(die.width()));
+  v.clear();
+  // A window: exactly the tracks inside it; and none when too close.
+  CHECK(visible_tracks(*t, 0, {die.xlo, die.ylo + 270, die.xhi, die.ylo + 669}, {die.xlo, die.ylo}, 1.0, 5.0, v) && v.size() == 2);
+  v.clear();
+  CHECK(!visible_tracks(*t, 0, die, {die.xlo, die.ylo}, 0.01, 5.0, v) && v.empty());
+  visible_tracks(*t, 1, die, {0, 0}, 1.0, 5.0, v);
+  CHECK(!v.empty());
+  for (const Instance& i : v) CHECK(static_cast<Dbu>(i.x0) % 250 == 50 && i.x0 == i.x1);
 }
 
 void test_pick() {
@@ -603,6 +641,53 @@ void test_route_standalone() {
   CHECK(s.last_route() && s.last_route()->stats.nets_routed > 0);
 }
 
+// The overflow view: the QoR report's numbers for one layer, sums within a
+// direction, never across directions; and routes bring their usage along.
+void test_overflow_view() {
+  Session s;
+  s.adopt(small(3000, SyntheticOptions::Placement::Ordered));
+  CHECK(!s.usage());
+  StubView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  ScriptRunner sr;
+  sr.add({"global_route", "qor"});
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && s.qor());
+  const auto u = s.usage();
+  CHECK(u != nullptr);
+  if (!u || !s.qor()) return;
+  // Less room, so that something overflows.
+  RouteUsage3D t = *u;
+  for (auto& c : t.capacity)
+    for (std::size_t k = 0; k < c.size(); ++k) c[k] *= k % 3 ? 0.2f : 1.0f;
+  Design d = small(3000, SyntheticOptions::Placement::Ordered);
+  const QorReport q = compute_qor(d, {}, &t);
+  CHECK(q.congestion.total_overflow > 0);
+  const int L = t.num_layers();
+  for (int l = 0; l < L; ++l) {
+    const ScalarImage img = overflow_image(t, 1u << l);
+    double over = 0;
+    for (const float x : img.values) over += x > 0 ? x : 0;
+    CHECK(std::abs(over - q.congestion.layers[static_cast<std::size_t>(l)].overflow) <= 1e-4 * (1 + over));
+  }
+  std::uint32_t dir[2] = {0, 0};
+  for (int l = 0; l < L; ++l) dir[t.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical] |= 1u << l;
+  const ScalarImage h = overflow_image(t, dir[0]), w = overflow_image(t, dir[1]), both = overflow_image(t, dir[0] | dir[1]);
+  for (std::size_t k = 0; k < both.values.size(); ++k) {
+    float sum = 0;
+    for (int l = 0; l < L; ++l)
+      if ((dir[0] >> l) & 1u) sum += t.demand[static_cast<std::size_t>(l)][k] - t.capacity[static_cast<std::size_t>(l)][k];
+    CHECK(h.values[k] == kNoTracks || std::abs(h.values[k] - sum) < 1e-2f);
+    CHECK(both.values[k] == std::max(h.values[k], w.values[k]));
+  }
+  CHECK(overflow_text(t, dir[0] | dir[1], {t.grid.region().xlo - 1, 0}).empty());
+  const std::string text = overflow_text(t, dir[0] | dir[1], t.grid.bin_rect(1, 2).center());
+  CHECK(text.starts_with("GCell 1, 2\nH ") && text.find("\nV ") != std::string::npos);
+  s.adopt(small(300));
+  CHECK(!s.usage());
+}
+
 void test_line_reader() {
   int p[2];
   CHECK(pipe(p) == 0);
@@ -656,6 +741,7 @@ int main() {
       {"scene_holds_every_cell", test_scene_holds_every_cell},
       {"scene_identical_across_threads", test_scene_identical_across_threads},
       {"detail_window", test_detail_window},
+      {"layer_info", test_layer_info},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},
       {"worker_latest_wins", test_worker_latest_wins},
@@ -664,6 +750,7 @@ int main() {
       {"commands", test_commands},
       {"step_commands", test_step_commands},
       {"route_standalone", test_route_standalone},
+      {"overflow_view", test_overflow_view},
       {"line_reader", test_line_reader},
   };
   for (const auto& t : tests) {

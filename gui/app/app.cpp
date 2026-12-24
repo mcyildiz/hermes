@@ -9,6 +9,8 @@
 #include <numeric>
 #include <utility>
 
+#include "gui/scene/layer_info.hpp"
+#include "gui/scene/layer_usage.hpp"
 #include "hermes/par/parallel.hpp"
 #include "imgui.h"
 
@@ -541,8 +543,13 @@ void App::sync_heatmaps() {
   heatmaps.clear();
   heatmaps.push_back({"Cell density (live)", "density", "area ratio", true});
   heatmaps.push_back({"Pin density (live)", "pins", "pins/um^2", true});
+  heatmaps.push_back({"Overflow (visible layers)", "overflow", "tracks", false});
   if (auto q = session.qor())
     for (const QorMap& m : q->maps) heatmaps.push_back({m.name, "qor:" + m.name, m.unit, false});
+}
+
+bool App::overflow_on() const {
+  return heatmap >= 0 && heatmap < static_cast<int>(heatmaps.size()) && heatmaps[static_cast<std::size_t>(heatmap)].key == "overflow";
 }
 
 bool App::set_heatmap(std::string_view name, std::string* why) {
@@ -565,7 +572,7 @@ bool App::set_heatmap(std::string_view name, std::string* why) {
 
 std::string App::heatmap_list() const {
   std::string s;
-  for (const HeatmapEntry& h : heatmaps) s += std::format("{:<34} {}{}\n", h.key, h.name, h.live ? "" : " (QoR)");
+  for (const HeatmapEntry& h : heatmaps) s += std::format("{:<34} {}{}\n", h.key, h.name, h.key.starts_with("qor:") ? " (QoR)" : "");
   if (!session.qor()) s += "(QoR maps: run 'qor' or a flow)";
   else if (!s.empty()) s.pop_back();
   return s;
@@ -885,8 +892,8 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
   ai.pump(session, *this);
   pull_assistant();
   sync_design();
-  if (session.qor() && heatmaps.size() <= 2) sync_heatmaps();
-  if (!session.qor() && heatmaps.size() > 2) sync_heatmaps();
+  if (session.qor() && heatmaps.size() <= kLiveMaps) sync_heatmaps();
+  if (!session.qor() && heatmaps.size() > kLiveMaps) sync_heatmaps();
 
   // Scene: rebuild whenever a newer snapshot is out (latest wins).
   if (auto snap = session.snapshot()) {
@@ -945,6 +952,7 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
     const void* src = nullptr;
     ScalarImage tmp;
     std::shared_ptr<const QorReport> q;
+    std::uint32_t metals = 0;
     if (h.key == "density") {
       img = &scene_->density;
       src = scene_.get();
@@ -952,6 +960,17 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
       if (!scene_->pin_density.empty()) {
         img = &scene_->pin_density;
         src = scene_.get();
+      }
+    } else if (h.key == "overflow") {
+      // Sums a few layers over the GCells: a millisecond or so, and only
+      // when the layers or the routes change.
+      const auto u = session.usage();
+      metals = visible_metals();
+      src = u.get();
+      if (!u || !metals) heat_idx_ = -2;  // Nothing to show.
+      else if (src != heat_src_ || heatmap != heat_idx_ || metals != heat_metals_) {
+        tmp = overflow_image(*u, metals);
+        img = &tmp;
       }
     } else if ((q = session.qor())) {
       src = q.get();
@@ -967,13 +986,14 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
         }
       }
     }
-    if (img && (src != heat_src_ || heatmap != heat_idx_)) {
+    if (img && (src != heat_src_ || heatmap != heat_idx_ || metals != heat_metals_)) {
       renderer_->upload_image(ImageId::Heatmap, *img);
       if (heat_auto_range || heatmap != heat_idx_) {
         heat_vmin = std::min(0.0f, img->vmin);
         heat_vmax = img->vmax > heat_vmin ? img->vmax : heat_vmin + 1.0f;
       }
       heat_src_ = src;
+      heat_metals_ = metals;
       heat_idx_ = heatmap;
     }
   }
@@ -1058,18 +1078,42 @@ void App::render() {
       r.draw_rects(BufferId::Macros, 0, r.size(BufferId::Macros), s);
     }
     // Heatmap overlay.
-    if (heatmap >= 0 && heatmap == heat_idx_ && r.has_image(ImageId::Heatmap)) {
+    const auto draw_heatmap = [&] {
+      if (heatmap < 0 || heatmap != heat_idx_ || !r.has_image(ImageId::Heatmap)) return;
       ImageStyle is;
+      is.diverging = overflow_on();
       is.vmin = heat_vmin;
       is.vmax = heat_vmax;
       is.alpha = heat_alpha;
       r.draw_image(ImageId::Heatmap, is);
+    };
+    if (!overflow_on()) draw_heatmap();
+    // Tracks of the visible routing layers, under the wires. Only those in
+    // view are built, and none closer than a few pixels: at most a few
+    // hundred lines per layer, cheap enough for every frame.
+    tracks_too_dense_ = false;
+    if (const auto t = session.tech(); t && layers.visible(LayerSet::kTracks)) {
+      const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
+      const Rect in_view{static_cast<Dbu>(std::floor(view_.cx - hw)), static_cast<Dbu>(std::floor(view_.cy - hh)),
+                         static_cast<Dbu>(std::ceil(view_.cx + hw)), static_cast<Dbu>(std::ceil(view_.cy + hh))};
+      track_lines_.clear();
+      for (int l = 0; l < layers.num_metals(); ++l)
+        if (layers.visible(layers.metal_layer(l)) &&
+            !visible_tracks(*t, l, in_view, scene_->origin, view_.scale, 5.0 * std::max(1.0f, ui_scale), track_lines_))
+          tracks_too_dense_ = true;
+      if (!track_lines_.empty()) {
+        r.upload(BufferId::Tracks, track_lines_);
+        DrawStyle s = st;
+        s.line_px = 1.0f;
+        s.alpha = 0.45f;
+        r.draw_segments(BufferId::Tracks, 0, track_lines_.size(), s);
+      }
     }
     // Detail: wires bottom-up, vias, pins.
     if (detail_wanted_ && detail_) {
       DrawStyle s = st;
       s.line_px = static_cast<float>(std::clamp(row_px / 40.0, 1.0, 2.5) * std::max(1.0f, ui_scale * 0.75f));
-      s.alpha = 0.85f;
+      s.alpha = overflow_on() ? 0.2f : 0.85f;  // Faint, or they would tint the overflow colors.
       const auto& lb = detail_->layer_begin;
       for (std::size_t l = 0; l + 1 < lb.size(); ++l)
         if (lb[l + 1] > lb[l] && layers.visible(static_cast<int>(l)))
@@ -1079,6 +1123,8 @@ void App::render() {
       r.draw_rects(BufferId::Vias, 0, r.size(BufferId::Vias), m);
       if (row_px >= 10) r.draw_rects(BufferId::Pins, 0, r.size(BufferId::Pins), m);
     }
+    // The overflow view needs its layers on, so it goes over their wires.
+    if (overflow_on()) draw_heatmap();
     // I/O pins, die outline, GCell grid.
     {
       DrawStyle m = st;

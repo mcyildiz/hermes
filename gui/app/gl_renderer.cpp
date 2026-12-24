@@ -159,10 +159,18 @@ uniform float u_vmax;
 uniform float u_alpha;
 uniform int u_mono;
 uniform int u_zero;
+uniform int u_div;
 uniform vec4 u_color;
 out vec4 o_color;
 void main() {
   float v = texture(u_tex, v_uv).r;
+  if (u_div != 0) {
+    if (v < -1e29) discard;
+    float s = v > 0.0 ? clamp(v / max(1e-6, u_vmax), 0.0, 1.0) : clamp(v / min(-1e-6, u_vmin), 0.0, 1.0);
+    vec3 c = v > 0.0 ? mix(vec3(1.0, 0.82, 0.2), vec3(1.0, 0.1, 0.16), s) : mix(vec3(0.62, 0.78, 0.8), vec3(0.08, 0.2, 0.62), s);
+    o_color = vec4(c, u_alpha);
+    return;
+  }
   if (u_zero != 0 && v <= u_vmin) discard;
   float t = clamp((v - u_vmin) / max(1e-12, u_vmax - u_vmin), 0.0, 1.0);
   if (u_mono != 0) {
@@ -236,7 +244,7 @@ struct Program {
   GLuint id = 0;
   GLint scale = -1, offset = -1, px2ndc = -1, palette = -1, mask = -1, min_px = -1, grow_px = -1, override_ = -1,
         color = -1, fill_alpha = -1, border_px = -1, outline_only = -1, line_px = -1, alpha = -1, rect = -1, tex = -1,
-        lut = -1, vmin = -1, vmax = -1, mono = -1, zero = -1;
+        lut = -1, vmin = -1, vmax = -1, mono = -1, zero = -1, div = -1;
   void locate() {
     auto L = [&](const char* n) { return glGetUniformLocation(id, n); };
     scale = L("u_scale");
@@ -256,6 +264,7 @@ struct Program {
     rect = L("u_rect");
     tex = L("u_tex");
     lut = L("u_lut");
+    div = L("u_div");
     vmin = L("u_vmin");
     vmax = L("u_vmax");
     mono = L("u_mono");
@@ -453,6 +462,7 @@ class GlRenderer final : public Renderer {
     glUniform1f(img_.vmax, s.vmax);
     glUniform1f(img_.alpha, s.alpha);
     glUniform1i(img_.mono, s.mono ? 1 : 0);
+    glUniform1i(img_.div, s.diverging ? 1 : 0);
     glUniform1i(img_.zero, s.transparent_zero ? 1 : 0);
     glUniform4f(img_.color, s.color.r, s.color.g, s.color.b, s.color.a);
     glActiveTexture(GL_TEXTURE0);

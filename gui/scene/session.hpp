@@ -59,6 +59,7 @@ struct TaskOutput {
   /// Session; null routes = the router has none).
   bool routes_changed = false;
   std::shared_ptr<const RouteShapes> routes;
+  std::shared_ptr<const RouteUsage3D> usage;
   std::uint64_t routes_version = 0;
   /// Logged (channel "cmd") and shown in the console when the task ends.
   std::string summary;
@@ -135,6 +136,8 @@ class Session {
   /// The global router's routes as of the last finished task. Null without
   /// routes, and while a task that moves cells runs.
   std::shared_ptr<const RouteShapes> routes() const { return busy() && job_edits_ ? nullptr : routes_; }
+  /// Track demand and capacity of those routes, per layer and GCell.
+  std::shared_ptr<const RouteUsage3D> usage() const { return busy() && job_edits_ ? nullptr : usage_; }
   /// The design changed after the last global route.
   bool routes_stale() const { return routes_ && design_ && !busy() && design_->version() != routes_version_; }
   std::shared_ptr<const QorReport> qor() const { return qor_; }
@@ -177,6 +180,7 @@ class Session {
   std::shared_ptr<const RouteStepResult> route_;
   std::shared_ptr<const TimingStepResult> timing_;
   std::shared_ptr<const RouteShapes> routes_;
+  std::shared_ptr<const RouteUsage3D> usage_;
   std::uint64_t routes_version_ = 0;
   int job_threads_ = 0;
   // Job outputs, filled on the job thread, picked up by poll().

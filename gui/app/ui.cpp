@@ -355,7 +355,7 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::PushID(i);
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
-      if (l.kind == LayerKind::Tracks) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
+      if (l.kind == LayerKind::Tracks || l.kind == LayerKind::Wires) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
       else color_swatch("##c", l.color);
       if (l.kind == LayerKind::Metal && tech && l.metal < tech->stack.num_layers())
         direction_mark(l.color, tech->stack.layers[static_cast<std::size_t>(l.metal)].dir == LayerDir::Horizontal);
@@ -373,7 +373,11 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::TableSetColumnIndex(2);
       ImGui::Checkbox("##v", &l.visible);
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(l.kind == LayerKind::Tracks ? "Show the routing tracks of the layers that are on" : "Show %s", l.name.c_str());
+        ImGui::SetTooltip(l.kind == LayerKind::Tracks  ? "Show the routing tracks of the layers that are on"
+                          : l.kind == LayerKind::Wires ? "Show the wires and vias of the layers that are on (key: W).\n"
+                                                         "Off: the layers stay on for the overflow view and the tracks."
+                                                       : "Show %s",
+                          l.name.c_str());
       ImGui::TableSetColumnIndex(3);
       if (l.can_select) {
         ImGui::BeginDisabled(!l.visible);
@@ -408,6 +412,8 @@ void layers_panel(App& app, float x, float y, float h) {
     ImGui::PushStyleColor(ImGuiCol_Text, stale ? kWarn : kMuted);
     if (!routes) ImGui::TextWrapped("No routes yet. Run Route, then turn on the layers to see.");
     else if (stale) ImGui::TextWrapped("The design changed after routing. Run Route to update the wires.");
+    else if (!L.wires_on() && (L.any_metal_visible() || L.visible(LayerSet::kVias)))
+      ImGui::TextWrapped("Wires and vias are hidden (W shows them).");
     else if (det && det->truncated && app.detail_wanted()) ImGui::TextWrapped("Too many wires to show all: zoom in.");
     ImGui::PopStyleColor();
     if (routes && ImGui::IsItemHovered())
@@ -730,6 +736,20 @@ void inspector_panel(App& app, float x, float y, float h) {
   ImGui::End();
 }
 
+/// Puts the cursor in the text field drawn next.
+void focus_next_field(App& app) {
+  ImGui::SetKeyboardFocusHere();
+  app.text_focus_frame = ImGui::GetFrameCount();
+}
+
+/// After Enter: true to keep the cursor in the field. The canvas gets the
+/// keys instead if the mouse went there while the text was being typed.
+bool keep_typing(App& app) {
+  if (app.canvas_waits) return false;
+  app.text_focus_frame = ImGui::GetFrameCount();
+  return true;
+}
+
 int console_callback(ImGuiInputTextCallbackData* d) {
   App& app = *static_cast<App*>(d->UserData);
   if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) return d->EventChar == '`';  // toggles the console
@@ -790,9 +810,9 @@ void console_panel(App& app, float x, float y, float w, float h) {
   ImGui::SameLine();
   ImGui::SetNextItemWidth(-1);
   static bool refocus = false;
-  if (refocus || ImGui::IsWindowAppearing()) {  // ready to type each time it opens
-    ImGui::SetKeyboardFocusHere();
-    refocus = false;
+  if (refocus || app.focus_console || ImGui::IsWindowAppearing()) {  // ready to type each time it opens
+    focus_next_field(app);
+    refocus = app.focus_console = false;
   }
   const char* hint = app.session.busy() ? "command (a job is running: view commands run now, steps are queued)"
                                         : "command (help, place, global_route, timing, qor, save, source, ...)";
@@ -807,7 +827,7 @@ void console_panel(App& app, float x, float y, float w, float h) {
     }
     g_console[0] = 0;
     g_history_pos = -1;
-    refocus = true;
+    refocus = keep_typing(app);
   }
   app.console_typing = ImGui::IsItemActive();
   if (app.font_mono) ImGui::PopFont();
@@ -963,9 +983,9 @@ void chat_panel(App& app, float x, float y, float w, float h) {
   // Input.
   ImGui::SetNextItemWidth(-1);
   static bool refocus = true;
-  if (refocus && app.show_chat) {
-    ImGui::SetKeyboardFocusHere();
-    refocus = false;
+  if ((refocus || app.focus_chat) && app.show_chat) {
+    focus_next_field(app);
+    refocus = app.focus_chat = false;
   }
   const bool busy = a && a->busy();
   bool send = ImGui::InputTextWithHint("##ask", busy ? "answering... (Stop to interrupt)" : "Ask the assistant...",
@@ -980,7 +1000,7 @@ void chat_panel(App& app, float x, float y, float w, float h) {
     } else {
       g_chat[0] = 0;
     }
-    refocus = true;
+    refocus = keep_typing(app);
   }
   ImGui::SameLine();
   ImGui::PushStyleColor(ImGuiCol_Text, kMuted);

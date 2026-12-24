@@ -20,6 +20,7 @@
 #include "gui/app/platform_input.hpp"
 #include "gui/scene/line_reader.hpp"
 #include "imgui.h"
+#include "imgui_internal.h"  // HoveredWindow, FocusWindow, InputTextState
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 
@@ -34,16 +35,63 @@ App* g_app = nullptr;
 
 std::string quote(const std::string& s) { return "\"" + s + "\""; }
 
+bool popup_open() {
+  return ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+}
+
+/// The keyboard goes to what the mouse is over, without a click: the canvas,
+/// or the panel (arrows and Page keys there; the console and the chat put the
+/// cursor in their input line). A text field keeps the keyboard
+///  - while it holds text, until Enter, Esc or a click elsewhere;
+///  - when it was opened by a key: only a move onto the canvas from a panel
+///    takes the keys away, not a mouse that rests or jitters on the canvas.
+void follow_mouse(App& app, bool moved) {
+  ImGuiContext& g = *ImGui::GetCurrentContext();
+  static ImGuiWindow* over = nullptr;  // The window under the mouse, null = canvas.
+  if (g.FrameCount - app.text_focus_frame <= 3) {
+    glfwPostEmptyEvent();  // Draw the frames the field needs to get the cursor now.
+    return;
+  }
+  if (popup_open() || !ImGui::IsMousePosValid() || ImGui::IsAnyMouseDown()) return;
+  ImGuiWindow* const now = g.HoveredWindow;
+  const auto root = [](ImGuiWindow* w) { return w ? w->RootWindow : nullptr; };
+  const bool entered = root(now) != root(over);
+  const bool typing = g.ActiveId != 0 && g.InputTextState.ID == g.ActiveId;
+  const bool unfinished = typing && g.InputTextState.TextLen > 0;
+  const bool other = now != over;
+  over = now;
+
+  if (!now) {
+    if (entered && moved && unfinished) app.canvas_waits = true;
+    if (typing ? entered && moved && !unfinished : g.ActiveId == 0) {
+      app.canvas_waits = false;
+      if (g.NavWindow) ImGui::SetWindowFocus(nullptr);
+    }
+    return;
+  }
+  app.canvas_waits = false;
+  if (!moved || !other || unfinished || (typing && !entered) || (g.ActiveId != 0 && !typing)) return;
+  const std::string_view name = root(now)->Name;
+  if (name == "##top" || name == "##status") {
+    ImGui::SetWindowFocus(nullptr);  // Nothing to do with keys there: they stay with the canvas.
+  } else {
+    ImGui::FocusWindow(now);
+    if (entered) (name == "##console" ? app.focus_console : app.focus_chat) = name == "##console" || name == "##chat";
+  }
+}
+
 void handle_input(App& app, float sc) {
   ImGuiIO& io = ImGui::GetIO();
   app.mouse_over_ui = io.WantCaptureMouse;
   const double mx = io.MousePos.x * sc, my = io.MousePos.y * sc;
   static double px = -1, py = -1;
-  if (ImGui::IsMousePosValid() && (mx != px || my != py)) {
+  const bool moved = ImGui::IsMousePosValid() && (mx != px || my != py);
+  if (moved) {
     app.on_mouse_move(mx, my);
     px = mx;
     py = my;
   }
+  follow_mouse(app, moved);
   const int mods = io.KeyMods;
   // Pinch is read every frame so a gesture over a panel does not pile up.
   const double pinch = platform_take_magnify();
@@ -67,7 +115,7 @@ void handle_input(App& app, float sc) {
   // text field or a popup has the keyboard. Esc closes the console first; the
   // next one clears the selection.
   static bool popup_before = false;  // ImGui has already closed a popup on Esc by now.
-  const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+  const bool popup = popup_open();
   const bool elsewhere = popup || popup_before || (io.WantTextInput && !app.console_typing);
   popup_before = popup;
   bool esc = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
@@ -82,17 +130,22 @@ void handle_input(App& app, float sc) {
       app.on_key(ImGuiKey_GraveAccent, mods);
     }
   }
-  if (!io.WantCaptureKeyboard) {
-    if (esc) app.on_key(ImGuiKey_Escape, mods);
-    static const ImGuiKey keys[] = {ImGuiKey_F,     ImGuiKey_L,
-                                    ImGuiKey_I,     ImGuiKey_A,     ImGuiKey_Z,          ImGuiKey_Equal,       ImGuiKey_KeypadAdd,
-                                    ImGuiKey_Minus, ImGuiKey_KeypadSubtract, ImGuiKey_LeftArrow, ImGuiKey_RightArrow,
-                                    ImGuiKey_UpArrow, ImGuiKey_DownArrow,
-                                    ImGuiKey_Home,  ImGuiKey_PageUp, ImGuiKey_PageDown, ImGuiKey_B,
-                                    ImGuiKey_Backspace, ImGuiKey_0, ImGuiKey_Keypad0};
+  const auto press = [&](std::initializer_list<ImGuiKey> keys) {
     for (ImGuiKey k : keys)
       if (ImGui::IsKeyPressed(k)) app.on_key(k, mods);
+  };
+  // Panels have no use for these: they work wherever the mouse is, unless a
+  // text field has the keyboard or is about to get it.
+  if (!io.WantTextInput && !popup && !ImGui::IsAnyItemActive() &&
+      ImGui::GetFrameCount() - app.text_focus_frame > 3) {
+    if (esc) app.on_key(ImGuiKey_Escape, mods);
+    press({ImGuiKey_F, ImGuiKey_W, ImGuiKey_L, ImGuiKey_I, ImGuiKey_A, ImGuiKey_Z, ImGuiKey_Equal, ImGuiKey_KeypadAdd, ImGuiKey_Minus,
+           ImGuiKey_KeypadSubtract, ImGuiKey_B, ImGuiKey_Backspace, ImGuiKey_0, ImGuiKey_Keypad0});
   }
+  // These scroll or step through a panel that has the keyboard.
+  if (!ImGui::GetCurrentContext()->NavWindow && !io.WantTextInput && !popup)
+    press({ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_Home, ImGuiKey_PageUp,
+           ImGuiKey_PageDown});
 }
 
 /// Commands typed in the terminal hermes was started from. A thread waits for

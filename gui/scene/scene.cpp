@@ -543,7 +543,7 @@ PickResult pick(const PickContext& ctx, Point p) {
     // Prefer the top-most metal on ties (it is drawn last).
     for (std::size_t i = 0; i < v.size(); ++i) {
       const int layer = style::layer_of(v[i].style);
-      if (layer >= L.size() || !L.pickable(layer)) continue;
+      if (!L.wires_on() || layer >= L.size() || !L.pickable(layer)) continue;
       const double reach = tol + 0.5 * style::width_of(v[i].style);
       if (px < v[i].x0 - reach || px > v[i].x1 + reach || py < v[i].y0 - reach || py > v[i].y1 + reach) continue;
       // Distance to the drawn wire, not to its center line.

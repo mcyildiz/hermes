@@ -557,7 +557,14 @@ cmake -S . -B build && cmake --build build -j --target hermes_gui
 ./build/hermes_gui d.hdb --screenshot view.png      # render once, save a PNG, quit (add --hidden for no window)
 ```
 
-Zoom and pan (EDA-style; ignored while the mouse or keyboard is in a panel):
+The keyboard follows the mouse, no click needed: over the canvas the keys below
+work, over a panel the arrows and Page keys step through it, and over the console
+or the assistant you can type at once. The letter, `+` and `-` keys work over
+panels too. Unfinished text in a field keeps the keyboard until Enter, Esc or a
+click elsewhere. A console opened with `` ` `` keeps it as well, until the mouse moves
+onto the canvas from a panel.
+
+Zoom and pan (EDA-style; the mouse actions need the mouse on the canvas):
 
 | Action | Mouse / trackpad | Keys |
 |---|---|---|
@@ -573,7 +580,7 @@ once. "Previous view" steps back through fits, box zooms and each burst of
 wheel / key / drag moves. Console: `zoom fit | in|out [factor] | back | x0 y0 x1 y1`.
 
 Mouse: click selects, Ctrl/Cmd-drag moves the selected cell (Ctrl/Cmd-Z
-undoes). Keys: Esc closes the console, then clears the selection; `` ` `` console, L layers panel, I inspector,
+undoes). Keys: Esc closes the console, then clears the selection; `` ` `` console, L layers panel, I inspector, W wires,
 A assistant. Dropping a directory or file on the window opens it.
 
 Panels float over the full-window canvas: a top bar (open, run flow, place,
@@ -617,6 +624,10 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 capacitance, and tracks. They come from the technology LEF (or a Bookshelf
 `.route` file) and the DEF `TRACKS`; `*` marks a value hermes derived and `-` one
 the design does not give.
+
+**Wires** (key W, `layer wires off`) hides the wires and vias of all layers but
+leaves the layers on, to see only the overflow or the tracks. A selected net stays
+highlighted.
 
 **Tracks** (`layer tracks on`) draws the preferred-direction tracks of the
 visible routing layers once they are a few pixels apart. A design without

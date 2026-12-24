@@ -73,6 +73,7 @@ add_library(hermes_core
   src/io/bookshelf.cpp
   src/io/codec.cpp
   src/io/design_file.cpp
+  src/io/big_design.cpp
   src/io/registry.cpp
 )
 add_library(hermes::core ALIAS hermes_core)
@@ -126,6 +127,8 @@ if(HERMES_BUILD_APPS)
   add_executable(hermes apps/hermes_main.cpp apps/assist_cli.cpp)
   target_include_directories(hermes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(hermes PRIVATE hermes::core hermes_assist)
+  add_executable(hermes_gen_design apps/gen_design.cpp)
+  target_link_libraries(hermes_gen_design PRIVATE hermes::core)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -364,6 +367,8 @@ if(HERMES_BUILD_BENCH)
   target_link_libraries(hermes_io_bench PRIVATE hermes::core)
   add_executable(hermes_gui_bench bench/gui_bench.cpp)
   target_link_libraries(hermes_gui_bench PRIVATE hermes_gui_scene)
+  add_executable(hermes_mem_bench bench/mem_bench.cpp)
+  target_link_libraries(hermes_mem_bench PRIVATE hermes_gui_scene)
   add_executable(hermes_legalize_bench bench/legalize_bench.cpp)
   target_link_libraries(hermes_legalize_bench PRIVATE hermes::core)
   add_executable(hermes_qor_bench bench/qor_bench.cpp)

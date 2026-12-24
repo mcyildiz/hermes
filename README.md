@@ -87,6 +87,7 @@ include/hermes/
   db/floorplan.hpp          Rows and the Bookshelf .route grid (floorplan data in the Design)
   db/design_access.hpp      Bulk-load access for readers (not for algorithms)
   db/synthetic.hpp          Synthetic mixed-size designs (benchmarks, demos, GUI tests)
+  io/big_design.hpp         Synthetic LEF/DEF of up to 500M instances, streamed to disk
   io/common.hpp             Reader options (k=v), mmap input, parallel text splitting, ParseError
   io/registry.hpp           Reader/writer plugins, directory detection, hermes.inputs manifest
   io/lefdef.hpp             LEF/DEF reader (parallel) and DEF writer
@@ -118,6 +119,7 @@ bench/db_bench.cpp          Design database benchmark, 1M cells (`hermes_db_benc
 bench/par_bench.cpp         Speedup vs threads of every parallel kernel (`hermes_par_bench`)
 bench/io_bench.cpp          Read/write/save/load timings on a 1M-cell design (`hermes_io_bench`)
 bench/qor_bench.cpp         QoR report and run-tracking cost on a 1M-cell design (`hermes_qor_bench`)
+bench/mem_bench.cpp         Memory of a loaded design by what uses it (`hermes_mem_bench <input> [--gui]`)
 bench/gui_bench.cpp         GUI scene build / detail / pick timings on a 1M-cell design (`hermes_gui_bench`)
 tools/dashboard/            Run dashboard (Python standard library only): live/past runs, compare
 gui/scene/                  GUI model, no graphics: scene + LOD tiles, detail, picking, session (jobs), commands
@@ -406,6 +408,12 @@ lossless one (names, masters, removed objects, weights, rows and route grid
 included).
 
 ### Speed
+
+Large test designs: `./build/hermes_gen_design 50M data/synthetic/big50m`
+writes a LEF/DEF pair of any size from 1000 to 500M instances (50M: 13 s, 6.1
+GB, 1.6 GB of memory). The netlist is legal (one driver per input, no
+combinational loops, buffered clocks, macros, ports) and the same for the same
+`--seed`. The DEF is placed; `place keep_placed=0` places it from scratch.
 
 `hermes_io_bench` on a synthetic design with 1M cells, 1M nets and 4M pins,
 on a 4-core cloud machine (times in seconds):

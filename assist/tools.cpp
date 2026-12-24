@@ -581,7 +581,7 @@ void add_builtin_tools(ToolRegistry& R) {
          "iters, overflow, dr, dp, legalize, keep_placed, timing, routability, grid, qor (numbers; booleans as 0/1). "
          "With wait=true it waits (timeout_s, default 600) and returns the result; otherwise use job_status/wait_for_job.",
          schema({{"route", prop("boolean", "Also route (default true); false = placement only")},
-                 {"options", Json::object({{"type", "object"}, {"description", "Flow settings, e.g. {\"density\": 0.7, \"iters\": 300}"},
+                 {"options", Json::object({{"type", "object"}, {"description", "Flow settings, e.g. {\"density\": 0.85, \"iters\": 300}"},
                                            {"additionalProperties", Json::object({{"type", "number"}})}})},
                  {"wait", prop("boolean", "Wait for the result (default false)")},
                  {"timeout_s", prop("number", "Seconds to wait when wait=true (default 600)")}}),

@@ -22,6 +22,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
+#include "hermes/place/wirelength.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
 
@@ -61,7 +62,9 @@ PlacementResult global_place_design(Design& design, FlowEngines& eng, PlacerOpti
 
 struct LegalizeStepOptions {
   bool macros = true;   ///< Legalize movable macros (whole design; then they are fixed).
-  bool cells = true;    ///< Abacus legalization of the std cells.
+  bool cells = true;    ///< Std cells, to the nearest legal locations.
+  int padding_sites = 1;  ///< See CellLegalizerOptions::padding_sites.
+  bool improve_wirelength = false;  ///< Then shorten wires (see improve_wirelength()).
   /// Non-empty: only std cells inside this rectangle move (macros are not
   /// touched). See CellLegalizerOptions::fence.
   Rect fence{};
@@ -70,6 +73,7 @@ struct LegalizeStepOptions {
 struct LegalizeStepResult {
   MacroLegalizeResult macros;
   CellLegalizeResult cells;
+  WirelengthResult wirelength;   ///< All 0 unless improve_wirelength was set.
   double hpwl_before = 0.0;
   double hpwl_after = 0.0;
   bool legal = false;       ///< check_legal() after the step.

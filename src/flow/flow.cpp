@@ -106,6 +106,17 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("inflation_threshold", p.inflation_threshold).kv("max_inflation", p.max_inflation);
   j.kv("routability_start_overflow", p.routability_start_overflow).kv("legalize", p.legalize);
   j.kv("detailed_placement", p.detailed_placement).kv("keep_placed", p.keep_placed);
+  j.kv("padding_sites", p.padding_sites);
+  if (!p.density_regions.empty()) {
+    j.key("density_regions").begin_array();
+    for (const DensityRegion& r : p.density_regions) {
+      j.begin_object();
+      j.kv("xlo", r.area.xlo).kv("ylo", r.area.ylo).kv("xhi", r.area.xhi).kv("yhi", r.area.yhi);
+      j.kv("max_density", r.max_density);
+      j.end_object();
+    }
+    j.end_array();
+  }
   j.end_object();
   j.key("router").begin_object();
   j.kv("grid_x", o.router.grid_x).kv("grid_y", o.router.grid_y).kv("capacity_per_gcell", o.router.capacity_per_gcell);

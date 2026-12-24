@@ -52,6 +52,44 @@ struct RouteRule {
   bool from_lef = false;   ///< Defined by the technology LEF (a DEF writer need not repeat it).
 };
 
+/// Minimum gaps between the facing left/right edges of two cells in a row,
+/// from the cell library (LEF 5.8 properties LEF58_EDGETYPE on macros and
+/// LEF58_CELLEDGESPACINGTABLE). Edges are grouped into classes; class 0 is an
+/// edge without a type. Empty for libraries without such rules.
+struct CellEdgeRules {
+  struct Gap {
+    Dbu min = 0;             ///< Gaps below this are violations ...
+    bool abut_ok = false;    ///< ... except 0 (EXCEPTABUTTED).
+    Dbu forbidden = -1;      ///< This exact gap is a violation (EXACT), -1 = none.
+
+    bool violated_by(Dbu gap) const {
+      return gap == forbidden || (gap < min && !(gap == 0 && abut_ok));
+    }
+    /// Smallest gap from which every larger one is legal too.
+    Dbu safe() const { return min > forbidden ? min : forbidden + 1; }
+  };
+  std::int32_t num_classes = 0;
+  std::vector<Gap> gaps;              ///< num_classes x num_classes, symmetric.
+  /// Class of the left / right edge in orientation N, indexed by master name
+  /// id (Design::master_names()); missing entries are class 0.
+  std::vector<std::int32_t> left, right;
+
+  bool empty() const { return gaps.empty(); }
+  const Gap& gap(std::int32_t a, std::int32_t b) const {
+    return gaps[static_cast<std::size_t>(a) * static_cast<std::size_t>(num_classes) + static_cast<std::size_t>(b)];
+  }
+  /// Edge class on the left / right side of a placed cell: mirroring about y
+  /// (FN) and 180 degree rotation (S) swap the sides.
+  std::int32_t left_of(Id master, Orient o) const { return side(swaps(o) ? right : left, master); }
+  std::int32_t right_of(Id master, Orient o) const { return side(swaps(o) ? left : right, master); }
+
+ private:
+  static bool swaps(Orient o) { return o == Orient::S || o == Orient::FN; }
+  static std::int32_t side(const std::vector<std::int32_t>& v, Id m) {
+    return m >= 0 && static_cast<std::size_t>(m) < v.size() ? v[static_cast<std::size_t>(m)] : 0;
+  }
+};
+
 /// Global-routing grid and capacities, as given by the input (e.g. a
 /// Bookshelf .route file of the ISPD 2011 / DAC 2012 routability contests).
 /// Routers may use it or build their own grid; it is optional input.

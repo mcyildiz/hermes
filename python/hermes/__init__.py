@@ -22,6 +22,7 @@ from ._hermes import (  # noqa: F401
     PinDir,
     PlacementResult,
     PlacerOptions,
+    DensityRegion,
     Point,
     QorMap,
     QorOptions,

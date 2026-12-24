@@ -157,6 +157,10 @@ class Design {
   void set_route_rules(std::vector<RouteRule> rules);
   std::span<const RouteRule> route_rules() const { return route_rules_; }
 
+  /// Cell edge spacing rules of the library (empty() if it has none).
+  void set_cell_edge_rules(CellEdgeRules rules);
+  const CellEdgeRules& cell_edge_rules() const { return cell_edge_rules_; }
+
   // --- Netlist construction / editing --------------------------------------
   /// Cell and net names must be unique among live objects of their kind;
   /// a duplicate throws std::invalid_argument.
@@ -379,6 +383,7 @@ class Design {
   RouteGrid route_grid_;
   std::vector<RoutingLayer> routing_layers_;
   std::vector<RouteRule> route_rules_;
+  CellEdgeRules cell_edge_rules_;
   NameTable master_names_;
   std::vector<Id> cell_master_;     ///< cell id -> master_names_ id (may be short)
 

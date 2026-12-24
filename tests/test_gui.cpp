@@ -518,8 +518,10 @@ void test_step_commands() {
   CHECK(!reg.run(ctx, "place bogus=1").ok);
   CHECK(!reg.run(ctx, "global_route mode=sideways").ok);
   CHECK(!reg.run(ctx, "legalize region=1,2,3").ok);
+  CHECK(!reg.run(ctx, "place density_regions=0,0,10,10").ok);
+  CHECK(!reg.run(ctx, "flow density_regions=0,0,10,10,1.5").ok);
   ScriptRunner sr;
-  sr.add({"global_place iters=80", "legalize", "global_route", "timing clock=200", "qor"});
+  sr.add({"global_place iters=80 density_regions=0,0,10,10,0.5", "legalize padding=1 wirelength=1", "global_route", "timing clock=200", "qor"});
   run_script(sr, ctx, reg);
   CHECK(!sr.failed());
   CHECK(s.last_placement() && s.last_placement()->iterations > 0);

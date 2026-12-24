@@ -78,7 +78,7 @@ void usage() {
       "  stops with a list of what it found when that is ambiguous.\n"
       "\n"
       "commands (GUI console, shell, -c, command files; 'help' lists all, 'help <cmd>' explains one):\n"
-      "  place [route=1 density=0.7 ...]   global placement + legalization (router as congestion oracle)\n"
+      "  place [route=1 density=0.85 ...]   global placement + legalization (router as congestion oracle)\n"
       "  global_place / legalize            the two halves of 'place'\n"
       "  global_route [mode=full|incremental] [region=x0,y0,x1,y1]   route the current placement\n"
       "  timing [clock=PS]                  WNS/TNS        qor / report [file]   QoR report\n"

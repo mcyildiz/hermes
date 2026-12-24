@@ -4,7 +4,9 @@
 //
 // Scope: what placement needs from ISPD 2015 / ICCAD 2015 style benchmarks.
 //   LEF: UNITS, routing LAYERs (direction, pitch, width, spacing),
-//        NONDEFAULTRULE (layer widths and spacings), SITE (size), MACRO (class, size, origin, pin direction/use and
+//        NONDEFAULTRULE (layer widths and spacings), the cell edge spacing
+//        properties (LEF58_CELLEDGESPACINGTABLE, LEF58_EDGETYPE for left and
+//        right edges), SITE (size), MACRO (class, size, origin, pin direction/use and
 //        pin shapes). Other technology sections (VIA, VIARULE, SPACING, ...)
 //        and OBS are skipped.
 //   DEF: DESIGN, UNITS, DIEAREA, ROW, NONDEFAULTRULES (layer widths and
@@ -65,6 +67,9 @@ struct LefMacro {
   std::string cls;          ///< e.g. "CORE", "BLOCK", "PAD", "CORE TIEHIGH".
   double width = 0.0;       ///< Microns.
   double height = 0.0;
+  /// Edge types of the left / right edge (PROPERTY LEF58_EDGETYPE). Usually
+  /// one; a multi-height macro may give one per row or range.
+  std::vector<std::string> left_edge_types, right_edge_types;
   bool is_block() const { return cls.rfind("BLOCK", 0) == 0; }
 
   const std::vector<LefPin>& pins() const { return pins_; }
@@ -92,6 +97,15 @@ struct LefLayer {
   double spacing = 0.0;     ///< First plain SPACING value.
 };
 
+/// One entry of LEF58_CELLEDGESPACINGTABLE: minimum gap between a cell edge
+/// of type `a` and one of type `b`, either way round.
+struct LefEdgeSpacing {
+  std::string a, b;               ///< "DEFAULT" = edges without a type.
+  double spacing = 0.0;           ///< Microns.
+  bool except_abutted = false;    ///< A gap of 0 is fine too.
+  bool exact = false;             ///< Only a gap of exactly `spacing` is illegal.
+};
+
 /// LEF NONDEFAULTRULE: widths and spacings per layer. Microns, 0 = not given.
 struct LefRule {
   struct Layer {
@@ -114,6 +128,8 @@ class LefLibrary {
   /// Non-default rules in LEF order; a later one of the same name replaces.
   std::vector<LefRule> rules;
   void add_rule(LefRule r);
+  /// Cell edge spacing table (the last one read).
+  std::vector<LefEdgeSpacing> edge_spacings;
 
   const LefMacro* find_macro(std::string_view name) const;
   const LefSite* find_site(std::string_view name) const;

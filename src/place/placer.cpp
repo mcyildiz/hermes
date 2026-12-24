@@ -13,6 +13,7 @@
 #include "hermes/compute/backend.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/analytic.hpp"
+#include "hermes/place/wirelength.hpp"
 #include "hermes/track/run_tracker.hpp"
 
 namespace hermes {
@@ -54,6 +55,15 @@ class NesterovPlacer {
   double gamma() const { return gamma_; }
   double alpha() const { return alpha_; }
   int num_fillers() const { return num_ - num_cells_; }
+  /// Part of the requested padding that fits at the target density (1 = all).
+  double padding_share() const { return pad_share_; }
+  /// Movable area over what the target density and the region limits can hold.
+  double fill_ratio() const {
+    double area = 0.0;
+    for (int k = 0; k < num_cells_; ++k) area += macro_[k] ? 0.0 : w_[k] * h_[k];
+    const double room = opts_.target_density * (free_area_ - macro_area_) - reserved_;
+    return room > 0.0 ? area / room : (area > 0.0 ? 1e9 : 0.0);
+  }
 
   /// Current filler centers (x0, y0, x1, y1, ...).
   std::vector<double> filler_positions() const {
@@ -76,24 +86,25 @@ class NesterovPlacer {
     double base = 0.0, extra = 0.0;
     for (int k = 0; k < num_cells_; ++k) {
       if (macro_[k]) continue;
-      const double a = w_[k] * h_[k];
+      const double a = (w_[k] + pad_) * h_[k];
       const double f = inflation.empty() ? 1.0 : inflation[cell_[k]];
       base += a;
       extra += a * std::max(0.0, f - 1.0);
     }
     // Keep the inflated area inside what the target density can hold.
-    const double room = rt * free_area_ - rt * macro_area_ - base;
+    const double room = rt * free_area_ - rt * macro_area_ - reserved_ - base;
     const double cap = extra > 0.0 ? std::clamp(0.95 * room / extra, 0.0, 1.0) : 1.0;
     double inflated = base;
     for (int k = 0; k < num_cells_; ++k) {
       double f = 1.0;
       if (!macro_[k] && !inflation.empty()) f = 1.0 + std::max(0.0, inflation[cell_[k]] - 1.0) * cap;
-      if (!macro_[k]) inflated += w_[k] * h_[k] * (f - 1.0);
+      const double w = macro_[k] ? w_[k] : w_[k] + pad_;
+      if (!macro_[k]) inflated += w * h_[k] * (f - 1.0);
       const double s = std::sqrt(f);
-      set_charge(k, w_[k] * s, h_[k] * s, (macro_[k] ? rt : 1.0));
+      set_charge(k, w * s, h_[k] * s, (macro_[k] ? rt : 1.0));
     }
     // Fillers absorb whatever whitespace is left at the target density.
-    const double fill = std::max(0.0, rt * (free_area_ - macro_area_) - inflated);
+    const double fill = std::max(0.0, rt * (free_area_ - macro_area_) - reserved_ - inflated);
     const double each = num_ > num_cells_ ? fill / (num_ - num_cells_) : 0.0;
     for (int k = num_cells_; k < num_; ++k) {
       set_charge(k, w_[k], h_[k], each / (w_[k] * h_[k]));
@@ -233,7 +244,50 @@ class NesterovPlacer {
       fixed_area += a;
     }
     free_area_ = std::max(0.0, die_area_ - fixed_area);
+    limit_regions(setup, cover);
+    set_padding();
     charge_.assign(fixed_charge_.size(), 0.0);
+  }
+
+  /// Density limits: a bin limited to L < target gets a fixed charge of
+  /// (target - L) per free area, so it is "full" once its cells reach L.
+  void limit_regions(gp::ElectrostaticSystem& setup, const std::vector<double>& cover) {
+    const double rt = opts_.target_density, bin = solver_->bin_area();
+    std::vector<DensityRegion> regions = opts_.density_regions;
+    std::erase_if(regions, [&](const DensityRegion& r) { return r.max_density >= rt; });
+    if (regions.empty()) return;
+    std::vector<double> extra(cover.size(), 0.0), part;
+    for (const DensityRegion& r : regions) {
+      part.assign(cover.size(), 0.0);
+      const Rect& die = d_.die();
+      const Rect a{std::max(r.area.xlo, die.xlo), std::max(r.area.ylo, die.ylo), std::min(r.area.xhi, die.xhi),
+                   std::min(r.area.yhi, die.yhi)};
+      if (a.xhi <= a.xlo || a.yhi <= a.ylo) continue;
+      setup.add_rect_to(part, static_cast<double>(a.xlo), static_cast<double>(a.ylo), static_cast<double>(a.xhi),
+                        static_cast<double>(a.yhi), 1.0);
+      for (std::size_t b = 0; b < part.size(); ++b)
+        extra[b] = std::max(extra[b], (rt - std::max(0.0, r.max_density)) * std::min(1.0, part[b] / bin));
+    }
+    for (std::size_t b = 0; b < extra.size(); ++b) {
+      const double q = extra[b] * std::max(0.0, bin - cover[b]);
+      fixed_charge_[b] += q;
+      reserved_ += q;
+    }
+  }
+
+  /// Width added to every std cell in the density field.
+  void set_padding() {
+    double area = 0.0, height = 0.0;
+    for (int k = 0; k < num_cells_; ++k) {
+      if (macro_[k]) continue;
+      area += w_[k] * h_[k];
+      height += h_[k];
+    }
+    const double room = opts_.target_density * (free_area_ - macro_area_) - reserved_ - area;
+    const double want = static_cast<double>(padding_width(d_, opts_.padding_sites));
+    if (want <= 0.0 || height <= 0.0) return;
+    pad_ = std::clamp(0.95 * room / height, 0.0, want);
+    pad_share_ = pad_ / want;
   }
 
   void build_fillers() {
@@ -254,9 +308,9 @@ class NesterovPlacer {
       fw = sw / static_cast<double>(hi - lo);
       fh = sh / static_cast<double>(hi - lo);
     }
-    for (const auto& [a, k] : by_area) std_area += a;
+    for (const auto& [a, k] : by_area) std_area += a + pad_ * h_[k];
     const double rt = opts_.target_density;
-    const double fill = rt * (free_area_ - macro_area_) - std_area;
+    const double fill = rt * (free_area_ - macro_area_) - reserved_ - std_area;
     if (fill <= 0.0) return;
     double count = fill / (fw * fh);
     // Bound the filler count; fillers smaller than a bin are stretched anyway.
@@ -509,6 +563,8 @@ class NesterovPlacer {
   double bin_w_ = 1, bin_h_ = 1;
   std::vector<double> fixed_charge_, charge_, metric_charge_;
   double die_area_ = 0, free_area_ = 0, macro_area_ = 0;
+  double reserved_ = 0;                // capacity taken by density limits
+  double pad_ = 0, pad_share_ = 1;     // std-cell padding (DBU), share of it that fits
   double nonfiller_charge_ = 0;
 
   std::vector<double> lo_, hi_;        // clamp bounds per coordinate
@@ -551,6 +607,14 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   };
   report(0.0, "global placement: setup");
   NesterovPlacer gp(design, opts_, state_.net_weight, compute::backend());
+  if (gp.fill_ratio() > 1.0) {
+    HLOG_WARN_ID(log_gp, "PLC-0003",
+                 "the std cells need {:.1f}% of the area the target density{} allows: expect fuller areas than asked for",
+                 100.0 * gp.fill_ratio(), opts_.density_regions.empty() ? "" : " and the density regions");
+  } else if (gp.padding_share() < 1.0) {
+    HLOG_WARN_ID(log_gp, "PLC-0004", "only {:.0f}% of the cell padding fits at target density {:g}",
+                 100.0 * gp.padding_share(), opts_.target_density);
+  }
   if (!gp.empty()) {
     double gp_done = 0.0;
     for (int it = 1; it <= opts_.max_iterations; ++it) {
@@ -643,7 +707,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     res.hpwl = total_hpwl(design);
     return res;
   }
-  if (opts_.detailed_placement) {
+  if (opts_.legalize && opts_.detailed_placement) {
     report(0.97, "detailed placement");
     detailed_place(design);
     design.flush();
@@ -843,19 +907,29 @@ int MixedSizePlacer::refine_after_macros(Design& design, const std::vector<doubl
 }
 
 void MixedSizePlacer::legalize_cells(Design& design) {
-  // Abacus row legalization around the (now fixed) macros.
-  // TODO(hermes): site-width x snapping once the db carries site info.
-  cell_result_ = abacus_legalize(design);
+  // Nearest legal locations around the (now fixed) macros.
+  CellLegalizerOptions lo;
+  lo.padding_sites = opts_.padding_sites;
+  cell_result_ = hermes::legalize_cells(design, lo);
   HLOG_VERBOSE(log_lg, "cell legalization: {} legalized ({} multi-row), displacement {:.6g}",
                cell_result_.legalized, cell_result_.multi_row, cell_result_.total_displacement);
+  if (cell_result_.unpadded > 0) {
+    HLOG_WARN_ID(log_lg, "PLC-0005", "no room for padding around {} of {} std cells ({} row segments)",
+                 cell_result_.unpadded, cell_result_.legalized, cell_result_.unpadded_segments);
+  }
   if (cell_result_.failed > 0) {
     HLOG_WARN_ID(log_lg, "PLC-0002", "{} standard cell(s) did not fit in any row (left clamped)",
                  cell_result_.failed);
   }
 }
 
-void MixedSizePlacer::detailed_place(Design& /*design*/) {
-  // TODO(hermes): timing-aware swaps, independent-set matching, local reorder.
+void MixedSizePlacer::detailed_place(Design& design) {
+  // TODO(hermes): timing-aware swaps, independent-set matching.
+  WirelengthOptions wo;
+  wo.padding_sites = opts_.padding_sites;
+  const WirelengthResult r = improve_wirelength(design, wo);
+  HLOG_VERBOSE(log_lg, "wirelength improvement: {} shifts, {} swaps, HPWL {:.6g} -> {:.6g}", r.shifts, r.swaps,
+               r.hpwl_before, r.hpwl_after);
 }
 
 void MixedSizePlacer::clamp_to_die(Design& design, Id ci) const {

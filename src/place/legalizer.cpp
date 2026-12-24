@@ -1,11 +1,15 @@
 #include "hermes/place/legalizer.hpp"
 
+#include "cell_gaps.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace hermes {
@@ -19,18 +23,6 @@ Dbu manhattan(Point a, Point b) { return std::llabs(a.x - b.x) + std::llabs(a.y 
 Rect grow(const Rect& r, Dbu d) { return {r.xlo - d, r.ylo - d, r.xhi + d, r.yhi + d}; }
 
 bool is_movable_std(const Cell& c) { return !c.is_macro && c.movable(); }
-
-/// Rounds `y` down/up onto the row grid anchored at `y0`.
-Dbu row_floor(Dbu y, Dbu y0, Dbu rh) {
-  const Dbu d = y - y0;
-  Dbu q = d / rh;
-  if (d < 0 && d % rh != 0) --q;
-  return y0 + q * rh;
-}
-Dbu row_ceil(Dbu y, Dbu y0, Dbu rh) {
-  const Dbu f = row_floor(y, y0, rh);
-  return f == y ? f : f + rh;
-}
 
 }  // namespace
 
@@ -139,7 +131,7 @@ MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions&
 }
 
 // ===========================================================================
-// Abacus standard-cell legalization
+// Standard-cell legalization
 // ===========================================================================
 
 namespace {
@@ -152,11 +144,14 @@ Dbu grid_round(double x, Dbu origin, Dbu step) {
   return origin + static_cast<Dbu>(k) * step;
 }
 
+/// Cells packed without free space between them (only the gaps they need).
 struct Cluster {
   double e = 0;      ///< Total weight.
   double q = 0;      ///< Weighted sum of (target x - offset in cluster).
-  Dbu w = 0;         ///< Total (site-rounded) width.
+  Dbu w = 0;         ///< Total width: site-rounded cells and the gaps between them.
   double x = 0;      ///< Optimal (clamped, continuous) left edge.
+  Dbu gap = 0;       ///< Gap needed before its first cell (0 if first in the segment).
+  Dbu lo = 0, hi = 0;  ///< Limits for its left edge and its right edge.
   int first = 0;     ///< Index into Segment::cells of the first cell.
 };
 
@@ -165,109 +160,110 @@ struct Cluster {
 struct Segment {
   Dbu lo = 0, hi = 0;          ///< Free span [lo, hi).
   Dbu origin = 0, step = 1;    ///< Site grid.
-  Dbu used = 0;                ///< Width already assigned.
+  Dbu pad = 0;                 ///< Padding between std cells (0 once relaxed).
+  /// Nearest obstacles on either side (kInvalidId = none) and their facing edge.
+  Id left_nb = kInvalidId, right_nb = kInvalidId;
+  Dbu left_x = 0, right_x = 0;
+  Dbu used = 0;                ///< Cells and the gaps between them.
+  Dbu tight = 0;               ///< The same without padding.
   std::vector<Id> cells;       ///< In insertion (= left-to-right) order.
   std::vector<Dbu> widths;     ///< Site-rounded width of each cell.
+  std::vector<double> targets;  ///< x each cell wants.
+  std::vector<Dbu> gaps;       ///< Gap before each cell (0 for the first).
   std::vector<Cluster> clusters;
 };
 
 /// One row span from the floorplan (a DEF ROW / Bookshelf subrow, clipped to
 /// the window), before obstacles are cut out.
 struct Span {
-  Dbu lo = 0, hi = 0, origin = 0, step = 1;
+  Dbu lo = 0, hi = 0, origin = 0, step = 1, pad = 0;
+};
+
+/// Part of a row covered by a cell that does not move.
+struct Block {
+  Dbu lo = 0, hi = 0;
+  Id cell = kInvalidId;
+  bool operator<(const Block& o) const {
+    return lo != o.lo ? lo < o.lo : (hi != o.hi ? hi < o.hi : cell < o.cell);
+  }
 };
 
 struct LRow {
   Dbu y = 0, h = 0;
-  std::vector<Span> spans;                       ///< Sorted by lo.
-  std::vector<std::pair<Dbu, Dbu>> blocked;      ///< Obstacle x-intervals.
-  std::vector<Segment> segs;                     ///< Sorted by lo, disjoint.
+  std::vector<Span> spans;           ///< Sorted by lo.
+  std::vector<Block> blocked;        ///< Obstacles.
+  std::vector<Segment> segs;         ///< Sorted by lo, disjoint.
 };
 
-/// Subtracts the given x-intervals from [lo, hi) and returns what is left
-/// (`blocked` must be sorted).
-void free_spans(Dbu lo, Dbu hi, const std::vector<std::pair<Dbu, Dbu>>& blocked,
-                std::vector<std::pair<Dbu, Dbu>>& out) {
-  out.clear();
-  Dbu cur = lo;
-  for (auto [a, b] : blocked) {
-    if (b <= cur) continue;
-    if (a >= hi) break;
-    a = std::max(a, lo);
-    b = std::min(b, hi);
-    if (a > cur) out.emplace_back(cur, a);
-    cur = std::max(cur, b);
-  }
-  if (cur < hi) out.emplace_back(cur, hi);
-}
-
-class Abacus {
+class RowLegalizer {
  public:
   /// `in_set[i]` marks the cells being legalized; every other live cell that
   /// overlaps `window` is an obstacle. Only rows fully inside `window` are used.
-  Abacus(const Design& d, Dbu rh, const Rect& window, const std::vector<std::uint8_t>& in_set,
-         bool snap_to_sites, double width_weight)
-      : d_(d), rh_(rh), width_weight_(width_weight) {
-    build_rows(window, snap_to_sites);
+  RowLegalizer(const Design& d, Dbu rh, const Rect& window, const std::vector<std::uint8_t>& in_set,
+               const CellLegalizerOptions& opts)
+      : d_(d), edge_(d), rh_(rh), width_weight_(opts.width_weight) {
+    build_rows(window, opts.snap_to_sites, std::max(0, opts.padding_sites));
+    // Cells just outside the window still need their gap to the ones inside.
+    Dbu reach = edge_.max();
+    for (const LRow& r : rows_)
+      for (const Span& s : r.spans) reach = std::max(reach, s.pad);
+    const Rect near{window.xlo - reach, window.ylo, window.xhi + reach, window.yhi};
     const auto cells = d.cells();
     for (Id i = 0; i < static_cast<Id>(cells.size()); ++i) {
       const Cell& c = cells[i];
       if (c.removed || in_set[i]) continue;
       const Rect b = c.bbox();
-      if (b.overlaps(window)) add_obstacle(b);
+      if (b.overlaps(near)) add_obstacle(b, i);
     }
     for (int ri = 0; ri < num_rows(); ++ri) rebuild(ri);
   }
 
   int num_rows() const { return static_cast<int>(rows_.size()); }
+  int relaxed_segments() const { return relaxed_; }
+  int unpadded_cells() const {
+    int n = unpadded_multi_;
+    if (relaxed_ > 0)
+      for (const LRow& row : rows_)
+        for (const Segment& s : row.segs)
+          if (s.pad == 0) n += static_cast<int>(s.cells.size());
+    return n;
+  }
 
-  /// Greedy nearest placement of a cell spanning `k` rows; becomes an obstacle.
-  bool place_multi_row(Id ci, int k) {
-    const Cell& c = d_.cell(ci);
-    const Point t = c.loc;
-    double best = kInf;
-    Point bp{};
-    std::vector<Span> inter, next;
-    for (int r0 = 0; r0 + k <= num_rows(); ++r0) {
-      const double dy = std::fabs(static_cast<double>(rows_[r0].y - t.y));
-      if (dy >= best) continue;
-      // Rows r0 .. r0+k-1 must be stacked without gaps.
-      bool stacked = true;
-      for (int r = r0 + 1; r < r0 + k; ++r) {
-        if (rows_[r].y != rows_[r - 1].y + rows_[r - 1].h) { stacked = false; break; }
-      }
-      if (!stacked) continue;
-      inter.clear();
-      for (const Segment& s : rows_[r0].segs) inter.push_back({s.lo, s.hi, s.origin, s.step});
-      for (int r = r0 + 1; r < r0 + k && !inter.empty(); ++r) {
-        next.clear();
-        for (const Span& a : inter) {
-          for (const Segment& s : rows_[r].segs) {
-            const Dbu lo = std::max(a.lo, s.lo), hi = std::min(a.hi, s.hi);
-            if (hi > lo) next.push_back({lo, hi, a.origin, a.step});
-          }
-        }
-        std::swap(inter, next);
-      }
-      for (const Span& a : inter) {
-        const Dbu lo = grid_ceil(a.lo, a.origin, a.step);
-        const Dbu hi = grid_floor(a.hi - c.width, a.origin, a.step);  // last legal x
-        if (hi < lo) continue;
-        const Dbu x = std::clamp(grid_round(static_cast<double>(t.x), a.origin, a.step), lo, hi);
-        const double cost = dy + std::fabs(static_cast<double>(x - t.x));
-        if (cost < best) { best = cost; bp = {x, rows_[r0].y}; }
-      }
-    }
-    if (best == kInf) return false;
-    multi_.emplace_back(ci, bp);
-    for (int r = 0; r < num_rows(); ++r) {
-      const Dbu y = rows_[r].y;
-      if (bp.y < y + rows_[r].h && y < bp.y + c.height) {
-        insert_blocked(r, {bp.x, bp.x + c.width});
-        rebuild(r);
-      }
-    }
+  /// Greedy nearest placement of a cell spanning `k` rows; becomes an
+  /// obstacle. Gives up its padding only if it fits nowhere with it.
+  bool place_multi_row(Id ci, int k, bool may_relax) {
+    if (place_multi_row_padded(ci, k, true)) return true;
+    if (!may_relax || !place_multi_row_padded(ci, k, false)) return false;
+    ++unpadded_multi_;
     return true;
+  }
+
+  /// If cells of total width `width` (`count` of them) cannot all have their
+  /// padding, takes it from just enough segments, spread evenly over the rows.
+  void relax_overfull(Dbu width, std::size_t count) {
+    double room = 0, pad = 0;
+    std::size_t n = 0;
+    for (const LRow& row : rows_)
+      for (const Segment& s : row.segs) {
+        room += static_cast<double>(s.hi - s.lo);
+        pad += static_cast<double>(s.pad);
+        ++n;
+      }
+    if (n == 0 || pad <= 0) return;
+    const double want = pad / static_cast<double>(n) * static_cast<double>(count);
+    const double excess = static_cast<double>(width) + want - room;
+    if (excess <= 0) return;
+    const double share = std::min(1.0, 1.05 * excess / want);
+    double acc = 0;
+    for (LRow& row : rows_)
+      for (Segment& s : row.segs) {
+        acc += share;
+        if (acc >= 1.0 && s.pad > 0) {
+          acc -= 1.0;
+          s.pad = 0;
+          ++relaxed_;
+        }
+      }
   }
 
   /// Places one single-row cell into the best row/segment; returns false if
@@ -275,72 +271,47 @@ class Abacus {
   bool place(Id ci) {
     const Cell& c = d_.cell(ci);
     const double tx = static_cast<double>(c.loc.x);
-    const double ty = static_cast<double>(c.loc.y);
-    const int n = num_rows();
-    if (n == 0) return false;
-    // Nearest row by y.
-    auto it = std::lower_bound(rows_.begin(), rows_.end(), c.loc.y,
-                               [](const LRow& r, Dbu y) { return r.y < y; });
-    int r0 = static_cast<int>(it - rows_.begin());
-    if (r0 == n || (r0 > 0 && ty - static_cast<double>(rows_[r0 - 1].y) <
-                                  static_cast<double>(rows_[r0].y) - ty)) {
-      r0 = std::max(0, r0 - 1);
-    }
-
     double best = kInf;
-    int best_r = -1, best_s = -1;
-    Dbu best_w = 0;
-    auto try_seg = [&](int ri, int si, double dy) {
-      const Segment& s = rows_[ri].segs[si];
+    Segment* seg = nullptr;
+    const double wt = weight(c);
+    search(c, best, [&](Segment& s, double dy) {
+      const double cost = dy + trial(s, ci, rounded(c.width, s.step), tx, wt, best - dy);
+      if (cost < best) {
+        best = cost;
+        seg = &s;
+      }
+    });
+    if (!seg) return false;
+    commit(*seg, ci, rounded(c.width, seg->step), tx, wt);
+    return true;
+  }
+
+  /// For a cell with no room anywhere: takes the padding out of the nearest
+  /// segment that then has room for it.
+  bool place_relaxed(Id ci) {
+    const Cell& c = d_.cell(ci);
+    const double tx = static_cast<double>(c.loc.x);
+    double best = kInf;
+    Segment* seg = nullptr;
+    search(c, best, [&](Segment& s, double dy) {
+      if (s.pad == 0) return;
       const Dbu w = rounded(c.width, s.step);
-      if (s.hi - s.lo - s.used < w) return;
-      // Lower bound: distance from target to the segment's feasible span.
-      const double lo = static_cast<double>(s.lo);
-      const double hi = static_cast<double>(s.hi - w);
-      const double lb = dy + (tx < lo ? lo - tx : (tx > hi ? tx - hi : 0.0));
-      if (lb >= best) return;
-      const double x = trial(s, w, tx);
+      const Dbu pad = std::exchange(s.pad, 0);
+      const Dbu lo = left_limit(s, s.cells.empty() ? ci : s.cells.front());
+      const Dbu hi = right_limit(s, ci);
+      const Dbu g = s.cells.empty() ? 0 : gap_after(s, ci);
+      s.pad = pad;
+      if (hi - lo < s.tight + g + w) return;
+      const double x = std::clamp(tx, static_cast<double>(s.lo), static_cast<double>(std::max(s.lo, s.hi - w)));
       const double cost = dy + std::fabs(x - tx);
-      if (cost < best) { best = cost; best_r = ri; best_s = si; best_w = w; }
-    };
-    auto try_row = [&](int ri) {
-      const LRow& row = rows_[ri];
-      if (c.height > row.h) return;
-      const double dy = std::fabs(static_cast<double>(row.y) - ty);
-      const int ns = static_cast<int>(row.segs.size());
-      // First segment whose lo is right of the target; scan both ways.
-      int k = static_cast<int>(std::upper_bound(row.segs.begin(), row.segs.end(), c.loc.x,
-                                                [](Dbu x, const Segment& s) { return x < s.lo; }) -
-                               row.segs.begin());
-      for (int si = k - 1; si >= 0; --si) {
-        const Segment& s = row.segs[si];
-        const double lb = dy + std::max(0.0, tx - static_cast<double>(s.hi));
-        if (lb >= best) break;
-        try_seg(ri, si, dy);
+      if (cost < best) {
+        best = cost;
+        seg = &s;
       }
-      for (int si = k; si < ns; ++si) {
-        const Segment& s = row.segs[si];
-        const double lb = dy + std::max(0.0, static_cast<double>(s.lo) - tx);
-        if (lb >= best) break;
-        try_seg(ri, si, dy);
-      }
-    };
-    // Search outward from the nearest row; stop once vertical distance alone
-    // exceeds the best cost found.
-    for (int k = 0; k < n; ++k) {
-      bool any = false;
-      for (int ri : {r0 - k, r0 + k}) {
-        if (ri < 0 || ri >= n || (k == 0 && ri != r0)) continue;
-        const double dy = std::fabs(static_cast<double>(rows_[ri].y) - ty);
-        if (dy >= best) continue;
-        any = true;
-        try_row(ri);
-        if (k == 0) break;
-      }
-      if (!any && best < kInf) break;
-    }
-    if (best_r < 0) return false;
-    commit(rows_[best_r].segs[best_s], ci, best_w, tx, weight(c));
+    });
+    if (!seg) return false;
+    relax(*seg);
+    commit(*seg, ci, rounded(c.width, seg->step), tx, weight(c));
     return true;
   }
 
@@ -353,11 +324,12 @@ class Abacus {
           const Cluster& cl = s.clusters[k];
           const int end = k + 1 < s.clusters.size() ? s.clusters[k + 1].first
                                                     : static_cast<int>(s.cells.size());
-          // Snapping to the grid is monotone and cluster widths are whole
-          // sites, so cluster order (and thus legality) survives.
+          // Snapping to the grid is monotone and cluster widths and gaps are
+          // whole sites, so cluster order (and thus legality) survives.
           Dbu x = grid_round(cl.x, s.origin, s.step);
-          x = std::clamp(x, s.lo, s.hi - cl.w);
+          x = std::clamp(x, cl.lo, cl.hi - cl.w);
           for (int i = cl.first; i < end; ++i) {
+            if (i > cl.first) x += s.gaps[i];
             out.emplace_back(s.cells[i], Point{x, row.y});
             x += s.widths[i];
           }
@@ -372,7 +344,156 @@ class Abacus {
     return width_weight_ > 0.0 ? 1.0 + width_weight_ * (static_cast<double>(c.width) / rh_) : 1.0;
   }
 
-  void build_rows(const Rect& win, bool snap) {
+  /// Whole-site gap between the last cell of `s` and `c` placed after it.
+  Dbu gap_after(const Segment& s, Id c) const { return edge_.any() ? rounded(std::max(s.pad, edge_gap(s, c)), s.step) : s.pad; }
+  /// The part of it that cell edge spacing needs. A rule also holds across a
+  /// cell narrower than its spacing, so this looks past the last cell.
+  Dbu edge_gap(const Segment& s, Id c) const {
+    Dbu g = 0, between = 0;
+    for (std::size_t k = s.cells.size(); k-- > 0 && between < edge_.max();) {
+      g = std::max(g, edge_(s.cells[k], c) - between);
+      between += s.widths[k] + s.gaps[k];
+    }
+    return g;
+  }
+  /// Extra distance to an obstacle too narrow to separate the cells on its
+  /// two sides: what lies behind it then counts as well.
+  Dbu narrow_gap(Id nb) const { return std::max<Dbu>(0, edge_.max() - d_.cells()[nb].width); }
+  /// Gap to an obstacle: padding is kept to std cells, not to macros.
+  Dbu obstacle_pad(const Segment& s, Id nb) const { return d_.cells()[nb].is_macro ? 0 : s.pad; }
+  /// Lowest left edge of `c` as the first cell of `s` ...
+  Dbu left_limit(const Segment& s, Id c) const {
+    if (s.left_nb == kInvalidId) return s.lo;
+    const Dbu g = std::max(obstacle_pad(s, s.left_nb), edge_.any() ? std::max(edge_(s.left_nb, c), narrow_gap(s.left_nb)) : 0);
+    return g == 0 ? s.lo : std::max(s.lo, grid_ceil(s.left_x + g, s.origin, s.step));
+  }
+  /// ... and highest right edge (site-rounded) of `c` as the last one.
+  Dbu right_limit(const Segment& s, Id c) const {
+    if (s.right_nb == kInvalidId) return s.hi;
+    const Dbu g = std::max(obstacle_pad(s, s.right_nb), edge_.any() ? std::max(edge_(c, s.right_nb), narrow_gap(s.right_nb)) : 0);
+    return g == 0 ? s.hi : std::min(s.hi, grid_floor(s.right_x - g, s.origin, s.step));
+  }
+
+  /// Calls visit(segment, dy) for the segments that may beat `best` (a
+  /// distance the visitor lowers), nearest row first.
+  template <class Visit>
+  void search(const Cell& c, double& best, Visit&& visit) {
+    const double tx = static_cast<double>(c.loc.x);
+    const double ty = static_cast<double>(c.loc.y);
+    const int n = num_rows();
+    if (n == 0) return;
+    // Nearest row by y.
+    auto it = std::lower_bound(rows_.begin(), rows_.end(), c.loc.y,
+                               [](const LRow& r, Dbu y) { return r.y < y; });
+    int r0 = static_cast<int>(it - rows_.begin());
+    if (r0 == n || (r0 > 0 && ty - static_cast<double>(rows_[r0 - 1].y) <
+                                  static_cast<double>(rows_[r0].y) - ty)) {
+      r0 = std::max(0, r0 - 1);
+    }
+    auto try_seg = [&](Segment& s, double dy) {
+      const Dbu w = rounded(c.width, s.step);
+      if (s.hi - s.lo < w) return;
+      const double lo = static_cast<double>(s.lo), hi = static_cast<double>(s.hi - w);
+      const double dx = tx < lo ? lo - tx : (tx > hi ? tx - hi : 0.0);
+      if (dy + dx < best) visit(s, dy);
+    };
+    auto try_row = [&](LRow& row, double dy) {
+      if (c.height > row.h) return;
+      const int ns = static_cast<int>(row.segs.size());
+      // First segment whose lo is right of the target; scan both ways.
+      const int k = static_cast<int>(std::upper_bound(row.segs.begin(), row.segs.end(), c.loc.x,
+                                                      [](Dbu x, const Segment& s) { return x < s.lo; }) -
+                                     row.segs.begin());
+      for (int si = k - 1; si >= 0; --si) {
+        const double dx = std::max(0.0, tx - static_cast<double>(row.segs[si].hi));
+        if (dy + dx >= best) break;
+        try_seg(row.segs[si], dy);
+      }
+      for (int si = k; si < ns; ++si) {
+        const double dx = std::max(0.0, static_cast<double>(row.segs[si].lo) - tx);
+        if (dy + dx >= best) break;
+        try_seg(row.segs[si], dy);
+      }
+    };
+    // Search outward from the nearest row; stop once vertical distance alone
+    // exceeds the best cost found.
+    for (int k = 0; k < n; ++k) {
+      bool any = false;
+      for (int ri : {r0 - k, r0 + k}) {
+        if (ri < 0 || ri >= n) continue;
+        const double dy = std::fabs(static_cast<double>(rows_[ri].y) - ty);
+        if (dy >= best) continue;
+        any = true;
+        try_row(rows_[ri], dy);
+        if (k == 0) break;
+      }
+      if (!any && best < kInf) break;
+    }
+  }
+
+  bool place_multi_row_padded(Id ci, int k, bool padded) {
+    const Cell& c = d_.cell(ci);
+    const Point t = c.loc;
+    double best = kInf;
+    Point bp{};
+    std::vector<Span> inter, next;
+    // The free spans of row r for this cell, gaps to its neighbors taken off.
+    auto spans_of = [&](int r, std::vector<Span>& out) {
+      out.clear();
+      for (Segment& s : rows_[r].segs) {
+        const Dbu pad = s.pad;
+        if (!padded) s.pad = 0;
+        const Dbu lo = left_limit(s, ci), hi = right_limit(s, ci);
+        s.pad = pad;
+        if (hi > lo) out.push_back({lo, hi, s.origin, s.step, 0});
+      }
+    };
+    std::vector<Span> row_spans;
+    for (int r0 = 0; r0 + k <= num_rows(); ++r0) {
+      const double dy = std::fabs(static_cast<double>(rows_[r0].y - t.y));
+      if (dy >= best) continue;
+      // Rows r0 .. r0+k-1 must be stacked without gaps.
+      bool stacked = true;
+      for (int r = r0 + 1; r < r0 + k; ++r) {
+        if (rows_[r].y != rows_[r - 1].y + rows_[r - 1].h) { stacked = false; break; }
+      }
+      if (!stacked) continue;
+      spans_of(r0, inter);
+      for (int r = r0 + 1; r < r0 + k && !inter.empty(); ++r) {
+        next.clear();
+        spans_of(r, row_spans);
+        for (const Span& a : inter) {
+          for (const Span& s : row_spans) {
+            const Dbu lo = std::max(a.lo, s.lo), hi = std::min(a.hi, s.hi);
+            if (hi > lo) next.push_back({lo, hi, a.origin, a.step, 0});
+          }
+        }
+        std::swap(inter, next);
+      }
+      for (const Span& a : inter) {
+        const Dbu lo = grid_ceil(a.lo, a.origin, a.step);
+        const Dbu hi = grid_floor(a.hi - c.width, a.origin, a.step);  // last legal x
+        if (hi < lo) continue;
+        const Dbu x = std::clamp(grid_round(static_cast<double>(t.x), a.origin, a.step), lo, hi);
+        const double cost = std::hypot(dy, static_cast<double>(x - t.x));
+        if (cost < best) { best = cost; bp = {x, rows_[r0].y}; }
+      }
+    }
+    if (best == kInf) return false;
+    multi_.emplace_back(ci, bp);
+    for (int r = 0; r < num_rows(); ++r) {
+      const Dbu y = rows_[r].y;
+      if (bp.y < y + rows_[r].h && y < bp.y + c.height) {
+        auto& b = rows_[r].blocked;
+        const Block nb{bp.x, bp.x + c.width, ci};
+        b.insert(std::upper_bound(b.begin(), b.end(), nb), nb);
+        rebuild(r);
+      }
+    }
+    return true;
+  }
+
+  void build_rows(const Rect& win, bool snap, int padding_sites) {
     const auto rows = d_.rows();
     std::vector<std::pair<Dbu, Span>> spans;  // (y, span), height = rh_ unless rows say
     std::vector<std::pair<Dbu, Dbu>> heights;
@@ -381,19 +502,21 @@ class Abacus {
         const Dbu h = r.site_height > 0 ? r.site_height : rh_;
         if (r.origin.y < win.ylo || r.origin.y + h > win.yhi) continue;
         const Dbu step = snap && r.site_step > 0 ? r.site_step : 1;
-        Span s{std::max(r.origin.x, win.xlo), std::min(r.xhi(), win.xhi), r.origin.x, step};
+        Span s{std::max(r.origin.x, win.xlo), std::min(r.xhi(), win.xhi), r.origin.x, step,
+               padding_sites * std::max<Dbu>(0, r.site_step)};
         if (s.hi <= s.lo) continue;
         spans.push_back({r.origin.y, s});
         heights.push_back({r.origin.y, h});
       }
     } else {
       // No floorplan rows: rows of height rh_ from the die's bottom edge.
+      // There are no sites then, so no padding either.
       const Rect& die = d_.die();
       const Dbu n = die.height() / rh_;
       for (Dbu k = 0; k < n; ++k) {
         const Dbu y = die.ylo + k * rh_;
         if (y < win.ylo || y + rh_ > win.yhi) continue;
-        Span s{std::max(die.xlo, win.xlo), std::min(die.xhi, win.xhi), die.xlo, 1};
+        Span s{std::max(die.xlo, win.xlo), std::min(die.xhi, win.xhi), die.xlo, 1, 0};
         if (s.hi <= s.lo) continue;
         spans.push_back({y, s});
         heights.push_back({y, rh_});
@@ -410,24 +533,27 @@ class Abacus {
         r.h = std::lower_bound(heights.begin(), heights.end(), std::pair<Dbu, Dbu>{y, 0})->second;
         rows_.push_back(std::move(r));
       }
-      rows_.back().spans.push_back(s);
+      auto& have = rows_.back().spans;
+      // Abutting rows on one site grid are one row (gaps count across the seam).
+      if (!have.empty() && have.back().hi == s.lo && have.back().step == s.step && have.back().pad == s.pad &&
+          (s.origin - have.back().origin) % s.step == 0) {
+        have.back().hi = s.hi;
+      } else {
+        have.push_back(s);
+      }
     }
   }
 
-  void add_obstacle(const Rect& r) {
+  void add_obstacle(const Rect& r, Id cell) {
     // Rows are sorted by y: find the first row that can overlap.
     auto it = std::lower_bound(rows_.begin(), rows_.end(), r.ylo,
                                [](const LRow& row, Dbu y) { return row.y + row.h <= y; });
     for (; it != rows_.end() && it->y < r.yhi; ++it) {
-      if (r.ylo < it->y + it->h) it->blocked.emplace_back(r.xlo, r.xhi);
+      if (r.ylo < it->y + it->h) it->blocked.push_back({r.xlo, r.xhi, cell});
     }
   }
 
-  void insert_blocked(int ri, std::pair<Dbu, Dbu> iv) {
-    auto& b = rows_[ri].blocked;
-    b.insert(std::upper_bound(b.begin(), b.end(), iv), iv);
-  }
-
+  /// Cuts the row's spans into free segments around its obstacles.
   void rebuild(int ri) {
     LRow& row = rows_[ri];
     if (!std::is_sorted(row.blocked.begin(), row.blocked.end())) {
@@ -435,94 +561,151 @@ class Abacus {
     }
     row.segs.clear();
     for (const Span& sp : row.spans) {
-      free_spans(sp.lo, sp.hi, row.blocked, scratch_);
-      for (auto [a, b] : scratch_) {
+      // `left` = the obstacle reaching furthest right so far.
+      Block left{std::numeric_limits<Dbu>::min(), std::numeric_limits<Dbu>::min(), kInvalidId};
+      auto add = [&](Dbu a, Dbu b, const Block* right) {
         Segment s;
         s.origin = sp.origin;
         s.step = sp.step;
+        s.pad = sp.pad;
         s.lo = grid_ceil(a, sp.origin, sp.step);
         s.hi = grid_floor(b, sp.origin, sp.step);
+        s.left_nb = left.cell;
+        s.left_x = left.hi;
+        if (right) {
+          s.right_nb = right->cell;
+          s.right_x = right->lo;
+        }
         if (s.hi > s.lo) row.segs.push_back(std::move(s));
+      };
+      bool open = true;
+      for (const Block& b : row.blocked) {
+        const Dbu from = std::max(sp.lo, left.hi);
+        if (b.lo > from) add(from, std::min(b.lo, sp.hi), &b);
+        if (b.hi > left.hi) left = b;
+        if (b.lo >= sp.hi || left.hi >= sp.hi) {
+          open = false;
+          break;
+        }
+      }
+      if (open) {
+        const Dbu from = std::max(sp.lo, left.hi);
+        if (from < sp.hi) add(from, sp.hi, nullptr);
       }
     }
   }
 
-  static double clampx(double x, const Segment& s, Dbu w) {
-    return std::clamp(x, static_cast<double>(s.lo), static_cast<double>(s.hi - w));
+  /// Left edge of the lowest-cost position of cluster `c`. Its cells fit, so
+  /// lo <= hi - w whenever it cannot merge any further.
+  static double optimum(const Cluster& c) {
+    return std::max(static_cast<double>(c.lo), std::min(c.q / c.e, static_cast<double>(c.hi - c.w)));
+  }
+  /// `next` becomes the tail of `c`.
+  static void absorb(Cluster& c, const Cluster& next) {
+    const double off = static_cast<double>(c.w + next.gap);
+    c.q += next.q - next.e * off;
+    c.e += next.e;
+    c.w += next.gap + next.w;
+    c.hi = next.hi;
+  }
+  static bool touches(const Cluster& c, const Cluster& next) {
+    return c.x + static_cast<double>(c.w + next.gap) > next.x;
   }
 
-  /// x the new cell would get if appended to `s`, without changing `s`.
-  static double trial(const Segment& s, Dbu w, double tx) {
-    const double t = clampx(tx, s, w);
-    if (s.clusters.empty()) return t;
-    const Cluster& last = s.clusters.back();
-    if (last.x + static_cast<double>(last.w) <= t) return t;
-    // Only the position matters here; unit weight is close enough for the
-    // choice of segment (commit() uses the real weight).
-    double e = last.e + 1.0;
-    double q = last.q + (tx - static_cast<double>(last.w));
-    Dbu cw = last.w + w;
-    int idx = static_cast<int>(s.clusters.size()) - 2;
-    double x = 0;
-    while (true) {
-      x = clampx(q / e, s, cw);
-      if (idx >= 0 && s.clusters[idx].x + static_cast<double>(s.clusters[idx].w) > x) {
-        const Cluster& p = s.clusters[idx];
-        q = p.q + q - e * static_cast<double>(p.w);
-        e += p.e;
-        cw += p.w;
-        --idx;
-      } else {
-        break;
+  /// The new cell as a cluster of its own at the end of `s`; false if `s`
+  /// has no room for it.
+  bool single(const Segment& s, Id ci, Dbu w, double tx, double wt, Cluster& c) const {
+    c.hi = right_limit(s, ci);
+    c.gap = s.cells.empty() ? 0 : gap_after(s, ci);
+    c.lo = s.cells.empty() ? left_limit(s, ci) : s.lo;
+    const Dbu lo = s.clusters.empty() ? c.lo : s.clusters.front().lo;
+    if (c.hi - lo < s.used + c.gap + w) return false;
+    c.e = wt;
+    c.q = wt * tx;
+    c.w = w;
+    c.x = optimum(c);
+    return true;
+  }
+
+  /// Distance moved in x, summed over the segment, that appending the cell
+  /// adds: its own and the change for the cells it pushes aside. Gives up
+  /// (returns kInf) once that must reach `limit`, or without room. Does not
+  /// change `s`.
+  double trial(const Segment& s, Id ci, Dbu w, double tx, double wt, double limit) const {
+    Cluster c;
+    if (!single(s, ci, w, tx, wt, c)) return kInf;
+    std::size_t k = s.clusters.size();
+    for (; k > 0 && touches(s.clusters[k - 1], c); --k) {
+      Cluster p = s.clusters[k - 1];
+      absorb(p, c);
+      p.x = optimum(p);
+      c = p;
+    }
+    double cost = std::fabs(c.x + static_cast<double>(c.w - w) - tx);
+    if (k == s.clusters.size() || cost >= limit) return cost;
+    // The cells of clusters k, k + 1, ... now follow each other from c.x on.
+    double push = 0;
+    double at = c.x;
+    for (std::size_t n = k; n < s.clusters.size(); ++n) {
+      const Cluster& o = s.clusters[n];
+      const std::size_t end = n + 1 < s.clusters.size() ? static_cast<std::size_t>(s.clusters[n + 1].first) : s.cells.size();
+      double was = o.x;
+      for (std::size_t i = static_cast<std::size_t>(o.first); i < end; ++i) {
+        if (i > static_cast<std::size_t>(s.clusters[k].first)) at += static_cast<double>(s.gaps[i]);
+        if (i > static_cast<std::size_t>(o.first)) was += static_cast<double>(s.gaps[i]);
+        push += std::fabs(at - s.targets[i]) - std::fabs(was - s.targets[i]);
+        at += static_cast<double>(s.widths[i]);
+        was += static_cast<double>(s.widths[i]);
       }
     }
-    return x + static_cast<double>(cw - w);  // New cell is the cluster's last.
+    return cost + push;
   }
 
-  /// Appends cell `ci` (rounded width `w`, target `tx`, weight `wt`) to `s`.
-  static void commit(Segment& s, Id ci, Dbu w, double tx, double wt) {
+  /// Appends cell `ci` (rounded width `w`, target `tx`, weight `wt`) to `s`,
+  /// which must have room for it.
+  void commit(Segment& s, Id ci, Dbu w, double tx, double wt) const {
+    Cluster c;
+    single(s, ci, w, tx, wt, c);
+    c.first = static_cast<int>(s.cells.size());
+    s.tight += w + (s.cells.empty() || !edge_.any() ? 0 : rounded(edge_gap(s, ci), s.step));
+    s.used += w + c.gap;
     s.cells.push_back(ci);
     s.widths.push_back(w);
-    s.used += w;
-    const double t = clampx(tx, s, w);
-    if (s.clusters.empty() ||
-        s.clusters.back().x + static_cast<double>(s.clusters.back().w) <= t) {
-      Cluster c;
-      c.e = wt;
-      c.q = wt * tx;
-      c.w = w;
-      c.x = t;
-      c.first = static_cast<int>(s.cells.size()) - 1;
-      s.clusters.push_back(c);
-      return;
-    }
-    Cluster& last = s.clusters.back();
-    last.e += wt;
-    last.q += wt * (tx - static_cast<double>(last.w));
-    last.w += w;
-    collapse(s);
-  }
-
-  static void collapse(Segment& s) {
-    while (true) {
-      Cluster& c = s.clusters.back();
-      c.x = clampx(c.q / c.e, s, c.w);
-      if (s.clusters.size() < 2) return;
+    s.gaps.push_back(c.gap);
+    s.targets.push_back(tx);
+    s.clusters.push_back(c);
+    while (s.clusters.size() > 1) {
       Cluster& p = s.clusters[s.clusters.size() - 2];
-      if (p.x + static_cast<double>(p.w) <= c.x) return;
-      p.q += c.q - c.e * static_cast<double>(p.w);
-      p.e += c.e;
-      p.w += c.w;
+      if (!touches(p, s.clusters.back())) break;
+      absorb(p, s.clusters.back());
+      p.x = optimum(p);
       s.clusters.pop_back();
     }
   }
 
+  /// Repacks a segment without padding.
+  void relax(Segment& s) {
+    std::vector<Id> cells = std::move(s.cells);
+    s.cells.clear();
+    s.widths.clear();
+    s.gaps.clear();
+    s.targets.clear();
+    s.clusters.clear();
+    s.used = s.tight = s.pad = 0;
+    for (Id ci : cells) {
+      const Cell& c = d_.cell(ci);
+      commit(s, ci, rounded(c.width, s.step), static_cast<double>(c.loc.x), weight(c));
+    }
+    ++relaxed_;
+  }
+
   const Design& d_;
+  EdgeGaps edge_;
   Dbu rh_;
   double width_weight_;
   std::vector<LRow> rows_;
   std::vector<std::pair<Id, Point>> multi_;
-  std::vector<std::pair<Dbu, Dbu>> scratch_;
+  int relaxed_ = 0, unpadded_multi_ = 0;
 };
 
 Rect intersect(const Rect& a, const Rect& b) {
@@ -542,7 +725,20 @@ Dbu legalizer_row_height(const Design& design) {
   return rh;
 }
 
-CellLegalizeResult abacus_legalize(Design& design, const CellLegalizerOptions& opts) {
+Dbu padding_width(const Design& design, int sites) {
+  std::map<Dbu, std::int64_t> steps;
+  for (const Row& r : design.rows()) steps[r.site_step] += r.num_sites;
+  Dbu best = 0;
+  std::int64_t n = 0;
+  for (const auto& [step, count] : steps)
+    if (step > 0 && count > n) {
+      best = step;
+      n = count;
+    }
+  return std::max(0, sites) * best;
+}
+
+CellLegalizeResult legalize_cells(Design& design, const CellLegalizerOptions& opts) {
   CellLegalizeResult res;
   const auto cells = design.cells();
   const Rect& die = design.die();
@@ -602,34 +798,41 @@ CellLegalizeResult abacus_legalize(Design& design, const CellLegalizerOptions& o
   std::stable_sort(multi.begin(), multi.end(), [&](Id a, Id b) {
     return cells[a].width * cells[a].height > cells[b].width * cells[b].height;
   });
-  // Abacus order: by target x (ties by id for determinism).
+  // Left to right by target x (ties by id for determinism).
   std::stable_sort(single.begin(), single.end(),
                    [&](Id a, Id b) { return cells[a].loc.x < cells[b].loc.x; });
 
   std::vector<std::pair<Id, Point>> placed;
   std::vector<Id> unplaced;
+  Dbu single_width = 0;
+  for (Id ci : single) single_width += cells[ci].width;
   for (;;) {
     ++res.attempts;
-    Abacus ab(design, rh, window, in_set, opts.snap_to_sites, opts.width_weight);
+    const bool whole = window.xlo <= die.xlo && window.ylo <= die.ylo && window.xhi >= die.xhi &&
+                       window.yhi >= die.yhi;
+    // A cell list first looks for room with padding in two wider windows.
+    const bool may_relax = !windowed || whole || res.attempts > 2;
+    RowLegalizer lg(design, rh, window, in_set, opts);
     unplaced.clear();
     res.multi_row = 0;
     for (Id ci : multi) {
       const int k = static_cast<int>((cells[ci].height + rh - 1) / rh);
       ++res.multi_row;
-      if (!ab.place_multi_row(ci, k)) unplaced.push_back(ci);
+      if (!lg.place_multi_row(ci, k, may_relax)) unplaced.push_back(ci);
     }
+    if (may_relax) lg.relax_overfull(single_width, single.size());
     for (Id ci : single) {
-      if (!ab.place(ci)) unplaced.push_back(ci);
+      if (!lg.place(ci) && !(may_relax && lg.place_relaxed(ci))) unplaced.push_back(ci);
     }
-    const bool whole = window.xlo <= die.xlo && window.ylo <= die.ylo && window.xhi >= die.xhi &&
-                       window.yhi >= die.yhi;
     if (!unplaced.empty() && windowed && !whole) {
       margin *= 2;  // Not enough room nearby: widen the window and retry.
       window = intersect(grow(window, margin), die);
       continue;
     }
     placed.clear();
-    ab.results(placed);
+    lg.results(placed);
+    res.unpadded = lg.unpadded_cells();
+    res.unpadded_segments = lg.relaxed_segments();
     break;
   }
 
@@ -720,6 +923,21 @@ bool check_legal(const Design& design, Dbu row_height, std::string* why) {
       if (a.overlaps(b)) {
         return fail("cells " + name(order[i]) + " and " + name(order[j]) +
                     " overlap");
+      }
+    }
+  }
+  // Cell edge spacing, between row neighbors.
+  if (const EdgeGaps edge(design); edge.any()) {
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      const Rect a = cells[order[i]].bbox();
+      for (std::size_t j = i + 1; j < order.size(); ++j) {
+        const Rect b = cells[order[j]].bbox();
+        if (b.xlo > a.xhi + edge.max()) break;
+        if (b.xlo < a.xhi || b.ylo >= a.yhi || a.ylo >= b.yhi) continue;
+        if (cells[order[i]].fixed && cells[order[j]].fixed) continue;
+        if (edge.rule(order[i], order[j]).violated_by(b.xlo - a.xhi)) {
+          return fail("cells " + name(order[i]) + " and " + name(order[j]) + " break the cell edge spacing");
+        }
       }
     }
   }

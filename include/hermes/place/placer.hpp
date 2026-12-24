@@ -10,11 +10,25 @@
 
 namespace hermes {
 
+/// Upper limit on how full a part of the die may get.
+struct DensityRegion {
+  Rect area;                 ///< DBU; clipped to the die.
+  double max_density = 1.0;  ///< In (0, 1]. Above target_density it changes nothing.
+};
+
 struct PlacerOptions {
   int max_iterations = 1000;        ///< Upper bound; usually stops on stop_overflow.
   /// Target bin utilization. Filler cells make up the difference so the
   /// electrostatic equilibrium spreads cells to this density, not to 100%.
-  double target_density = 0.7;
+  double target_density = 0.85;
+  /// Optional local limits below target_density (none by default). Where
+  /// regions overlap the lowest limit counts.
+  std::vector<DensityRegion> density_regions;
+  /// Free sites kept beside every std cell (CellLegalizerOptions::
+  /// padding_sites). Global placement counts them as cell area, so it leaves
+  /// the room legalization needs. If the padded cells exceed what the target
+  /// density can hold, global placement counts only the share that fits.
+  int padding_sites = 1;
 
   // Analytic global placement: Nesterov's method on
   //   sum_nets w * WA(gamma) + lambda * electrostatic energy
@@ -57,7 +71,9 @@ struct PlacerOptions {
   double refine_min_overlap = 0.002;
   /// Starting density penalty = this * the global placer's final penalty.
   double refine_lambda_scale = 1.0;
-  bool detailed_placement = true;
+  /// Shorten wires after legalization (improve_wirelength()). Off by default:
+  /// it moves cells away from where global placement put them.
+  bool detailed_placement = false;
   /// Start cells with Cell::placed (DEF PLACED/FIXED, a placed .pl, a saved
   /// result) at their current location instead of the die center.
   bool keep_placed = true;

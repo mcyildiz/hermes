@@ -1,6 +1,7 @@
 // Tests for the LEF/DEF readers, using tests/data/sample.{lef,def} plus a few
 // inline snippets. Same minimal runner style as test_core.cpp.
 
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -10,6 +11,7 @@
 #include "hermes/log/sinks.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/flow/flow.hpp"
+#include "hermes/io/design_file.hpp"
 #include "hermes/io/lefdef.hpp"
 
 using namespace hermes;
@@ -218,6 +220,56 @@ void test_errors() {
   CHECK(threw);
 }
 
+// LEF 5.8 cell edge spacing: the table (in PROPERTYDEFINITIONS or as a library
+// property), edge types on macros, and an .hdb round trip.
+void test_cell_edge_rules() {
+  const std::string table =
+      "\"CELLEDGESPACINGTABLE NODEFAULT\n EDGETYPE A A 0.4\n EDGETYPE A 2 EXCEPTABUTTED 0.25\n"
+      " EDGETYPE 2 2 EXACT 0 EDGETYPE DEFAULT 2 OPTIONAL 0.1 ; \" ;\n";
+  const std::string macros =
+      "SITE s\n SIZE 0.2 BY 2 ;\nEND s\n"
+      "MACRO M\n CLASS CORE ;\n SIZE 1 BY 2 ;\n PROPERTY LEF58_EDGETYPE \"\n  EDGETYPE LEFT A ; EDGETYPE RIGHT 2;"
+      " EDGETYPE TOP T RANGE 0 0.5 ; \" ;\nEND M\n"
+      "MACRO P\n CLASS CORE ;\n SIZE 1 BY 2 ;\n PROPERTY other 3 ;\nEND P\nEND LIBRARY\n";
+  for (const std::string& head :
+       {"PROPERTYDEFINITIONS\n LAYER LEF58_X STRING ;\n LIBRARY LEF58_CELLEDGESPACINGTABLE STRING\n " + table +
+            " MACRO LEF58_EDGETYPE STRING ;\nEND PROPERTYDEFINITIONS\n",
+        "PROPERTYDEFINITIONS\n LIBRARY LEF58_CELLEDGESPACINGTABLE STRING ;\nEND PROPERTYDEFINITIONS\n"
+        "PROPERTY LEF58_CELLEDGESPACINGTABLE " + table}) {
+    LefLibrary lib;
+    read_lef_string(head + macros, lib);
+    CHECK(lib.edge_spacings.size() == 4);
+    const Design d = read_def_string(
+        "DESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 20000 20000 ) ;\n"
+        "COMPONENTS 2 ;\n- u P ;\n- v M + PLACED ( 0 0 ) FN ;\nEND COMPONENTS\nEND DESIGN\n", lib);
+    const std::string hdb = (std::filesystem::temp_directory_path() / "hermes_edge_rules.hdb").string();
+    save_design(d, hdb);
+    for (const Design& x : {d, load_design(hdb)}) {
+      const CellEdgeRules& e = x.cell_edge_rules();
+      CHECK(!e.empty());
+      if (e.empty()) continue;
+      const Id m = x.master_names().find("M"), p = x.master_names().find("P");
+      const auto a = e.left_of(m, Orient::N), two = e.right_of(m, Orient::N);
+      CHECK(e.left_of(m, Orient::FN) == two && e.right_of(m, Orient::S) == a && e.left_of(m, Orient::FS) == a);
+      CHECK(e.left_of(p, Orient::N) == 0);
+      CHECK(e.gap(a, a).min == 400 && !e.gap(a, a).abut_ok);
+      CHECK(e.gap(a, two).min == 250 && e.gap(two, a).abut_ok);
+      CHECK(e.gap(two, two).min == 0 && e.gap(two, two).forbidden == 0);
+      CHECK(e.gap(0, two).min == 100 && e.gap(0, 0).min == 0 && e.gap(0, a).min == 0);
+    }
+    std::filesystem::remove(hdb);
+  }
+  bool threw = false;
+  try {
+    LefLibrary lib;
+    read_lef_string("PROPERTY LEF58_CELLEDGESPACINGTABLE \"CELLEDGESPACINGTABLE EDGETYPE A B x ;\" ;\n", lib, "e.lef");
+  } catch (const ParseError&) {
+    threw = true;
+  }
+  CHECK(threw);
+  CHECK(read_def(kData + "/sample.def", sample_lib()).cell_edge_rules().empty());
+}
+
 void test_flow_on_sample() {
   const LefLibrary lib = sample_lib();
   Design d = read_def(kData + "/sample.def", lib);
@@ -240,6 +292,7 @@ int main() {
       {"def_design", test_def_design},
       {"orient_offset", test_orient_offset_roundtrip},
       {"errors", test_errors},
+      {"cell_edge_rules", test_cell_edge_rules},
       {"flow_on_sample", test_flow_on_sample},
   };
   for (const auto& [name, fn] : tests) {

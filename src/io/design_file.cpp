@@ -234,6 +234,38 @@ std::vector<RouteRule> parse_rules_blob(const std::uint8_t* p, std::size_t n) {
   return out;
 }
 
+// Cell edge rules: classes, gaps (min, flags, forbidden), then the class of
+// each master's left and right edge.
+std::vector<std::uint8_t> edge_rules_blob(const CellEdgeRules& e) {
+  BlobWriter w;
+  w.put(e.num_classes);
+  for (const CellEdgeRules::Gap& g : e.gaps) {
+    w.put(g.min);
+    w.put(static_cast<std::uint8_t>(g.abut_ok));
+    w.put(g.forbidden);
+  }
+  w.vec(e.left);
+  w.vec(e.right);
+  return std::move(w.b);
+}
+
+CellEdgeRules parse_edge_rules_blob(const std::uint8_t* p, std::size_t n) {
+  BlobReader r{p, n};
+  CellEdgeRules e;
+  e.num_classes = r.get<std::int32_t>();
+  const auto k = static_cast<std::size_t>(std::max(0, e.num_classes));
+  if (k > n || k * k > n) throw ParseError("design file: bad cell.edge_rules section");
+  e.gaps.resize(k * k);
+  for (CellEdgeRules::Gap& g : e.gaps) {
+    g.min = r.get<Dbu>();
+    g.abut_ok = r.get<std::uint8_t>() != 0;
+    g.forbidden = r.get<Dbu>();
+  }
+  r.vec(e.left);
+  r.vec(e.right);
+  return e;
+}
+
 RouteGrid parse_route_blob(const std::uint8_t* p, std::size_t n) {
   BlobReader r{p, n};
   RouteGrid g;
@@ -384,6 +416,7 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
   s.push_back(out_col<Id>("row.site", nr, kShuffle, [rows](std::size_t i) { return rows[i].site; }));
   if (!d.route_grid().empty()) s.push_back(out_blob("route.grid", route_blob(d.route_grid())));
   if (!d.routing_layers().empty()) s.push_back(out_blob("route.layers", layers_blob(d.routing_layers())));
+  if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
   // Only designs with non-default rules carry these two.
   if (!d.route_rules().empty()) {
     s.push_back(out_blob("route.rules", rules_blob(d.route_rules())));
@@ -974,6 +1007,10 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     if (layout.count("route.layers")) {
       const auto b = read_whole("route.layers");
       d.set_routing_layers(parse_layers_blob(b.data(), b.size()));
+    }
+    if (layout.count("cell.edge_rules")) {
+      const auto b = read_whole("cell.edge_rules");
+      d.set_cell_edge_rules(parse_edge_rules_blob(b.data(), b.size()));
     }
     if (layout.count("route.rules")) {
       const auto b = read_whole("route.rules");

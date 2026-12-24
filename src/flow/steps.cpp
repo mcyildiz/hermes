@@ -63,7 +63,15 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
   if (opts.cells) {
     CellLegalizerOptions co;
     co.fence = opts.fence;
-    r.cells = abacus_legalize(design, co);
+    co.padding_sites = opts.padding_sites;
+    r.cells = legalize_cells(design, co);
+    design.flush();
+  }
+  if (opts.improve_wirelength) {
+    WirelengthOptions wo;
+    wo.fence = opts.fence;
+    wo.padding_sites = opts.padding_sites;
+    r.wirelength = improve_wirelength(design, wo);
     design.flush();
   }
   r.hpwl_after = total_hpwl(design);

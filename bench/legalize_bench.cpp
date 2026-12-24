@@ -1,4 +1,4 @@
-// Legalizer quality and speed: full Abacus, and region-local / incremental
+// Legalizer quality and speed: the full design, and region-local / incremental
 // use on an already legal placement.
 //
 //   ./build/hermes_legalize_bench <input> [--gp] [--save gp.hdb] [--trials N]
@@ -20,6 +20,7 @@
 // --refine-ab: the flow's placement (with legalization) twice, with and
 // without the mixed-size refinement pass, and the HPWL after each step.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -149,27 +150,35 @@ int main(int argc, char** argv) {
 
   // --- Full legalization ------------------------------------------------------
   Design legal_d;
-  for (double ww : {0.0, 1.0}) {
+  for (int pad : {1, 0}) {
     Design x = d;
     auto t = Clock::now();
     const MacroLegalizeResult mr = legalize_macros(x);
     fix_macros(x);
     const double t_macro = ms_since(t);
     CellLegalizerOptions lo;
-    lo.width_weight = ww;
+    lo.padding_sites = pad;
     t = Clock::now();
-    const CellLegalizeResult r = abacus_legalize(x, lo);
+    const CellLegalizeResult r = legalize_cells(x, lo);
     const double t_cells = ms_since(t);
     std::string why;
     const bool ok = check_legal(x, rh, &why);
     const double h = total_hpwl(x);
-    std::printf("full (width_weight %.0f): macros %d moved in %.1f ms; cells %d legal, %d failed in %.1f ms;"
-                " avg displacement %.1f, max %lld; HPWL %.6g (%+.2f%%); legal %s %s\n",
-                ww, mr.moved, t_macro, r.legalized, r.failed, t_cells,
-                r.total_displacement / std::max(1, r.legalized + r.failed),
-                static_cast<long long>(r.max_displacement), h, 100.0 * (h / hpwl0 - 1.0), yn(ok),
-                ok ? "" : why.c_str());
-    if (ww == 0.0) legal_d = std::move(x);
+    // Displacement in row heights: most cells, and the tail.
+    std::vector<double> disp;
+    for (Id c : std_cells(x)) {
+      const Point p = x.cell(c).loc, q = d.cell(c).loc;
+      disp.push_back(static_cast<double>(std::llabs(p.x - q.x) + std::llabs(p.y - q.y)) / static_cast<double>(rh));
+    }
+    std::sort(disp.begin(), disp.end());
+    auto pct = [&](double f) { return disp.empty() ? 0.0 : disp[static_cast<std::size_t>(f * static_cast<double>(disp.size() - 1))]; };
+    std::printf("full (padding %d): macros %d moved in %.1f ms; cells %d legal, %d failed, %d unpadded in %.1f ms;"
+                " displacement in rows: avg %.3f, median %.2f, 99%% %.2f, 99.9%% %.2f, max %.1f; HPWL %.6g (%+.2f%%);"
+                " legal %s %s\n",
+                pad, mr.moved, t_macro, r.legalized, r.failed, r.unpadded, t_cells,
+                r.total_displacement / std::max(1, r.legalized + r.failed) / static_cast<double>(rh), pct(0.5),
+                pct(0.99), pct(0.999), pct(1.0), h, 100.0 * (h / hpwl0 - 1.0), yn(ok), ok ? "" : why.c_str());
+    if (pad == 1) legal_d = std::move(x);
   }
 
   // --- Incremental use on the legal placement ----------------------------------
@@ -196,7 +205,7 @@ int main(int argc, char** argv) {
       const Id one[] = {c};
       lo.cells = one;
       const auto t = Clock::now();
-      const CellLegalizeResult r = abacus_legalize(x, lo);
+      const CellLegalizeResult r = legalize_cells(x, lo);
       const double ms = ms_since(t);
       total += ms;
       worst = std::max(worst, ms);
@@ -227,7 +236,7 @@ int main(int argc, char** argv) {
     CellLegalizerOptions lo;
     lo.cells = sub;
     const auto t = Clock::now();
-    const CellLegalizeResult r = abacus_legalize(x, lo);
+    const CellLegalizeResult r = legalize_cells(x, lo);
     const double ms = ms_since(t);
     const bool ok = check_legal(x, rh);
     std::printf("batch %2.0f%%: %zu cells in %.1f ms (%d windows), %d failed; legal %s; others untouched %s;"
@@ -260,7 +269,7 @@ int main(int argc, char** argv) {
     CellLegalizerOptions lo;
     lo.fence = f;
     const auto t = Clock::now();
-    const CellLegalizeResult r = abacus_legalize(x, lo);
+    const CellLegalizeResult r = legalize_cells(x, lo);
     const double ms = ms_since(t);
     // Cells that were inside the fence may all move; nothing else.
     std::vector<std::uint8_t> inside(x.num_cells(), 0);

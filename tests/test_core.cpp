@@ -1,6 +1,7 @@
 // Minimal dependency-free test runner. Swap for GoogleTest/Catch2 when the
 // suite grows.
 
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -242,7 +243,7 @@ void test_abacus_cluster_optimum() {
   const Id b = d.add_cell("b", 10, 10);
   d.move_cell(a, {100, 3});
   d.move_cell(b, {100, 3});
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.legalized == 2 && r.failed == 0);
   const Dbu xa = d.cell(a).loc.x, xb = d.cell(b).loc.x;
   CHECK(std::min(xa, xb) == 95 && std::max(xa, xb) == 105);
@@ -258,7 +259,7 @@ void test_abacus_keeps_legal_placement() {
     const Id c = d.add_cell("c" + std::to_string(i), 20, 10);
     d.move_cell(c, {static_cast<Dbu>(40 * i), static_cast<Dbu>(10 * (i % 10))});
   }
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.total_displacement == 0.0);
 }
 
@@ -273,7 +274,7 @@ void test_abacus_around_macro() {
     const Id c = d.add_cell("u" + std::to_string(i), 10, 10);
     d.move_cell(c, {500, 500});  // all piled up inside the macro
   }
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.failed == 0);
   CHECK(d.cell(m).loc == (Point{300, 300}));
   CHECK(legal(d, 10));
@@ -293,7 +294,7 @@ void test_abacus_multi_row() {
     const Id c = d.add_cell("u" + std::to_string(i), 10, 10);
     d.move_cell(c, {55, 35});
   }
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.multi_row == 1);
   CHECK(r.failed == 0);
   CHECK(d.cell(big).loc.y % 10 == 0);
@@ -309,7 +310,7 @@ void test_abacus_full_rows() {
     const Id c = d.add_cell("u" + std::to_string(i), 10, 10);
     d.move_cell(c, {45, 15});
   }
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.failed == 0);
   CHECK(legal(d, 10));
 }
@@ -337,7 +338,7 @@ void test_legalize_random_mixed_size() {
   const MacroLegalizeResult mr = legalize_macros(d);
   CHECK(mr.unresolved == 0);
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) if (d.cell(i).is_macro) d.set_fixed(i, true);
-  const CellLegalizeResult cr = abacus_legalize(d);
+  const CellLegalizeResult cr = legalize_cells(d);
   CHECK(cr.failed == 0);
   CHECK(legal(d, 100));
 }
@@ -360,7 +361,7 @@ void test_abacus_rows_and_sites() {
     d.move_cell(c, {px(rng), py(rng)});
     ids.push_back(c);
   }
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.failed == 0 && r.legalized == 30);
   CHECK(legal(d, 10));
   for (Id c : ids) {
@@ -372,7 +373,7 @@ void test_abacus_rows_and_sites() {
   CellLegalizerOptions o;
   o.snap_to_sites = false;
   d.move_cell(ids[0], {300, 33});
-  abacus_legalize(d, o);
+  legalize_cells(d, o);
   CHECK(legal(d, 0));
 }
 
@@ -387,7 +388,7 @@ void test_abacus_rows_offset_from_die() {
     const Id c = d.add_cell("u" + std::to_string(i), 10, 12);
     d.move_cell(c, {static_cast<Dbu>(12 * i), static_cast<Dbu>(5 * i % 190)});
   }
-  const CellLegalizeResult r = abacus_legalize(d);
+  const CellLegalizeResult r = legalize_cells(d);
   CHECK(r.failed == 0);
   CHECK(legal(d, 12));
   for (const Cell& c : d.cells()) CHECK(c.loc.y >= 37 && (c.loc.y - 37) % 12 == 0 && c.loc.y + 12 <= 160);
@@ -404,7 +405,7 @@ void test_abacus_cell_list_incremental() {
     const Id c = d.add_cell("u" + std::to_string(i), 20, 10);
     d.move_cell(c, {px(rng), py(rng)});
   }
-  abacus_legalize(d);
+  legalize_cells(d);
   CHECK(legal(d, 10));
   std::vector<Point> before;
   for (const Cell& c : d.cells()) before.push_back(c.loc);
@@ -414,7 +415,7 @@ void test_abacus_cell_list_incremental() {
   d.move_cell(401, {1003, 97});
   CellLegalizerOptions o;
   o.cells = moved;
-  const CellLegalizeResult r = abacus_legalize(d, o);
+  const CellLegalizeResult r = legalize_cells(d, o);
   CHECK(r.legalized == 3 && r.failed == 0);
   CHECK(legal(d, 10));
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) {
@@ -424,7 +425,7 @@ void test_abacus_cell_list_incremental() {
   d.move_cell(77, before[77]);
   const Id one[] = {77};
   o.cells = one;
-  const CellLegalizeResult r2 = abacus_legalize(d, o);
+  const CellLegalizeResult r2 = legalize_cells(d, o);
   CHECK(r2.total_displacement == 0.0);
 }
 
@@ -447,7 +448,7 @@ void test_abacus_cell_list_widens_window() {
   CellLegalizerOptions o;
   o.cells = one;
   o.window_margin_rows = 2;
-  const CellLegalizeResult r = abacus_legalize(d, o);
+  const CellLegalizeResult r = legalize_cells(d, o);
   CHECK(r.failed == 0);
   CHECK(r.attempts > 1);
   CHECK(d.cell(c).loc == (Point{3900, 350}));
@@ -474,7 +475,7 @@ void test_abacus_fence() {
   }
   CellLegalizerOptions o;
   o.fence = fence;
-  const CellLegalizeResult r = abacus_legalize(d, o);
+  const CellLegalizeResult r = legalize_cells(d, o);
   CHECK(r.failed == 0 && r.legalized > 100);
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) {
     const Cell& c = d.cell(i);
@@ -713,6 +714,215 @@ void test_gp_spreads_to_target_density() {
   std::uniform_int_distribution<Dbu> u(0, 390);
   for (Id i = 0; i < static_cast<Id>(rnd.num_cells()); ++i) if (!rnd.cell(i).fixed) rnd.move_cell(i, {u(rng), u(rng)});
   CHECK(r.hpwl < 0.5 * total_hpwl(rnd));
+}
+
+// Site rows for the padding tests: `n` rows of `sites` 10-wide sites.
+void site_rows(Design& d, int n, int sites) {
+  d.set_die({0, 0, 10 * sites, 100 * n});
+  std::vector<Row> rows;
+  for (int k = 0; k < n; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, sites, Orient::N, kInvalidId});
+  d.set_rows(std::move(rows));
+}
+
+/// Smallest free space between two neighbors of a row, macros left out.
+Dbu min_gap(const Design& d) {
+  Dbu g = std::numeric_limits<Dbu>::max();
+  for (const Cell& a : d.cells())
+    for (const Cell& b : d.cells())
+      if (&a != &b && !a.is_macro && !b.is_macro && a.loc.y < b.loc.y + b.height && b.loc.y < a.loc.y + a.height &&
+          b.loc.x >= a.loc.x)
+        g = std::min(g, b.loc.x - (a.loc.x + a.width));
+  return g;
+}
+
+void test_legalize_padding() {
+  std::mt19937 rng(21);
+  Design d;
+  site_rows(d, 20, 200);
+  const Id ram = d.add_cell("ram", 500, 500, true);
+  d.move_cell(ram, {800, 700});
+  d.set_fixed(ram, true);
+  const Id tap = d.add_cell("tap", 20, 100);
+  d.move_cell(tap, {400, 300});
+  d.set_fixed(tap, true);
+  std::uniform_int_distribution<Dbu> px(0, 1900), py(0, 1900), w(2, 6);
+  for (int i = 0; i < 500; ++i) {
+    const Id c = d.add_cell("u" + std::to_string(i), 10 * w(rng), i % 50 ? 100 : 200);
+    d.move_cell(c, {px(rng), std::min<Dbu>(py(rng), 1800)});
+  }
+  Design e = d;
+  CellLegalizeResult r = legalize_cells(d);
+  CHECK(r.failed == 0 && r.unpadded == 0);
+  CHECK(legal(d, 100));
+  CHECK(min_gap(d) >= 10);  // one site by default, also to the fixed tap cell
+  CellLegalizerOptions o;
+  o.padding_sites = 0;
+  r = legalize_cells(e, o);
+  CHECK(legal(e, 100));
+  CHECK(min_gap(e) == 0);
+  // One cell legalized alone keeps its distance from cells that do not move.
+  d.move_cell(5, d.cell(9).loc);
+  const Id one[] = {5};
+  o.padding_sites = 1;
+  o.cells = one;
+  CHECK(legalize_cells(d, o).failed == 0);
+  CHECK(legal(d, 100));
+  CHECK(min_gap(d) >= 10);
+}
+
+// A cell already on a legal site stays; one on top of a macro takes the
+// nearest site beside it.
+void test_legalize_nearest() {
+  Design d;
+  site_rows(d, 10, 100);
+  const Id ram = d.add_cell("ram", 300, 300, true);
+  d.move_cell(ram, {300, 300});
+  d.set_fixed(ram, true);
+  const Id a = d.add_cell("a", 30, 100), b = d.add_cell("b", 30, 100);
+  d.move_cell(a, {120, 200});
+  d.move_cell(b, {560, 410});  // 40 right of it is free; up or down is 110 or more
+  legalize_cells(d);
+  CHECK(d.cell(a).loc == (Point{120, 200}));
+  CHECK(d.cell(b).loc == (Point{600, 400}));
+}
+
+// Rows too full for padding: everything still fits, and only as many cells
+// as needed lose it.
+void test_legalize_padding_no_room() {
+  for (int cells : {40, 34}) {
+    Design d;
+    site_rows(d, 4, 20);  // each row: 10 cells of 2 sites, or 7 with padding
+    std::mt19937 rng(2);
+    std::uniform_int_distribution<Dbu> px(0, 180), py(0, 300);
+    for (int i = 0; i < cells; ++i) d.move_cell(d.add_cell("u" + std::to_string(i), 20, 100), {px(rng), py(rng)});
+    const CellLegalizeResult r = legalize_cells(d);
+    CHECK(r.failed == 0);
+    CHECK(legal(d, 100));
+    CHECK(cells == 40 ? r.unpadded == 40 : (r.unpadded > 0 && r.unpadded < cells));
+  }
+}
+
+// Random edge types and orientations against the rule table.
+void test_legalize_cell_edges() {
+  std::mt19937 rng(5);
+  Design d;
+  site_rows(d, 20, 200);
+  CellEdgeRules e;
+  e.num_classes = 3;
+  e.gaps.resize(9);
+  auto rule = [&](int a, int b, CellEdgeRules::Gap g) { e.gaps[a * 3 + b] = e.gaps[b * 3 + a] = g; };
+  rule(1, 1, {25, false, -1});  // not a whole number of sites
+  rule(1, 2, {40, true, -1});
+  rule(2, 2, {0, false, 0});    // may not abut
+  const Orient os[] = {Orient::N, Orient::S, Orient::FN, Orient::FS};
+  std::uniform_int_distribution<Dbu> px(0, 1900), py(0, 1900);
+  std::uniform_int_distribution<int> pick(0, 3), cls(0, 2);
+  std::vector<std::pair<int, int>> sides;  // per master
+  for (int m = 0; m < 6; ++m) sides.push_back({cls(rng), cls(rng)});
+  for (int i = 0; i < 400; ++i) {
+    const Id c = d.add_cell("u" + std::to_string(i), 30, 100);
+    d.set_cell_master(c, "M" + std::to_string(i % 6));
+    d.set_orient(c, os[pick(rng)]);
+    d.move_cell(c, {px(rng), py(rng)});
+    if (i % 40 == 0) d.move_cell(c, {200 * (i / 40), 300}), d.set_fixed(c, true);
+  }
+  for (auto [l, r] : sides) {
+    e.left.push_back(l);
+    e.right.push_back(r);
+  }
+  d.set_cell_edge_rules(e);
+  auto broken = [&] {
+    int n = 0;
+    for (Id a = 0; a < 400; ++a)
+      for (Id b = 0; b < 400; ++b) {
+        const Cell &p = d.cell(a), &q = d.cell(b);
+        if (a == b || p.loc.y != q.loc.y || q.loc.x < p.loc.x) continue;
+        auto flip = [](Orient o) { return o == Orient::S || o == Orient::FN; };
+        const int r = flip(p.orient) ? sides[a % 6].first : sides[a % 6].second;
+        const int l = flip(q.orient) ? sides[b % 6].second : sides[b % 6].first;
+        const Dbu g = q.loc.x - p.loc.x - p.width;
+        n += (r == 1 && l == 1 && g < 25) || (r + l == 3 && r != 0 && l != 0 && g < 40 && g != 0) ||
+             (r == 2 && l == 2 && g == 0);
+      }
+    return n;
+  };
+  for (int pad : {0, 1}) {
+    CellLegalizerOptions o;
+    o.padding_sites = pad;
+    CHECK(legalize_cells(d, o).failed == 0);
+    CHECK(broken() == 0);
+    CHECK(legal(d, 100));
+    WirelengthOptions w;
+    w.padding_sites = pad;
+    improve_wirelength(d, w);
+    CHECK(broken() == 0);
+  }
+  // The checker sees a violation.
+  Design v;
+  site_rows(v, 1, 20);
+  const Id a = v.add_cell("a", 30, 100), b = v.add_cell("b", 30, 100);
+  v.set_cell_master(a, "X");
+  v.set_cell_master(b, "X");
+  e.left = e.right = {1};
+  v.set_cell_edge_rules(e);
+  v.move_cell(b, {50, 0});
+  std::string why;
+  CHECK(!check_legal(v, 100, &why) && why.find("edge spacing") != std::string::npos);
+  v.move_cell(b, {60, 0});
+  CHECK(check_legal(v, 100));
+}
+
+void test_improve_wirelength() {
+  Design d = random_design(600, 20, 100, 6000, 8, 3);
+  std::vector<Row> rows;
+  for (int k = 0; k < 60; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, 600, Orient::N, kInvalidId});
+  d.set_rows(std::move(rows));
+  std::mt19937 rng(8);
+  std::uniform_int_distribution<Dbu> px(0, 5900);
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (!d.cell(i).fixed) d.move_cell(i, {px(rng), px(rng)});
+  CHECK(legalize_cells(d).failed == 0);
+  std::vector<Point> before;
+  for (const Cell& c : d.cells()) before.push_back(c.loc);
+  // In a region only what is fully inside it moves, and stays inside.
+  WirelengthOptions w;
+  w.fence = {1000, 1000, 4000, 4000};
+  Design part = d;
+  WirelengthResult r = improve_wirelength(part, w);
+  CHECK(r.hpwl_after < r.hpwl_before && legal(part, 100));
+  auto within = [&](const Rect& b) { return b.xlo >= 1000 && b.ylo >= 1000 && b.xhi <= 4000 && b.yhi <= 4000; };
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) {
+    const Cell& c = part.cell(i);
+    if (c.loc != before[i])
+      CHECK(within(c.bbox()) && within(d.cell(i).bbox()));
+  }
+  r = improve_wirelength(d);
+  CHECK(r.shifts > 0 && r.swaps > 0);
+  CHECK(r.hpwl_after < 0.97 * r.hpwl_before);
+  CHECK(legal(d, 100));
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) CHECK(d.cell(i).loc.y == before[i].y);
+}
+
+// A density region keeps its part of the die emptier; without one nothing
+// changes.
+void test_gp_density_region() {
+  auto area_in = [](const std::vector<DensityRegion>& regions) {
+    Design d = random_design(1000, 10, 10, 400, 8, 7);  // 62.5% utilization
+    PlacerOptions o = gp_only();
+    o.target_density = 0.8;
+    o.density_regions = regions;
+    const PlacementResult r = MixedSizePlacer(o).run(d, nullptr, nullptr);
+    CHECK(r.density_overflow < o.stop_overflow);
+    double a = 0;
+    for (const Cell& c : d.cells())
+      if (!c.fixed) a += static_cast<double>(c.bbox().overlap_area({150, 150, 250, 250}));
+    return a / 1e4;
+  };
+  const Rect mid{150, 150, 250, 250};
+  const double open = area_in({}), limited = area_in({{mid, 0.3}});
+  CHECK(open > 0.6);
+  CHECK(limited < 0.42);
+  CHECK(area_in({{mid, 0.95}}) == open);  // above the target: no effect
 }
 
 void test_gp_target_density_controls_spread() {
@@ -962,6 +1172,12 @@ int main() {
       {"abacus_cell_list_incremental", test_abacus_cell_list_incremental},
       {"abacus_cell_list_widens_window", test_abacus_cell_list_widens_window},
       {"abacus_fence", test_abacus_fence},
+      {"legalize_padding", test_legalize_padding},
+      {"legalize_nearest", test_legalize_nearest},
+      {"legalize_padding_no_room", test_legalize_padding_no_room},
+      {"legalize_cell_edges", test_legalize_cell_edges},
+      {"improve_wirelength", test_improve_wirelength},
+      {"gp_density_region", test_gp_density_region},
       {"refine_after_macro_legalization", test_refine_after_macro_legalization},
       {"flow_legal_with_macros", test_flow_legal_with_macros},
       {"wa_wirelength", test_wa_wirelength},

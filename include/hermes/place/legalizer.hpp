@@ -35,13 +35,17 @@ MacroLegalizeResult legalize_macros(Design& design,
                                     const MacroLegalizerOptions& opts = {});
 
 // ---------------------------------------------------------------------------
-// Standard-cell legalization (Abacus)
+// Standard-cell legalization
 // ---------------------------------------------------------------------------
 
 struct CellLegalizeResult {
   int legalized = 0;            ///< Movable std cells placed in a row.
   int failed = 0;               ///< Cells that did not fit anywhere (left clamped).
   int multi_row = 0;            ///< Cells taller than a row (placed first, greedily).
+  /// Cells packed without padding because there was no room for it, and the
+  /// row segments they are in.
+  int unpadded = 0;
+  int unpadded_segments = 0;
   int attempts = 0;             ///< Windows tried (a cell list widens its window on failure).
   double total_displacement = 0.0;
   Dbu max_displacement = 0;
@@ -63,36 +67,53 @@ struct CellLegalizerOptions {
   /// Put cells on the rows' site grid (DEF ROW STEP, Bookshelf Sitespacing).
   /// Cell widths are rounded up to whole sites.
   bool snap_to_sites = true;
-  /// Abacus cell weight = 1 + width_weight * width / row height (0 = all
+  /// Free sites kept between neighboring std cells (not next to macros).
+  /// Where they do not fit, cells keep their padding as long as any row
+  /// segment has room; after that the nearest segments that can take the
+  /// remaining cells are packed without it (CellLegalizeResult::unpadded).
+  /// Rows without a site grid have no padding.
+  int padding_sites = 1;
+  /// Cell weight = 1 + width_weight * width / row height (0 = all
   /// cells weigh the same; wider cells then move as easily as small ones).
   double width_weight = 0.0;
 };
 
-/// Abacus legalization (Spindler et al., ISPD'08) of movable standard cells
-/// into rows, around every macro, fixed cell and (for a partial run) every
-/// cell that is not being legalized.
+/// Moves the movable standard cells to the nearest legal locations, around
+/// every macro, fixed cell and (for a partial run) every cell that is not
+/// being legalized. Wirelength plays no part, so the result stays as close to
+/// global placement as it can (improve_wirelength() is a separate step).
+///
+/// Cells are taken left to right. Each goes to the row segment where the
+/// distance moved, by it and by the cells it pushes aside, grows least; within a segment positions are optimal for the cells' order (the
+/// clustering of Abacus, Spindler et al., ISPD'08). Neighbors keep
+/// `padding_sites` and the library's cell edge spacing
+/// (Design::cell_edge_rules()), which is never given up.
 ///
 /// Rows are the design's floorplan rows (Design::rows(): subrow spans, site
 /// grid) when it has them; otherwise rows of `design.row_height()` from
 /// die.ylo across the die (if that is 0, the smallest movable std-cell
-/// height). Obstacles split each row into free segments, and Abacus
-/// clustering runs per segment. Cells taller than one row are placed first
+/// height). Obstacles split each row into free segments. Cells taller than one row are placed first
 /// at their nearest free multi-row spot and then treated as obstacles.
 ///
 /// Region-local / incremental use: pass `opts.cells` (e.g. the cells an
 /// optimization just moved) and/or `opts.fence`. Only those cells move; the
 /// cost is proportional to the window, plus one pass over the cell array.
 /// The design is written in one move_cells() batch (not flushed).
-CellLegalizeResult abacus_legalize(Design& design, const CellLegalizerOptions& opts = {});
+CellLegalizeResult legalize_cells(Design& design, const CellLegalizerOptions& opts = {});
 
 /// Row height the legalizer uses: design.row_height(), or the smallest
 /// movable std-cell height if that is 0.
 Dbu legalizer_row_height(const Design& design);
 
+/// Width of `sites` sites on the design's rows (their most common site step);
+/// 0 without a site grid.
+Dbu padding_width(const Design& design, int sites);
+
 /// Returns true if the placement is legal: every cell inside the die, no two
 /// cells overlap, and (when `row_height > 0`) every movable std cell sits on a
 /// row: on a floorplan row span and its site grid when the design has rows,
-/// else on the grid die.ylo + k * row_height. On failure `why` (if given) names the first violation.
+/// else on the grid die.ylo + k * row_height; and row neighbors keep the cell
+/// edge spacing. On failure `why` (if given) names the first violation.
 bool check_legal(const Design& design, Dbu row_height, std::string* why = nullptr);
 
 }  // namespace hermes

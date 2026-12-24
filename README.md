@@ -39,9 +39,9 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 
 | Command | What it does |
 |---|---|
-| `place [route=1] [density= iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
+| `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
-| `legalize [macros=0] [cells=0] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells); with `region` (microns) only cells inside it move |
+| `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted |
 | `timing [clock=PS]` | STA on the current placement: WNS / TNS |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
@@ -177,6 +177,26 @@ report = hermes.run_flow(d, opts)
 print(report.placement.hpwl, report.global_route.total_overflow)
 ```
 
+## Whitespace control
+
+* **Target density** (`density=`, default 0.85): how full global placement
+  lets each part of the die get.
+* **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
+  five numbers for more regions; off by default): lower limits for parts of the die.
+* **Cell padding** (`padding=`, default 1 site): free sites between
+  neighboring std cells, not next to macros. Global placement counts it as
+  cell area; legalization keeps it. When there is no room for all of it, only
+  as many row segments as needed are packed without it, and the log and the
+  `legalize` result say how many cells that affects. Rows without a site grid
+  have no padding.
+* **Cell edge spacing** (LEF 5.8 `LEF58_CELLEDGESPACINGTABLE` and
+  `LEF58_EDGETYPE`): read from LEF, always kept by legalization and checked by
+  `check_legal`. LEFT/RIGHT edges only; `OPTIONAL`, `SOFT` and
+  `EXCEPTNONFILLERINBETWEEN` entries are treated as plain rules.
+
+Legalization moves cells the shortest distance and ignores wirelength.
+`dp=1` (`place`) or `wirelength=1` (`legalize`) shortens wires afterwards.
+
 ## Design database
 
 The `Design` is small on purpose: flat arrays of plain `Cell`/`Net`/`Pin`
@@ -285,7 +305,7 @@ report = job.result()
 | Global routing (pattern routes, maze with negotiated costs) | Good | Batches of non-overlapping nets in parallel (GAMER, FastGR-style); rip-up loop stays on CPU. |
 | STA (graph propagation) | Good | Level-by-level arrival/required propagation over large designs (GPU OpenTimer/INSTA style); small designs are latency-bound, keep CPU. |
 | Detailed placement (ISM, global swap) | Partial | Independent sets of cells are matched in parallel (ABCDPlace); sequential parts stay on CPU. |
-| Legalization (Abacus, macro LG) | Poor | Sequential clustering per row; parallelize by regions/rows on the CPU instead. |
+| Legalization (std-cell rows, macro LG) | Poor | Sequential clustering per row; parallelize by regions/rows on the CPU instead. |
 | Detailed routing, DRC | Poor | Irregular, branchy, memory-heavy; CPU threads per region. |
 
 On Mehmet's Mac mini (Apple Silicon) the GPU path is Metal: CPU and GPU share
@@ -850,8 +870,8 @@ start to finish. The real algorithms go into these stubs (marked `TODO(hermes)`)
 | Timing | HPWL-proportional wire delay | Graph-based STA (Liberty + SDC) |
 | Congestion estimate | RUDY + macro blockage | Pattern-route / probabilistic |
 | Macro legalization | Clamp + fix | Overlap removal, grid snapping, orientation |
-| Cell legalization | Row snapping | Abacus / Tetris around macros |
-| Detailed placement | – | Timing-aware swaps, ISM, local reorder |
+| Cell legalization | Nearest legal location with padding and cell edge spacing | TOP/BOTTOM cell edge rules |
+| Detailed placement | Shifts and neighbor swaps in a row (off by default) | Timing-aware swaps, ISM |
 | Global routing | Star + L-shape | RSMT + maze, rip-up-and-reroute, layer assignment |
 | Detailed routing | – | Track assignment, pin access, DRC repair |
 | I/O | LEF/DEF (incl. routing layers), Bookshelf, native .hdb (directory input, manifest) | Verilog, Liberty, SDC readers |

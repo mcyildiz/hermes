@@ -1139,12 +1139,21 @@ PYBIND11_MODULE(_hermes, m) {
       .def("bbox", &NetBoxCache::bbox, py::arg("net"))
       .def_property_readonly("last_refresh_count", &NetBoxCache::last_refresh_count);
 
+  py::class_<DensityRegion>(m, "DensityRegion", "Upper density limit inside a rectangle (DBU).")
+      .def(py::init([](const Rect& area, double max_density) { return DensityRegion{area, max_density}; }),
+           py::arg("area"), py::arg("max_density"))
+      .def_readwrite("area", &DensityRegion::area)
+      .def_readwrite("max_density", &DensityRegion::max_density);
+
   py::class_<PlacerOptions>(m, "PlacerOptions")
       .def(py::init<>())
       .def_readwrite("max_iterations", &PlacerOptions::max_iterations)
       .def_readwrite("stop_overflow", &PlacerOptions::stop_overflow)
       .def_readwrite("log_interval", &PlacerOptions::log_interval)
       .def_readwrite("target_density", &PlacerOptions::target_density)
+      .def_readwrite("density_regions", &PlacerOptions::density_regions,
+                     "Local density limits (assign a list of DensityRegion; none by default).")
+      .def_readwrite("padding_sites", &PlacerOptions::padding_sites, "Free sites kept between std cells.")
       .def_readwrite("timing_interval", &PlacerOptions::timing_interval)
       .def_readwrite("timing_weight", &PlacerOptions::timing_weight)
       .def_readwrite("timing_exponent", &PlacerOptions::timing_exponent)

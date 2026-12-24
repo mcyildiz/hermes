@@ -33,7 +33,7 @@
 namespace hermes {
 
 struct QorOptions {
-  double target_density = 0.7;   ///< Usually the placer's target density.
+  double target_density = 0.85;   ///< Usually the placer's target density.
   int bin_rows = 10;             ///< Density bin side in row heights (ISPD 2006 style).
   int max_bins_per_side = 1024;
   double min_free_fraction = 0.2;  ///< Bins with less free area are left out of evenness/peak.

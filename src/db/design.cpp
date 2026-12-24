@@ -51,6 +51,7 @@ Design::Design(const Design& o)
       route_grid_(o.route_grid_),
       routing_layers_(o.routing_layers_),
       route_rules_(o.route_rules_),
+      cell_edge_rules_(o.cell_edge_rules_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
       tracking_(o.tracking_),
@@ -88,6 +89,7 @@ Design::Design(Design&& o) noexcept
       route_grid_(std::move(o.route_grid_)),
       routing_layers_(std::move(o.routing_layers_)),
       route_rules_(std::move(o.route_rules_)),
+      cell_edge_rules_(std::move(o.cell_edge_rules_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
       tracking_(o.tracking_),
@@ -119,6 +121,7 @@ Design& Design::operator=(Design&& o) noexcept {
   route_grid_ = std::move(o.route_grid_);
   routing_layers_ = std::move(o.routing_layers_);
   route_rules_ = std::move(o.route_rules_);
+  cell_edge_rules_ = std::move(o.cell_edge_rules_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
   tracking_ = o.tracking_;
@@ -196,6 +199,16 @@ void Design::set_routing_layers(std::vector<RoutingLayer> layers) {
 
 void Design::set_route_rules(std::vector<RouteRule> rules) {
   route_rules_ = std::move(rules);
+  pending_.floorplan = true;
+}
+
+void Design::set_cell_edge_rules(CellEdgeRules rules) {
+  const std::size_t n = static_cast<std::size_t>(std::max(0, rules.num_classes));
+  bool ok = rules.gaps.size() == n * n;
+  for (const auto* v : {&rules.left, &rules.right})
+    for (std::int32_t c : *v) ok = ok && c >= 0 && static_cast<std::size_t>(c) < std::max<std::size_t>(n, 1);
+  if (!ok) throw std::invalid_argument("Design: inconsistent cell edge rules");
+  cell_edge_rules_ = std::move(rules);
   pending_.floorplan = true;
 }
 

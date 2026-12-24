@@ -52,20 +52,50 @@ bool parse_double(const std::string& s, double& v) {
   return e && *e == 0 && !s.empty();
 }
 
-// k=v flow options: density=0.7 iters=300 route=0 dp=0 legalize=0 threads=N
-bool apply_flow_opt(FlowOptions& f, const std::string& kv, std::string* why) {
+/// Comma-separated numbers.
+bool parse_numbers(std::string t, std::vector<double>& v) {
+  for (char& ch : t)
+    if (ch == ',') ch = ' ';
+  v.clear();
+  for (const std::string& w : split_command_line(t)) {
+    double x = 0;
+    if (!parse_double(w, x)) return false;
+    v.push_back(x);
+  }
+  return true;
+}
+
+/// density_regions=x0,y0,x1,y1,limit[,x0,y0,x1,y1,limit ...], microns.
+bool parse_density_regions(const std::string& t, double dbu_per_um, std::vector<DensityRegion>& out, std::string* why) {
+  std::vector<double> v;
+  bool good = parse_numbers(t, v) && !v.empty() && v.size() % 5 == 0;
+  out.clear();
+  for (std::size_t i = 0; good && i < v.size(); i += 5) {
+    good = v[i + 2] > v[i] && v[i + 3] > v[i + 1] && v[i + 4] > 0 && v[i + 4] <= 1;
+    const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * dbu_per_um)); };
+    out.push_back({{dbu(v[i]), dbu(v[i + 1]), dbu(v[i + 2]), dbu(v[i + 3])}, v[i + 4]});
+  }
+  if (!good)
+    *why = "density_regions must be x0,y0,x1,y1,limit (repeated for more regions) in microns, with 0 < limit <= 1";
+  return good;
+}
+
+// k=v flow options: density=0.85 iters=300 route=0 dp=0 legalize=0 threads=N
+bool apply_flow_opt(FlowOptions& f, const std::string& kv, double dbu_per_um, std::string* why) {
   const auto eq = kv.find('=');
   if (eq == std::string::npos) {
     *why = "expected key=value, got '" + kv + "'";
     return false;
   }
   const std::string k = kv.substr(0, eq);
+  if (k == "density_regions") return parse_density_regions(kv.substr(eq + 1), dbu_per_um, f.placer.density_regions, why);
   double v = 0;
   if (!parse_double(kv.substr(eq + 1), v)) {
     *why = "bad number in '" + kv + "'";
     return false;
   }
   if (k == "density") f.placer.target_density = v;
+  else if (k == "padding") f.placer.padding_sites = static_cast<int>(v);
   else if (k == "iters") f.placer.max_iterations = static_cast<int>(v);
   else if (k == "overflow") f.placer.stop_overflow = v;
   else if (k == "route") f.run_routing = v != 0;
@@ -81,7 +111,7 @@ bool apply_flow_opt(FlowOptions& f, const std::string& kv, std::string* why) {
   else if (k == "refine") f.placer.refine_iterations = static_cast<int>(v);
   else {
     *why = "unknown flow option '" + k +
-           "' (density iters overflow route dr dp legalize refine keep_placed timing routability grid clock qor)";
+           "' (density density_regions padding iters overflow route dr dp legalize refine keep_placed timing routability grid clock qor)";
     return false;
   }
   return true;
@@ -157,10 +187,14 @@ bool kv_region(const Kv& kv, double dbu_per_um, Rect& r, std::string* why) {
   return true;
 }
 
-const char* kPlaceKeys = "density iters overflow legalize refine dp keep_placed timing routability seed clock route";
+const char* kPlaceKeys = "density density_regions padding iters overflow legalize refine dp keep_placed timing routability seed clock route";
 
-bool placer_kv(const Kv& kv, PlacerOptions& p, std::string* why) {
-  return kv_set(kv, "density", p.target_density, why) && kv_set(kv, "iters", p.max_iterations, why) &&
+bool placer_kv(const Kv& kv, double dbu_per_um, PlacerOptions& p, std::string* why) {
+  if (auto it = kv.m.find("density_regions");
+      it != kv.m.end() && !parse_density_regions(it->second, dbu_per_um, p.density_regions, why))
+    return false;
+  return kv_set(kv, "padding", p.padding_sites, why) &&
+         kv_set(kv, "density", p.target_density, why) && kv_set(kv, "iters", p.max_iterations, why) &&
          kv_set(kv, "overflow", p.stop_overflow, why) && kv_set(kv, "legalize", p.legalize, why) &&
          kv_set(kv, "refine", p.refine_iterations, why) && kv_set(kv, "dp", p.detailed_placement, why) &&
          kv_set(kv, "keep_placed", p.keep_placed, why) && kv_set(kv, "timing", p.timing_interval, why) &&
@@ -207,8 +241,12 @@ std::string timing_text(const TimingStepResult& t) {
 
 std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
   const double d = r.hpwl_before > 0 ? 100.0 * (r.hpwl_after / r.hpwl_before - 1.0) : 0.0;
-  return std::format("legalize: {} cells ({} failed), {} macros, HPWL {} -> {} ({:+.2f}%), {}, {:.3f} s",
-                     r.cells.legalized, r.cells.failed, r.macros.moved, um_text(r.hpwl_before, dbu_per_um),
+  const int n = r.cells.legalized + r.cells.failed;
+  std::string cells = std::format("{} cells ({} failed", r.cells.legalized, r.cells.failed);
+  if (r.cells.unpadded > 0) cells += std::format(", {} without room for padding", r.cells.unpadded);
+  cells += std::format(") moved {} on average", um_text(n > 0 ? r.cells.total_displacement / n : 0.0, dbu_per_um));
+  return std::format("legalize: {}, {} macros, HPWL {} -> {} ({:+.2f}%), {}, {:.3f} s",
+                     cells, r.macros.moved, um_text(r.hpwl_before, dbu_per_um),
                      um_text(r.hpwl_after, dbu_per_um), d,
                      r.legal ? "legal" : "NOT legal: " + r.violation, r.seconds);
 }
@@ -252,12 +290,13 @@ CommandRegistry::CommandRegistry() {
        }});
   add({"flow", "[key=value ...]",
        "Run the whole flow as one background job: place, global route, timing, QoR. Options: density iters "
-       "overflow route dr dp legalize refine keep_placed timing routability grid clock qor",
+       "overflow density_regions padding route dr dp legalize refine keep_placed timing routability grid clock qor",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          FlowOptions f;
          std::string why;
+         const double um = dbu_per_um(c.session);
          for (std::size_t i = 1; i < a.size(); ++i)
-           if (!apply_flow_opt(f, a[i], &why)) return fail(why);
+           if (!apply_flow_opt(f, a[i], um, &why)) return fail(why);
          if (!c.session.start_flow(f, &why)) return fail(why);
          return ok(std::string(f.run_routing ? "flow" : "flow (no routing)") +
                    " started in the background; the view updates live");
@@ -267,7 +306,9 @@ CommandRegistry::CommandRegistry() {
 
   add({"place", "[key=value ...]",
        std::string("Mixed-size placement: global placement with timing and routability feedback (the global router "
-                   "is the congestion oracle), then legalization. route=1 also global-routes the result. Options: ") +
+                   "is the congestion oracle), then legalization to the nearest legal locations. padding = free sites kept "
+                   "between cells (default 1); density_regions=x0,y0,x1,y1,limit[,...] (microns) keeps parts of the die "
+                   "emptier; dp=1 shortens wires after legalization; route=1 also global-routes the result. Options: ") +
            kPlaceKeys,
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          Kv kv;
@@ -276,10 +317,10 @@ CommandRegistry::CommandRegistry() {
          double clock = -1;
          bool route = false;
          if (!parse_kv(a, 1, kv, &why) ||
-             !only_keys(kv, {"density", "iters", "overflow", "legalize", "refine", "dp", "keep_placed", "timing",
+             !only_keys(kv, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp", "keep_placed", "timing",
                              "routability", "seed", "clock", "route"},
                         &why) ||
-             !placer_kv(kv, p, &why) || !kv_num(kv, "clock", clock, &why) || !kv_set(kv, "route", route, &why))
+             !placer_kv(kv, dbu_per_um(c.session), p, &why) || !kv_num(kv, "clock", clock, &why) || !kv_set(kv, "route", route, &why))
            return fail(why);
          const double s = dbu_per_um(c.session);
          if (!c.session.start_task(
@@ -300,7 +341,7 @@ CommandRegistry::CommandRegistry() {
        }});
 
   add({"global_place", "[key=value ...]",
-       "Global placement only (no legalization), with timing and routability feedback. Options: density iters "
+       "Global placement only (no legalization), with timing and routability feedback. Options: density density_regions padding iters "
        "overflow keep_placed timing routability seed clock",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          Kv kv;
@@ -308,9 +349,9 @@ CommandRegistry::CommandRegistry() {
          std::string why;
          double clock = -1;
          if (!parse_kv(a, 1, kv, &why) ||
-             !only_keys(kv, {"density", "iters", "overflow", "keep_placed", "timing", "routability", "seed", "clock"},
+             !only_keys(kv, {"density", "density_regions", "padding", "iters", "overflow", "keep_placed", "timing", "routability", "seed", "clock"},
                         &why) ||
-             !placer_kv(kv, p, &why) || !kv_num(kv, "clock", clock, &why))
+             !placer_kv(kv, dbu_per_um(c.session), p, &why) || !kv_num(kv, "clock", clock, &why))
            return fail(why);
          const double s = dbu_per_um(c.session);
          if (!c.session.start_task(
@@ -326,15 +367,17 @@ CommandRegistry::CommandRegistry() {
          return ok("global placement started in the background");
        }});
 
-  add({"legalize", "[macros=0|1] [cells=0|1] [region=x0,y0,x1,y1]",
-       "Legalize the current placement: macros (then fixed), then std cells into rows and sites (Abacus). With "
+  add({"legalize", "[macros=0|1] [cells=0|1] [padding=SITES] [wirelength=0|1] [region=x0,y0,x1,y1]",
+       "Legalize the current placement: macros (then fixed), then std cells to the nearest legal locations, "
+       "with padding free sites between them (default 1). wirelength=1 then shortens wires within the rows. With "
        "region (microns) only std cells inside it move. Keeps global routes; the next global_route is incremental",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          Kv kv;
          LegalizeStepOptions o;
          std::string why;
-         if (!parse_kv(a, 1, kv, &why) || !only_keys(kv, {"macros", "cells", "region"}, &why) ||
+         if (!parse_kv(a, 1, kv, &why) || !only_keys(kv, {"macros", "cells", "padding", "wirelength", "region"}, &why) ||
              !kv_set(kv, "macros", o.macros, &why) || !kv_set(kv, "cells", o.cells, &why) ||
+             !kv_set(kv, "padding", o.padding_sites, &why) || !kv_set(kv, "wirelength", o.improve_wirelength, &why) ||
              !kv_region(kv, dbu_per_um(c.session), o.fence, &why))
            return fail(why);
          const double s = dbu_per_um(c.session);

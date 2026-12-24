@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <fstream>
@@ -290,7 +291,11 @@ class LefParser {
         // A VIA/VIARULE header line may carry extra words (e.g. DEFAULT,
         // GENERATE); skip_block scans for `END <name>` regardless.
         lx_.skip_block(name);
-      } else if (t == "SPACING" || t == "PROPERTYDEFINITIONS" || t == "ARRAY" ||
+      } else if (t == "PROPERTYDEFINITIONS") {
+        parse_property_definitions();
+      } else if (t == "PROPERTY") {
+        parse_properties(nullptr);
+      } else if (t == "SPACING" || t == "ARRAY" ||
                  t == "IRDROP" || t == "NOISETABLE" || t == "CORRECTIONTABLE" ||
                  t == "MAXVIASTACK" || t == "BEGINEXT") {
         if (t == "MAXVIASTACK") {
@@ -312,6 +317,102 @@ class LefParser {
   }
 
  private:
+  // --- LEF 5.8 properties (rules written as quoted strings) ---
+
+  /// Words of a quoted property value; ';' is always a word of its own.
+  static std::vector<std::string_view> property_words(std::string_view s) {
+    if (!s.empty() && s.front() == '"') s.remove_prefix(1);
+    if (!s.empty() && s.back() == '"') s.remove_suffix(1);
+    std::vector<std::string_view> w;
+    for (std::size_t i = 0; i < s.size();) {
+      if (s[i] == ';') {
+        w.push_back(s.substr(i++, 1));
+      } else if (std::isspace(static_cast<unsigned char>(s[i]))) {
+        ++i;
+      } else {
+        const std::size_t b = i;
+        while (i < s.size() && s[i] != ';' && !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        w.push_back(s.substr(b, i - b));
+      }
+    }
+    return w;
+  }
+
+  // PROPERTYDEFINITIONS ... END PROPERTYDEFINITIONS. A library property may
+  // carry its value here.
+  void parse_property_definitions() {
+    std::string_view prev;
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END PROPERTYDEFINITIONS");
+      if (t == "END" && lx_.peek() == "PROPERTYDEFINITIONS") {
+        lx_.next();
+        return;
+      }
+      if (t == "LEF58_CELLEDGESPACINGTABLE") prev = t;
+      else if (t == ";") prev = {};
+      else if (!prev.empty() && t.front() == '"') parse_edge_table(t);
+    }
+  }
+
+  // PROPERTY name value [name value ...] ;  (`m` = null at library level)
+  void parse_properties(LefMacro* m) {
+    for (std::string_view name = lx_.expect_any(";"); name != ";"; name = lx_.expect_any(";")) {
+      const std::string_view value = lx_.expect_any("property value");
+      if (value == ";") return;
+      if (m && name == "LEF58_EDGETYPE") parse_edge_types(value, *m);
+      if (!m && name == "LEF58_CELLEDGESPACINGTABLE") parse_edge_table(value);
+    }
+  }
+
+  // CELLEDGESPACINGTABLE [NODEFAULT] {EDGETYPE type1 type2 [EXCEPTABUTTED]
+  //   [EXCEPTNONFILLERINBETWEEN] [OPTIONAL] [SOFT] [EXACT] spacing}... ;
+  void parse_edge_table(std::string_view value) {
+    const auto w = property_words(value);
+    lib_.edge_spacings.clear();
+    std::size_t i = 0;
+    auto bad = [&] { lx_.fail("bad LEF58_CELLEDGESPACINGTABLE near '" + std::string(i < w.size() ? w[i] : "end") + "'"); };
+    while (i < w.size()) {
+      if (w[i] == "CELLEDGESPACINGTABLE" || w[i] == "NODEFAULT" || w[i] == ";") {
+        ++i;
+        continue;
+      }
+      if (w[i] != "EDGETYPE" || i + 3 >= w.size()) bad();
+      LefEdgeSpacing e;
+      e.a = std::string(w[i + 1]);
+      e.b = std::string(w[i + 2]);
+      for (i += 3;; ++i) {
+        if (i >= w.size()) bad();
+        if (w[i] == "EXCEPTABUTTED") e.except_abutted = true;
+        else if (w[i] == "EXACT") e.exact = true;
+        // Enforced like a plain rule, which is always legal.
+        else if (w[i] != "EXCEPTNONFILLERINBETWEEN" && w[i] != "OPTIONAL" && w[i] != "SOFT") break;
+      }
+      const auto [p, ec] = std::from_chars(w[i].data(), w[i].data() + w[i].size(), e.spacing);
+      if (ec != std::errc() || p != w[i].data() + w[i].size() || e.spacing < 0) bad();
+      ++i;
+      lib_.edge_spacings.push_back(std::move(e));
+    }
+  }
+
+  // {EDGETYPE {LEFT|RIGHT|TOP|BOTTOM} type [CELLROW n | HALFROW n | RANGE a b] ;}...
+  void parse_edge_types(std::string_view value, LefMacro& m) {
+    const auto w = property_words(value);
+    for (std::size_t i = 0; i < w.size(); ++i) {
+      if (w[i] == ";") continue;
+      if (w[i] != "EDGETYPE" || i + 2 >= w.size()) lx_.fail("bad LEF58_EDGETYPE of macro '" + m.name + "'");
+      if (w[i + 1] == "LEFT") m.left_edge_types.emplace_back(w[i + 2]);
+      else if (w[i + 1] == "RIGHT") m.right_edge_types.emplace_back(w[i + 2]);
+      else if (w[i + 1] == "TOP" || w[i + 1] == "BOTTOM") {
+        if (!warned_vertical_) HLOG_WARN(lg_lef, "LEF58_EDGETYPE TOP/BOTTOM edges are read but not enforced");
+        warned_vertical_ = true;
+      } else {
+        lx_.fail("bad edge '" + std::string(w[i + 1]) + "' in LEF58_EDGETYPE of macro '" + m.name + "'");
+      }
+      while (i < w.size() && w[i] != ";") ++i;
+    }
+  }
+  bool warned_vertical_ = false;
+
   void parse_units() {
     for (;;) {
       const std::string_view t = lx_.expect_any("END UNITS");
@@ -454,6 +555,8 @@ class LefParser {
         pins.push_back(parse_pin());
       } else if (t == "OBS") {
         skip_until_end();
+      } else if (t == "PROPERTY") {
+        parse_properties(&m);
       } else {
         lx_.skip_statement();
       }
@@ -1034,6 +1137,53 @@ class DefParser {
     if (!rules.empty()) design_.set_route_rules(std::move(rules));
   }
 
+  /// Cell edge spacing: groups the edges by their set of types (class 0 =
+  /// none) and gives each pair of classes its strictest rule.
+  void build_edge_rules() {
+    if (lib_.edge_spacings.empty() || dbu_ <= 0.0) return;
+    CellEdgeRules e;
+    std::vector<std::vector<std::string>> classes{{"DEFAULT"}};
+    auto class_of = [&](std::vector<std::string> types) -> std::int32_t {
+      if (types.empty()) return 0;
+      std::sort(types.begin(), types.end());
+      types.erase(std::unique(types.begin(), types.end()), types.end());
+      const std::ptrdiff_t k = std::find(classes.begin(), classes.end(), types) - classes.begin();
+      if (k == std::ssize(classes)) classes.push_back(std::move(types));
+      return static_cast<std::int32_t>(k);
+    };
+    const NameTable& masters = design_.master_names();
+    for (Id k = 0; k < static_cast<Id>(masters.size()); ++k) {
+      const LefMacro* m = lib_.find_macro(masters.name(k));
+      const std::int32_t l = m ? class_of(m->left_edge_types) : 0;
+      const std::int32_t r = m ? class_of(m->right_edge_types) : 0;
+      e.left.push_back(l);
+      e.right.push_back(r);
+    }
+    const std::size_t n = classes.size();
+    e.num_classes = static_cast<std::int32_t>(n);
+    e.gaps.resize(n * n);
+    auto has = [&](std::size_t c, const std::string& t) {
+      return std::binary_search(classes[c].begin(), classes[c].end(), t);
+    };
+    for (std::size_t a = 0; a < n; ++a)
+      for (std::size_t b = 0; b < n; ++b) {
+        CellEdgeRules::Gap& g = e.gaps[a * n + b];
+        g.abut_ok = true;
+        for (const LefEdgeSpacing& s : lib_.edge_spacings) {
+          if (!((has(a, s.a) && has(b, s.b)) || (has(a, s.b) && has(b, s.a)))) continue;
+          const Dbu v = static_cast<Dbu>(std::ceil(s.spacing * dbu_ - 1e-6));
+          if (s.exact) {
+            g.forbidden = std::max(g.forbidden, v);
+          } else {
+            g.min = std::max(g.min, v);
+            g.abut_ok = g.abut_ok && s.except_abutted;
+          }
+        }
+        g.abut_ok = g.abut_ok && g.min > 0;
+      }
+    design_.set_cell_edge_rules(std::move(e));
+  }
+
   struct NetChunk {
     std::vector<NetRec> nets;
     std::vector<ConnRec> conns;
@@ -1495,6 +1645,7 @@ class DefParser {
       }
       design_.set_routing_layers(std::move(layers));
     }
+    build_edge_rules();
     design_.compact();
     pt.lap("floorplan");
     return std::move(design_);

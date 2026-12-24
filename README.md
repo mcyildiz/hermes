@@ -28,7 +28,7 @@ Every engine is a command, and the same commands work in the GUI console, in
 a command file, in the headless console and for the AI assistant.
 
 ```bash
-hermes path/to/design                       # GUI opens with the design loaded; type commands in its console (`)
+hermes path/to/design                       # GUI opens with the design loaded; type commands in its console (`) or in the terminal
 hermes path/to/design -c "place; global_route; timing"   # ... and run these after it loads
 hermes path/to/design -s flow.cmd           # ... or a command file (one command per line, # comments)
 hermes path/to/design --no-gui -s flow.cmd  # batch: no window, run the file, exit (code 1 if a step fails)
@@ -54,6 +54,12 @@ a command file each step waits for the previous one to finish, so no `wait`
 lines are needed; in the GUI console a step typed while a job runs is queued
 behind it (view commands run at once; `cancel` stops the job and drops the
 queue). A failing command or job stops a command file.
+
+While the window is open, the terminal hermes was started from takes the same
+commands as the GUI console. Both feed one queue, and results appear in both.
+`quit` (or `exit`) closes hermes; Ctrl-D only ends the terminal input. Not with
+`--exit`, or when stdin is not a terminal. In the background (`hermes d &`)
+the terminal stays with the shell until `fg`.
 
 Engine state that lives between steps (the global router's routes, the clock
 period) is kept by the session in `FlowEngines` (`hermes/flow/steps.hpp`),
@@ -532,7 +538,7 @@ once. "Previous view" steps back through fits, box zooms and each burst of
 wheel / key / drag moves. Console: `zoom fit | in|out [factor] | back | x0 y0 x1 y1`.
 
 Mouse: click selects, Ctrl/Cmd-drag moves the selected cell (Ctrl/Cmd-Z
-undoes). Keys: Esc clear, `` ` `` console, L layers panel, I inspector,
+undoes). Keys: Esc closes the console, then clears the selection; `` ` `` console, L layers panel, I inspector,
 A assistant. Dropping a directory or file on the window opens it.
 
 Panels float over the full-window canvas: a top bar (open, run flow, place,

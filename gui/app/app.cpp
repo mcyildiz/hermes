@@ -7,6 +7,7 @@
 #include <format>
 #include <fstream>
 #include <numeric>
+#include <utility>
 
 #include "hermes/par/parallel.hpp"
 #include "imgui.h"
@@ -185,8 +186,20 @@ std::string App::um(Dbu v) const {
 
 // --- Commands / script --------------------------------------------------------
 
+void App::print_terminal(const std::string& text) {
+  // Output replaces a waiting prompt; Terminal prints a new one after it.
+  std::printf("%s%s\n", std::exchange(terminal_prompt, false) ? "\r\033[K" : "", text.c_str());
+}
+
+void App::say(const std::string& text, int kind) {
+  console.push_back({text, kind});
+  if (terminal_) print_terminal(text);
+}
+
 void App::show_result(const std::string& line, const CommandResult& r, bool echo) {
   if (echo) console.push_back({"> " + line, 1});
+  if (terminal_ && !std::exchange(typed_in_terminal_, false))
+    print_terminal("> " + line.substr(0, line.find_last_not_of(' ') + 1));
   if (!r.text.empty()) {
     std::size_t b = 0;
     while (b <= r.text.size()) {
@@ -195,7 +208,8 @@ void App::show_result(const std::string& line, const CommandResult& r, bool echo
       console.push_back({r.text.substr(b, e - b), r.ok ? 0 : 2});
       b = e + 1;
     }
-    if (exit_after_script_ && !line.starts_with("screenshot"))
+    if (terminal_) print_terminal((r.ok ? "" : "error: ") + r.text);
+    else if (exit_after_script_ && !line.starts_with("screenshot"))
       std::printf("%s%s\n", r.ok ? "" : "error: ", r.text.c_str());
   }
   if (!r.ok) toast(r.text, 2);
@@ -216,21 +230,28 @@ void App::run_command(const std::string& line, bool echo) {
   if (!c || c->immediate || w[0] == "quit") {
     execute(line, echo);
     if (w[0] == "cancel" && script_.pending()) {
-      console.push_back({std::format("dropped {} queued command(s)", script_.pending()), 0});
+      say(std::format("dropped {} queued command(s)", script_.pending()), 0);
       script_.clear();
     }
     return;
   }
   if (session.busy() || !script_.idle()) {
     if (echo) console.push_back({"> " + line, 1});
-    console.push_back({"queued: runs when " + (session.busy() ? session.job_kind() : std::string("the queue")) +
-                           " is done ('cancel' drops the queue)",
-                       0});
+    say("queued: runs when " + (session.busy() ? session.job_kind() : std::string("the queue")) +
+            " is done ('cancel' drops the queue)",
+        0);
     script_.push(line + " ");  // trailing space: already echoed
     return;
   }
   script_.push(line);
   step_script();
+}
+
+void App::run_terminal_command(const std::string& line) {
+  const auto w = split_command_line(line);
+  typed_in_terminal_ = true;
+  run_command(!w.empty() && w[0] == "exit" ? "quit" : line);  // 'exit' as in `hermes shell`
+  typed_in_terminal_ = false;
 }
 
 void App::add_script(const std::vector<std::string>& lines) { script_.add(lines); }
@@ -245,7 +266,7 @@ void App::step_script() {
   });
   if (script_.failed()) {
     const std::string msg = "commands stopped: " + script_.error();
-    console.push_back({msg, 2});
+    say(msg, 2);
     toast(msg, 2);
     if (exit_after_script_) {
       std::fprintf(stderr, "hermes: %s\n", msg.c_str());
@@ -615,17 +636,17 @@ void App::pull_assistant() {
     using K = assist::Assistant::Entry::Kind;
     switch (e.kind) {
       case K::Assistant:
-        console.push_back({"ai> " + e.text, 0});
+        say("ai> " + e.text, 0);
         break;
       case K::ToolCall:
-        console.push_back({"    ai runs " + e.text, 3});
+        say("    ai runs " + e.text, 3);
         break;
       case K::Error:
-        console.push_back({"ai: " + e.text, 2});
+        say("ai: " + e.text, 2);
         toast("Assistant: " + e.text, 2);
         break;
       case K::Info:
-        console.push_back({"ai: " + e.text, 3});
+        say("ai: " + e.text, 3);
         break;
       default:
         break;
@@ -1143,7 +1164,7 @@ void App::after_frame() {
     renderer_->read_pixels(view_.fb_w, view_.fb_h, px);
     const bool ok = stbi_write_png(screenshot_path_.c_str(), view_.fb_w, view_.fb_h, 4, px.data(), view_.fb_w * 4) != 0;
     const std::string msg = ok ? "saved " + screenshot_path_ : "could not write " + screenshot_path_;
-    console.push_back({msg, ok ? 0 : 2});
+    say(msg, ok ? 0 : 2);
     if (exit_after_script_) std::printf("%s\n", msg.c_str());
     screenshot_path_.clear();
   }

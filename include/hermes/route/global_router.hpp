@@ -50,6 +50,7 @@
 
 #include "hermes/db/design.hpp"
 #include "hermes/par/job.hpp"
+#include "hermes/par/stage_clock.hpp"
 #include "hermes/place/congestion.hpp"
 #include "hermes/route/route_graph.hpp"
 #include "hermes/route/route_shapes.hpp"
@@ -115,7 +116,7 @@ struct GlobalRouteResult {
   int iterations = 0;               ///< Rip-up and reroute iterations run.
   std::size_t nets_routed = 0;
   bool cancelled = false;
-  std::vector<std::pair<std::string, double>> seconds;  ///< Per stage.
+  std::vector<par::StageTime> stages;  ///< Time per stage of a full route, in order.
 };
 
 /// An incremental request. `nets` are ripped up (inside `fence`) and

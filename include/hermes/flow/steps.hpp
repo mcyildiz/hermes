@@ -14,11 +14,15 @@
 //   global_route_design(d, eng);             // incremental: only nets whose pins changed GCell
 //   time_design(d, eng);
 //   QorReport q = qor_design(d, eng);        // uses the router's routes when it has them
+//
+// Placement, legalization and routing steps end by logging a runtime report
+// (runtime_report.hpp): time per instance or net, threads, CPU vs wall time.
 
 #include <optional>
 #include <string>
 
 #include "hermes/db/design.hpp"
+#include "hermes/flow/runtime_report.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
@@ -55,6 +59,9 @@ struct FlowEngines {
 PlacementResult place_design(Design& design, FlowEngines& eng, const PlacerOptions& opts,
                              RunControl* ctl = nullptr);
 
+/// The runtime report of a placement (place_design() has logged it already).
+RuntimeReport placement_runtime(const PlacementResult& r);
+
 /// Global placement only (no legalization, no detailed placement).
 PlacementResult global_place_design(Design& design, FlowEngines& eng, PlacerOptions opts,
                                     RunControl* ctl = nullptr);
@@ -75,6 +82,7 @@ struct LegalizeStepResult {
   bool legal = false;       ///< check_legal() after the step.
   std::string violation;    ///< First violation when !legal.
   double seconds = 0.0;
+  RuntimeReport runtime;
 };
 
 /// Legalizes the current placement (macros, then std cells). Keeps the
@@ -94,6 +102,7 @@ struct RouteStepResult {
   bool incremental = false;
   RerouteResult reroute;        ///< Incremental / region steps.
   double seconds = 0.0;
+  RuntimeReport runtime;        ///< Per net routed (incremental: per net rerouted).
 };
 
 /// Global routing on the current placement. Works on any placed design

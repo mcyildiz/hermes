@@ -86,12 +86,20 @@ class DensitySolver {
                          double r[4]) const = 0;
 };
 
+/// What a GPU backend has done so far (all zero on the CPU backend, whose
+/// work is measured on the threads that run it).
+struct DeviceUsage {
+  double busy_s = 0.0;   ///< Kernel time on the device since the backend started.
+  int threads = 0;       ///< Hardware threads (shader / CUDA cores) kernels run on.
+};
+
 class Backend {
  public:
   virtual ~Backend() = default;
   virtual std::string_view name() const = 0;
   virtual bool is_gpu() const { return false; }
   virtual bool is_deterministic() const { return true; }
+  virtual DeviceUsage device_usage() const { return {}; }
 
   // --- Wirelength -----------------------------------------------------------
   /// Sum over nets of the half-perimeter of the pin bounding box.

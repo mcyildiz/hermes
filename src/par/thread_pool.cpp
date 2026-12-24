@@ -1,15 +1,19 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <ctime>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/par/stage_clock.hpp"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -28,12 +32,14 @@ HERMES_LOG_CHANNEL(log_par, "par");
 
 thread_local int t_limit = 0;         // ThreadLimit of this thread (0 = none)
 thread_local int t_worker = 0;        // 1-based worker index, 0 = not a worker
+thread_local detail::LoopMeter* t_meter = nullptr;  // StageClock of this thread (null = not measured)
 
 struct Loop {
   const detail::BlockFn* body = nullptr;
   std::size_t nblocks = 0;
   int max_helpers = 0;  // workers allowed to join (threads - 1)
   int limit = 0;        // ThreadLimit propagated into nested loops
+  detail::LoopMeter* meter = nullptr;  // propagated likewise
   std::atomic<std::size_t> next{0};
   std::atomic<std::size_t> done{0};
   std::atomic<int> helpers{0};
@@ -90,6 +96,7 @@ class Pool {
     loop->nblocks = nblocks;
     loop->max_helpers = static_cast<int>(std::min<std::size_t>(lim - 1, nblocks - 1));
     loop->limit = t_limit;
+    loop->meter = t_meter;
     {
       std::lock_guard lk(mu_);
       active_.push_back(loop);
@@ -158,6 +165,9 @@ class Pool {
       if (l->next.load(std::memory_order_relaxed) < l->nblocks &&
           l->helpers.load(std::memory_order_relaxed) < l->max_helpers) {
         l->helpers.fetch_add(1, std::memory_order_relaxed);
+        // Under mu_ while the loop is active, so the clock's owner (which
+        // takes mu_ to retire the loop) sees every helper that joined.
+        if (l->meter) l->meter->outstanding.fetch_add(1, std::memory_order_relaxed);
         return l;
       }
     }
@@ -188,7 +198,16 @@ class Pool {
         }
       }
       t_limit = loop->limit;
-      loop->work();
+      if (detail::LoopMeter* m = loop->meter) {
+        t_meter = m;
+        const std::uint64_t c0 = detail::thread_cpu_ns();
+        loop->work();
+        m->add(detail::thread_cpu_ns() - c0, index);
+        t_meter = nullptr;
+        m->outstanding.fetch_sub(1, std::memory_order_release);  // m may be gone after this
+      } else {
+        loop->work();
+      }
       t_limit = 0;
       loop->helpers.fetch_sub(1, std::memory_order_relaxed);
       // Another loop may have been pushed while this one ran: look again
@@ -246,6 +265,22 @@ std::size_t block_count(std::size_t n, std::size_t grain) {
 void detail::run_blocks(std::size_t nblocks, BlockFn body) {
   pool().run(nblocks, body);
 }
+
+std::uint64_t detail::thread_cpu_ns() {
+#if defined(__APPLE__)
+  return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+  timespec t;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  return static_cast<std::uint64_t>(t.tv_sec) * 1000000000u + static_cast<std::uint64_t>(t.tv_nsec);
+#else  // no thread CPU clock: busy wall time is the closest
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count());
+#endif
+}
+
+detail::LoopMeter* detail::exchange_meter(LoopMeter* m) { return std::exchange(t_meter, m); }
 
 PoolStats pool_stats() { return pool().stats(); }
 

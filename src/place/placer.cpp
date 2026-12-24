@@ -534,6 +534,7 @@ HERMES_LOG_CHANNEL(log_lg, "place.legalize");
 
 PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
                                      const GlobalRouter* router, RunControl* ctl) {
+  par::StageClock clock("global placement");
   state_.inflation.assign(design.num_cells(), 1.0);
   state_.net_weight.resize(design.num_nets());
   for (Id n = 0; n < static_cast<Id>(design.num_nets()); ++n) {
@@ -545,6 +546,9 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   if (router) map.emplace(router->make_map(design));
 
   PlacementResult res;
+  res.instances = static_cast<std::size_t>(
+      std::count_if(design.cells().begin(), design.cells().end(),
+                    [](const Cell& c) { return !c.removed && c.movable(); }));
   // Progress: global placement covers 0..0.85 of this run, legalization the rest.
   auto report = [&](double f, std::string_view msg) {
     if (ctl) ctl->stage_progress(f, msg);
@@ -580,18 +584,22 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
       }
       bool changed = false;
       if (sta && opts_.timing_interval > 0 && it % opts_.timing_interval == 0) {
+        clock.stage("timing feedback");
         gp.write_back();
         update_timing_weights(design, *sta);
         changed = true;
+        clock.stage("global placement");
       }
       if (router && opts_.routability_interval > 0 &&
           it % opts_.routability_interval == 0 &&
           gp.overflow() <= opts_.routability_start_overflow) {
+        clock.stage("routability feedback");
         gp.write_back();
         if (update_routability(design, *router, *map)) {
           gp.set_inflation(state_.inflation);
           changed = true;
         }
+        clock.stage("global placement");
       }
       if (changed) {
         design.flush();  // Positions were written back: publish progress.
@@ -619,6 +627,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
             res.cancelled ? " (cancelled)" : "");
   if (res.cancelled) {
     res.hpwl = res.global_hpwl;
+    res.stages = clock.finish();
     return res;
   }
   report(0.85, "legalization");
@@ -627,12 +636,15 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     const auto t0 = std::chrono::steady_clock::now();
     const bool movable_macros = std::any_of(design.cells().begin(), design.cells().end(),
                                             [](const Cell& c) { return c.is_macro && c.movable(); });
+    clock.stage(movable_macros ? "macro legalization" : "cell legalization");
     legalize_macros(design);
     design.flush();
     if (movable_macros && !gp.empty()) {
+      clock.stage("refinement");
       res.refine_iterations =
           refine_after_macros(design, gp.filler_positions(), gp.lambda(), res, ctl);
     }
+    clock.stage("cell legalization");
     legalize_cells(design);
     design.flush();
     res.legalize_ms =
@@ -641,6 +653,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   if (ctl && ctl->cancelled()) {
     res.cancelled = true;
     res.hpwl = total_hpwl(design);
+    res.stages = clock.finish();
     return res;
   }
   if (opts_.detailed_placement) {
@@ -649,6 +662,8 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     design.flush();
   }
 
+  // detailed_place() is still empty; give it its own stage once it does work.
+  clock.stage("final evaluation");
   res.hpwl = total_hpwl(design);
   if (sta) {
     sta->update(design);
@@ -662,6 +677,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     res.overflow = map->total_overflow();
     res.max_utilization = map->max_utilization();
   }
+  res.stages = clock.finish();
   return res;
 }
 

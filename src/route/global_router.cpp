@@ -1098,6 +1098,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
 
 GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   State& s = *st_;
+  par::StageClock clock("graph");
   const auto t_all = Clock::now();
   GlobalRouteResult res;
   auto t0 = Clock::now();
@@ -1116,12 +1117,12 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   s.dirty.clear();
   s.dirty_all = s.floorplan_changed = s.macros_changed = false;
   s.routed = true;
-  res.seconds.emplace_back("graph", since(t0));
   HLOG_DEBUG_ID(log_grt, "GRT-0001", "graph: {}x{} GCells ({}x{} DBU), {} layers ({}), {} edges, {:.3f} s",
                 s.g.nx(), s.g.ny(), grid.bin_width(), grid.bin_height(), s.g.num_layers(), s.g.stack().source,
                 s.g.num_edges(), since(t0));
 
   // Pins, keys, boxes; order nets by pin box half-perimeter.
+  clock.stage("pattern route");
   t0 = Clock::now();
   std::vector<std::uint32_t> hp(nn, 0);
   par::parallel_for(0, nn, 1024, [&](std::size_t lo, std::size_t hi) {
@@ -1170,7 +1171,6 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
         for (std::uint32_t e : s.edges[static_cast<std::size_t>(order[k])]) atomic_add(use[e], 1);
     });
   }
-  res.seconds.emplace_back("pattern route", since(t0));
   if (HLOG_ENABLED(log_grt, Debug)) {
     const GlobalRouteResult p = stats();
     HLOG_DEBUG_ID(log_grt, "GRT-0002", "pattern route: {} nets, wirelength {:.6g}, overflow {:.4g} on {} edges, {:.3f} s",
@@ -1178,7 +1178,7 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   }
 
   // Negotiated rip-up and reroute.
-  t0 = Clock::now();
+  clock.stage("rip-up and reroute");
   Scope sc;
   sc.window = sc.fence = Region(s.full(), nullptr, s.g.nx());
   sc.iterations = opts_.max_iterations;
@@ -1186,11 +1186,10 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   res.iterations = ns.iterations;
   s.penalty = std::max(static_cast<float>(opts_.overflow_penalty), ns.final_penalty);
   res.cancelled = ns.cancelled || (ctl && ctl->cancelled());
-  res.seconds.emplace_back("rip-up and reroute", since(t0));
 
   // Layer assignment.
-  t0 = Clock::now();
   if (opts_.layer_assignment && !res.cancelled) {
+    clock.stage("layer assignment");
     if (ctl) ctl->stage_progress(0.9, "layer assignment");
     for (int l = 0; l < s.g.num_layers(); ++l) {
       auto& lu = s.g.layer_use_vec(l);
@@ -1215,8 +1214,8 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
         s.vias[n] = net_vias(s.g, scr, pins, s.edges[n], s.layers[n], [](int, int, int) {});
       }
     });
-    res.seconds.emplace_back("layer assignment", since(t0));
   }
+  clock.stage("final evaluation");
   const GlobalRouteResult t = stats();
   res.total_overflow = t.total_overflow;
   res.max_utilization = t.max_utilization;
@@ -1224,12 +1223,12 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   res.overflow_edges = t.overflow_edges;
   res.vias = t.vias;
   res.layer_overflow = t.layer_overflow;
+  res.stages = clock.finish();
   HLOG_INFO_ID(log_grt, "GRT-0003",
                "global route: {} nets on {}x{} GCells, wirelength {:.6g}, vias {}, overflow {:.4g} on {} edges "
                "(3-D {:.4g}), {} rrr iterations, {:.3f} s{}",
                res.nets_routed, s.g.nx(), s.g.ny(), res.wirelength, res.vias, res.total_overflow, res.overflow_edges,
                res.layer_overflow, res.iterations, since(t_all), res.cancelled ? " (cancelled)" : "");
-  for (const auto& [k, v] : res.seconds) HLOG_DEBUG(log_grt, "  {}: {:.3f} s", k, v);
   return res;
 }
 

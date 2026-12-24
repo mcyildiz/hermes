@@ -722,11 +722,11 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   }
   if (opts_.legalize && opts_.detailed_placement) {
     report(0.97, "detailed placement");
+    clock.stage("wirelength improvement");
     detailed_place(design);
     design.flush();
   }
 
-  // detailed_place() is still empty; give it its own stage once it does work.
   clock.stage("final evaluation");
   res.hpwl = total_hpwl(design);
   if (sta) {

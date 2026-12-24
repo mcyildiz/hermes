@@ -81,6 +81,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
     design.flush();
   }
   if (opts.improve_wirelength) {
+    clock.stage("wirelength improvement");
     WirelengthOptions wo;
     wo.fence = opts.fence;
     wo.padding_sites = opts.padding_sites;

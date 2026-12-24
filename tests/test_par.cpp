@@ -20,6 +20,7 @@
 #include "hermes/db/geometry.hpp"
 #include "hermes/db/snapshot.hpp"
 #include "hermes/flow/flow.hpp"
+#include "hermes/flow/steps.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/par/parallel.hpp"
@@ -723,6 +724,22 @@ void test_runtime_report() {
   // The stages cover the step: no time goes missing.
   CHECK(r.runtime[0].total().wall_s > 0.8 * r.stage_seconds[0].second);
   CHECK(r.runtime[0].total().wall_s <= r.stage_seconds[0].second);
+
+  // Every placement step has its row; the optional ones only when they ran.
+  const auto has = [](const RuntimeReport& rt, std::string_view name) {
+    return std::any_of(rt.stages.begin(), rt.stages.end(), [&](const par::StageTime& s) { return s.name == name; });
+  };
+  CHECK(has(r.runtime[0], "global placement") && has(r.runtime[0], "cell legalization"));
+  CHECK(!has(r.runtime[0], "wirelength improvement"));
+  LegalizeStepOptions lo;
+  CHECK(!has(legalize_design(d, lo).runtime, "wirelength improvement"));
+  lo.improve_wirelength = true;
+  const RuntimeReport lr = legalize_design(d, lo).runtime;
+  CHECK(has(lr, "cell legalization") && has(lr, "wirelength improvement") && has(lr, "legality check"));
+  Design d2 = make_design(4000, 11, /*placed=*/false);
+  o.placer.detailed_placement = true;
+  o.run_routing = false;
+  CHECK(has(run_flow(d2, o).runtime[0], "wirelength improvement"));
 
   // With a GPU backend it gets its own line.
   RuntimeReport g = r.runtime[0];

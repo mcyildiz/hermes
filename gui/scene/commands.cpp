@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "gui/scene/layer_info.hpp"
 #include "gui/scene/session.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/qor/qor.hpp"
@@ -559,6 +560,13 @@ CommandRegistry::CommandRegistry() {
        }});
   add({"layers", "", "List display layers", false,
        [](CommandContext& c, const std::vector<std::string>&) { return ok(c.view.layer_list()); }});
+  add({"layer_info", "[layer]", "Width, spacing, pitch, RC and tracks of the routing layers (default rule)", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         const auto t = c.session.tech();
+         if (!t) return fail("no design loaded");
+         std::string s = layer_report(*t, dbu_per_um(c.session), a.size() > 1 ? a[1] : std::string());
+         return s.empty() ? fail("no routing layer named '" + a[1] + "' (see 'layer_info')") : ok(std::move(s));
+       }});
   add({"heatmap", "<name>|off", "Show a heatmap overlay (see 'heatmaps')", false,
        [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() < 2) return fail("usage: heatmap <name>|off");
@@ -625,7 +633,7 @@ CommandRegistry::CommandRegistry() {
 
 void CommandRegistry::add(Command c) {
   if (c.name == "help" || c.name == "select" || c.name == "find" || c.name == "clear" || c.name == "zoom" ||
-      c.name == "layer" || c.name == "layers" || c.name == "heatmap" || c.name == "heatmaps" || c.name == "info" ||
+      c.name == "layer" || c.name == "layers" || c.name == "layer_info" || c.name == "heatmap" || c.name == "heatmaps" || c.name == "info" ||
       c.name == "threads" || c.name == "ai" || c.name == "frames" ||
       c.name == "sleep" || c.name == "bench_frames" || c.name == "zoomfrac" || c.name == "chat" || c.name == "panel")
     c.immediate = true;

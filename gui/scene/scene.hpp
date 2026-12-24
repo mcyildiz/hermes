@@ -68,6 +68,12 @@ inline constexpr int layer_of(std::uint32_t s) { return static_cast<int>(s & kLa
 struct TechInfo {
   LayerStack stack;             ///< Routing layers, as the router sees them.
   BinGrid grid;                 ///< The router's GCell grid.
+  /// Per stack layer, what the input gives (0, or negative for offset and RC,
+  /// where it gives nothing; see layer_info.hpp).
+  std::vector<RoutingLayer> rules;
+  std::vector<TrackGrid> tracks;     ///< Preferred-direction tracks; `layer` indexes the stack.
+  std::vector<bool> tracks_derived;  ///< Per layer: from the pitch, not from the input.
+  Rect die;
 };
 
 /// A float image over a world rectangle (row-major, y up).

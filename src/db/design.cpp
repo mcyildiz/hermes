@@ -50,6 +50,7 @@ Design::Design(const Design& o)
       site_names_(o.site_names_),
       route_grid_(o.route_grid_),
       routing_layers_(o.routing_layers_),
+      tracks_(o.tracks_),
       route_rules_(o.route_rules_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
@@ -87,6 +88,7 @@ Design::Design(Design&& o) noexcept
       site_names_(std::move(o.site_names_)),
       route_grid_(std::move(o.route_grid_)),
       routing_layers_(std::move(o.routing_layers_)),
+      tracks_(std::move(o.tracks_)),
       route_rules_(std::move(o.route_rules_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
@@ -118,6 +120,7 @@ Design& Design::operator=(Design&& o) noexcept {
   site_names_ = std::move(o.site_names_);
   route_grid_ = std::move(o.route_grid_);
   routing_layers_ = std::move(o.routing_layers_);
+  tracks_ = std::move(o.tracks_);
   route_rules_ = std::move(o.route_rules_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
@@ -191,6 +194,11 @@ void Design::set_route_grid(RouteGrid g) {
 
 void Design::set_routing_layers(std::vector<RoutingLayer> layers) {
   routing_layers_ = std::move(layers);
+  pending_.floorplan = true;
+}
+
+void Design::set_tracks(std::vector<TrackGrid> tracks) {
+  tracks_ = std::move(tracks);
   pending_.floorplan = true;
 }
 

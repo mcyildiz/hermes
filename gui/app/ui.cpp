@@ -287,8 +287,10 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::PushID(i);
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
-      color_swatch("##c", l.color);
+      if (l.kind == LayerKind::Tracks) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
+      else color_swatch("##c", l.color);
       ImGui::SameLine();
+      ImGui::AlignTextToFramePadding();
       if (!l.visible) ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
       ImGui::TextUnformatted(l.name.c_str());
       if (!l.visible) ImGui::PopStyleColor();
@@ -300,7 +302,8 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::PopStyleColor();
       ImGui::TableSetColumnIndex(2);
       ImGui::Checkbox("##v", &l.visible);
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show %s", l.name.c_str());
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(l.kind == LayerKind::Tracks ? "Show the routing tracks of the layers that are on" : "Show %s", l.name.c_str());
       ImGui::TableSetColumnIndex(3);
       if (l.can_select) {
         ImGui::BeginDisabled(!l.visible);
@@ -316,11 +319,22 @@ void layers_panel(App& app, float x, float y, float h) {
   group_table("DESIGN", "Design");
   group_table("ROUTING", "Routing");
   if (app.session.has_design()) {
-    ImGui::BeginDisabled(!routes);
     if (ImGui::SmallButton("All layers")) L.show_metals(true);
     ImGui::SameLine();
     if (ImGui::SmallButton("No layers")) L.show_metals(false);
-    ImGui::EndDisabled();
+    if (L.visible(LayerSet::kTracks)) {
+      const char* why = !L.any_metal_visible()   ? "Tracks: turn on the layers to see them for."
+                        : app.tracks_too_dense() ? "Tracks: zoom in to see them."
+                                                 : nullptr;
+      const auto tech = app.session.tech();
+      bool derived = false;
+      for (int i = 0; tech && i < L.num_metals(); ++i)
+        derived |= L.visible(L.metal_layer(i)) && tech->tracks_derived[static_cast<std::size_t>(i)];
+      if (!why && derived) why = "Tracks: derived from the pitch, the design has none.";
+      ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+      if (why) ImGui::TextWrapped("%s", why);
+      ImGui::PopStyleColor();
+    }
     const bool stale = app.session.routes_stale();
     ImGui::PushStyleColor(ImGuiCol_Text, stale ? kWarn : kMuted);
     if (!routes) ImGui::TextWrapped("No routes yet. Run Route, then turn on the layers to see.");

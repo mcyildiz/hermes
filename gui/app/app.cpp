@@ -9,6 +9,7 @@
 #include <numeric>
 #include <utility>
 
+#include "gui/scene/layer_info.hpp"
 #include "hermes/par/parallel.hpp"
 #include "imgui.h"
 
@@ -1064,6 +1065,27 @@ void App::render() {
       is.vmax = heat_vmax;
       is.alpha = heat_alpha;
       r.draw_image(ImageId::Heatmap, is);
+    }
+    // Tracks of the visible routing layers, under the wires. Only those in
+    // view are built, and none closer than a few pixels: at most a few
+    // hundred lines per layer, cheap enough for every frame.
+    tracks_too_dense_ = false;
+    if (const auto t = session.tech(); t && layers.visible(LayerSet::kTracks)) {
+      const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
+      const Rect in_view{static_cast<Dbu>(std::floor(view_.cx - hw)), static_cast<Dbu>(std::floor(view_.cy - hh)),
+                         static_cast<Dbu>(std::ceil(view_.cx + hw)), static_cast<Dbu>(std::ceil(view_.cy + hh))};
+      track_lines_.clear();
+      for (int l = 0; l < layers.num_metals(); ++l)
+        if (layers.visible(layers.metal_layer(l)) &&
+            !visible_tracks(*t, l, in_view, scene_->origin, view_.scale, 5.0 * std::max(1.0f, ui_scale), track_lines_))
+          tracks_too_dense_ = true;
+      if (!track_lines_.empty()) {
+        r.upload(BufferId::Tracks, track_lines_);
+        DrawStyle s = st;
+        s.line_px = 1.0f;
+        s.alpha = 0.45f;
+        r.draw_segments(BufferId::Tracks, 0, track_lines_.size(), s);
+      }
     }
     // Detail: wires bottom-up, vias, pins.
     if (detail_wanted_ && detail_) {

@@ -3,14 +3,14 @@
 // LEF/DEF readers that fill a hermes::Design.
 //
 // Scope: what placement needs from ISPD 2015 / ICCAD 2015 style benchmarks.
-//   LEF: UNITS, routing LAYERs (direction, pitch, width, spacing),
+//   LEF: UNITS, routing LAYERs (direction, pitch, offset, width, spacing, RC),
 //        NONDEFAULTRULE (layer widths and spacings), SITE (size), MACRO (class, size, origin, pin direction/use and
 //        pin shapes). Other technology sections (VIA, VIARULE, SPACING, ...)
 //        and OBS are skipped.
-//   DEF: DESIGN, UNITS, DIEAREA, ROW, NONDEFAULTRULES (layer widths and
+//   DEF: DESIGN, UNITS, DIEAREA, ROW, TRACKS, NONDEFAULTRULES (layer widths and
 //        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
 //        NONDEFAULTRULE). Routing-related
-//        and other sections (TRACKS, GCELLGRID, VIAS, SPECIALNETS, BLOCKAGES,
+//        and other sections (GCELLGRID, VIAS, SPECIALNETS, BLOCKAGES,
 //        REGIONS, GROUPS, ...) are skipped. Routed wiring inside NETS is
 //        skipped too.
 //
@@ -87,9 +87,16 @@ struct LefSite {
 struct LefLayer {
   std::string name;
   bool horizontal = true;   ///< DIRECTION HORIZONTAL (else VERTICAL).
-  double pitch = 0.0;       ///< PITCH (first value when two are given).
+  double pitch = 0.0;       ///< PITCH in the preferred direction (of `PITCH x y`: y if horizontal, else x).
   double width = 0.0;       ///< WIDTH
-  double spacing = 0.0;     ///< First plain SPACING value.
+  /// Minimum spacing of a default-width wire: the larger of an
+  /// unconditional SPACING and the SPACINGTABLE entry for the default width at
+  /// zero run length; without either the first conditional SPACING. 0 = none.
+  double spacing = 0.0;
+  double offset = -1.0;     ///< OFFSET in the preferred direction (< 0 = not given).
+  double res_sq = -1.0;     ///< RESISTANCE RPERSQ, ohm/square (< 0 = not given).
+  double cap_area = -1.0;   ///< CAPACITANCE CPERSQDIST, pF/um^2 (< 0 = not given).
+  double cap_edge = -1.0;   ///< EDGECAPACITANCE, pF/um (< 0 = not given).
 };
 
 /// LEF NONDEFAULTRULE: widths and spacings per layer. Microns, 0 = not given.

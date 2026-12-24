@@ -330,11 +330,22 @@ class LefParser {
   }
 
   // LAYER name ... END name. Keeps TYPE ROUTING layers (direction, pitch,
-  // width, spacing); other layer types and statements are skipped.
+  // offset, width, spacing, RC); other layer types and statements are skipped.
   void parse_layer() {
     LefLayer l;
     l.name = std::string(lx_.expect_any("layer name"));
     bool routing = false;
+    double pitch[2] = {0.0, 0.0}, offset[2] = {-1.0, -1.0};  // x, y
+    double plain = 0.0, conditional = 0.0;                   // SPACING
+    std::vector<std::pair<double, double>> table;            // SPACINGTABLE: wider than, spacing
+    auto finish = [&] {
+      if (lx_.peek() != ";") lx_.skip_statement(); else lx_.next();
+    };
+    auto pair = [&](double (&v)[2]) {
+      v[0] = v[1] = lx_.number("value");
+      if (lx_.peek() != ";") v[1] = lx_.number("value");
+      finish();
+    };
     for (;;) {
       const std::string_view t = lx_.expect_any("END");
       if (t == "END" && lx_.peek() == l.name) {
@@ -347,19 +358,65 @@ class LefParser {
       } else if (t == "DIRECTION") {
         l.horizontal = lx_.expect_any("direction") == "HORIZONTAL";
         lx_.skip_statement();
-      } else if (t == "PITCH" || t == "WIDTH") {
-        const double v = lx_.number("value");
-        (t == "PITCH" ? l.pitch : l.width) = v;
-        if (lx_.peek() != ";") lx_.skip_statement(); else lx_.next();
+      } else if (t == "PITCH") {
+        pair(pitch);
+      } else if (t == "OFFSET") {
+        pair(offset);
+      } else if (t == "WIDTH") {
+        l.width = lx_.number("value");
+        finish();
       } else if (t == "SPACING") {
         const double v = lx_.number("spacing");
-        if (l.spacing == 0.0) l.spacing = v;
-        if (lx_.peek() != ";") lx_.skip_statement(); else lx_.next();
+        double& s = lx_.peek() == ";" ? plain : conditional;  // e.g. ... ENDOFLINE, RANGE
+        if (s == 0.0) s = v;
+        finish();
+      } else if (t == "SPACINGTABLE") {
+        parse_spacing_table(table);
+      } else if (t == "RESISTANCE" || t == "CAPACITANCE") {
+        // Per-cut values of cut layers have no keyword.
+        double& v = t == "RESISTANCE" ? l.res_sq : l.cap_area;
+        if (lx_.peek() == "RPERSQ" || lx_.peek() == "CPERSQDIST") {
+          lx_.next();
+          if (lx_.peek() != "PWL") v = lx_.number("value");
+        }
+        finish();
+      } else if (t == "EDGECAPACITANCE") {
+        l.cap_edge = lx_.number("value");
+        finish();
       } else if (t != ";") {
         lx_.skip_statement();
       }
     }
-    if (routing) lib_.add_routing_layer(std::move(l));
+    if (!routing) return;
+    l.pitch = pitch[l.horizontal ? 1 : 0];
+    l.offset = offset[l.horizontal ? 1 : 0];
+    double from_table = table.empty() ? 0.0 : table.front().second;
+    for (const auto& [wider_than, spacing] : table)
+      if (l.width > wider_than) from_table = spacing;
+    l.spacing = std::max(plain, from_table);
+    if (l.spacing == 0.0) l.spacing = conditional;
+    lib_.add_routing_layer(std::move(l));
+  }
+
+  // SPACINGTABLE PARALLELRUNLENGTH ... or TWOWIDTHS ...: per WIDTH row its
+  // first spacing (zero run length, or next to the narrowest wire). Other
+  // kinds (INFLUENCE) are skipped.
+  void parse_spacing_table(std::vector<std::pair<double, double>>& rows) {
+    const std::string_view kind = lx_.expect_any("SPACINGTABLE kind");
+    if (kind == ";") return;
+    if (kind != "PARALLELRUNLENGTH" && kind != "TWOWIDTHS") {
+      lx_.skip_statement();
+      return;
+    }
+    for (std::string_view t = lx_.expect_any(";"); t != ";"; t = lx_.expect_any(";")) {
+      if (t != "WIDTH") continue;
+      const double w = lx_.number("width");
+      if (lx_.peek() == "PRL") {
+        lx_.next();
+        lx_.number("run length");
+      }
+      rows.emplace_back(w, lx_.number("spacing"));
+    }
   }
 
   // NONDEFAULTRULE name ... END name. Keeps the width and spacing of each
@@ -605,6 +662,8 @@ class DefParser {
         parse_diearea();
       } else if (t == "ROW") {
         parse_row();
+      } else if (t == "TRACKS") {
+        parse_tracks();
       } else if (t == "COMPONENTS") {
         parse_components();
       } else if (t == "PINS") {
@@ -626,7 +685,7 @@ class DefParser {
           lx_.skip_block(t);
         }
       } else {
-        // VERSION, DIVIDERCHAR, BUSBITCHARS, TECHNOLOGY, TRACKS, GCELLGRID,
+        // VERSION, DIVIDERCHAR, BUSBITCHARS, TECHNOLOGY, GCELLGRID,
         // HISTORY, ...
         lx_.skip_statement();
       }
@@ -746,6 +805,24 @@ class DefParser {
       rows_.push_back(r);
       row_sites_.push_back(site);
     }
+  }
+
+  // TRACKS X|Y start DO count STEP step [MASK n [SAMEMASK]] [LAYER name ...] ;
+  // X: vertical lines at x positions. No LAYER = every layer.
+  void parse_tracks() {
+    DefTracks t;
+    t.grid.dir = lx_.expect_any("X or Y") == "X" ? LayerDir::Vertical : LayerDir::Horizontal;
+    t.grid.start = to_dbu(lx_.number("start"));
+    lx_.expect("DO");
+    t.grid.count = std::max(0L, static_cast<long>(lx_.number("count")));
+    lx_.expect("STEP");
+    t.grid.step = to_dbu(lx_.number("step"));
+    bool names = false;
+    for (std::string_view u = lx_.expect_any(";"); u != ";"; u = lx_.expect_any(";")) {
+      if (names) t.layers.emplace_back(u);
+      else if (u == "LAYER") names = true;
+    }
+    if (t.grid.count > 0 && t.grid.step > 0) def_tracks_.push_back(std::move(t));
   }
 
   // Reads "COUNT ;" after a section keyword; returns the declared count.
@@ -1491,8 +1568,17 @@ class DefParser {
       for (const LefLayer& l : lib_.routing_layers) {
         const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * dbu_)); };
         layers.push_back({l.name, l.horizontal ? LayerDir::Horizontal : LayerDir::Vertical, dbu(l.pitch),
-                          dbu(l.width), dbu(l.spacing)});
+                          dbu(l.width), dbu(l.spacing), l.offset < 0 ? Dbu{-1} : dbu(l.offset), l.res_sq,
+                          l.cap_area, l.cap_edge});
       }
+      std::vector<TrackGrid> tracks;
+      for (const DefTracks& t : def_tracks_)
+        for (std::size_t i = 0; i < layers.size(); ++i)
+          if (t.layers.empty() || std::find(t.layers.begin(), t.layers.end(), layers[i].name) != t.layers.end()) {
+            tracks.push_back(t.grid);
+            tracks.back().layer = static_cast<std::int32_t>(i);
+          }
+      if (!tracks.empty()) design_.set_tracks(std::move(tracks));
       design_.set_routing_layers(std::move(layers));
     }
     design_.compact();
@@ -1525,6 +1611,11 @@ class DefParser {
     std::vector<Layer> layers;
   };
   std::vector<DefRule> def_rules_;
+  struct DefTracks {
+    TrackGrid grid;  // layer not set yet
+    std::vector<std::string> layers;
+  };
+  std::vector<DefTracks> def_tracks_;
   StringMap<Id> rule_ids_;  // rule name -> Design::route_rules() index
 };
 
@@ -1622,6 +1713,17 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     head += " BY 1 STEP ";
     put_int(head, r.site_step);
     head += " 0 ;\n";
+  }
+  for (const TrackGrid& t : d.tracks()) {
+    head += t.dir == LayerDir::Vertical ? "TRACKS X " : "TRACKS Y ";
+    put_int(head, t.start);
+    head += " DO ";
+    put_int(head, t.count);
+    head += " STEP ";
+    put_int(head, t.step);
+    head += " LAYER ";
+    head += d.routing_layers()[static_cast<std::size_t>(t.layer)].name;
+    head += " ;\n";
   }
   if (const auto own = std::count_if(d.route_rules().begin(), d.route_rules().end(),
                                      [](const RouteRule& r) { return !r.from_lef; })) {

@@ -42,6 +42,7 @@ LayerSet::LayerSet() {
   layers_[kPins] = {"Pins", LayerKind::Pins, hex(0xf5f5f5), true, true, true, -1, "Design"};
   layers_[kVias] = {"Vias", LayerKind::Vias, hex(0xeeeeee), false, false, true, -1, "Routing"};
   layers_[kGcellGrid] = {"GCell grid", LayerKind::GcellGrid, hex(0x9fb4d8), false, false, false, -1, "Routing"};
+  layers_[kTracks] = {"Tracks", LayerKind::Tracks, hex(0x9fb4d8), false, false, false, -1, "Routing"};
 }
 
 void LayerSet::set_metals(const LayerStack& stack) {

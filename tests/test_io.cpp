@@ -497,6 +497,45 @@ void test_def_keeps_locations_and_writes() {
   CHECK(e.rows().size() == d.rows().size() && e.rows()[0].num_sites == d.rows()[0].num_sites);
 }
 
+// Layer rules (OFFSET, default spacing, RC) and TRACKS: LEF and DEF, then DEF
+// and .hdb round trips.
+void test_layer_rules_and_tracks() {
+  io::LefLibrary lib;
+  io::read_lef_string(
+      "LAYER m1\n TYPE ROUTING ;\n DIRECTION HORIZONTAL ;\n PITCH 0.2 0.3 ;\n OFFSET 0.05 0.1 ;\n WIDTH 0.1 ;\n"
+      " SPACING 0.14 ENDOFLINE 0.12 WITHIN 0.04 ;\n"
+      " SPACINGTABLE PARALLELRUNLENGTH 0.0 0.5\n  WIDTH 0.0 0.11 0.12\n  WIDTH 0.05 0.12 0.13\n  WIDTH 0.3 0.2 0.4 ;\n"
+      " RESISTANCE RPERSQ 0.25 ;\n CAPACITANCE CPERSQDIST 0.0002 ;\n EDGECAPACITANCE 0.00004 ;\nEND m1\n"
+      "LAYER v1\n TYPE CUT ;\n RESISTANCE 5 ;\nEND v1\n"
+      "LAYER m2\n TYPE ROUTING ;\n DIRECTION VERTICAL ;\n PITCH 0.2 ;\n WIDTH 0.1 ;\n"
+      " SPACING 0.1 ;\n SPACING 0.3 RANGE 1 2 ;\nEND m2\nEND LIBRARY\n",
+      lib);
+  const std::string def =
+      "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 10000 10000 ) ;\n"
+      "TRACKS X 100 DO 50 STEP 200 LAYER m1 m2 ;\nTRACKS Y 150 DO 33 STEP 300 MASK 1 SAMEMASK LAYER m1 ;\nEND DESIGN\n";
+  const Design d = io::read_def_string(def, lib);
+  auto check = [](const Design& x) {
+    CHECK(x.routing_layers().size() == 2);
+    const RoutingLayer &a = x.routing_layers()[0], &b = x.routing_layers()[1];
+    CHECK(a.pitch == 300 && a.offset == 100 && a.width == 100 && a.spacing == 120);
+    CHECK(a.res_sq == 0.25 && a.cap_area == 0.0002 && a.cap_edge == 0.00004);
+    CHECK(b.pitch == 200 && b.offset == -1 && b.spacing == 100 && b.res_sq < 0 && b.cap_area < 0 && b.cap_edge < 0);
+    const std::vector<TrackGrid> want = {{0, LayerDir::Vertical, 100, 200, 50},
+                                         {1, LayerDir::Vertical, 100, 200, 50},
+                                         {0, LayerDir::Horizontal, 150, 300, 33}};
+    CHECK(std::equal(want.begin(), want.end(), x.tracks().begin(), x.tracks().end()));
+  };
+  check(d);
+  check(Design(d));
+  const std::string base = (fs::temp_directory_path() / "hermes_tracks").string();
+  io::write_def(d, base + ".def");
+  check(io::read_def(base + ".def", lib));
+  io::save_design(d, base + ".hdb");
+  check(io::load_design(base + ".hdb"));
+  fs::remove(base + ".def");
+  fs::remove(base + ".hdb");
+}
+
 // Non-default rules: LEF and DEF definitions, per-net use, DEF and .hdb
 // round trips.
 void test_route_rules() {
@@ -808,6 +847,7 @@ int main() {
       {"bookshelf_roundtrip_and_parallel", test_bookshelf_roundtrip_and_parallel},
       {"def_keeps_locations_and_writes", test_def_keeps_locations_and_writes},
       {"def_weight_and_warnings", test_def_weight_and_warnings},
+      {"layer_rules_and_tracks", test_layer_rules_and_tracks},
       {"route_rules", test_route_rules},
       {"def_parallel_matches_serial", test_def_parallel_matches_serial},
       {"directory_detection", test_directory_detection},

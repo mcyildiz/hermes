@@ -937,7 +937,9 @@ PYBIND11_MODULE(_hermes, m) {
       .value("Vertical", LayerDir::Vertical);
   py::class_<RoutingLayer>(m, "RoutingLayer")
       .def(py::init([](std::string name, LayerDir dir, Dbu pitch, Dbu width, Dbu spacing) {
-             return RoutingLayer{std::move(name), dir, pitch, width, spacing};
+             RoutingLayer l;
+             l.name = std::move(name), l.dir = dir, l.pitch = pitch, l.width = width, l.spacing = spacing;
+             return l;
            }),
            py::arg("name"), py::arg("dir") = LayerDir::Horizontal, py::arg("pitch") = 0, py::arg("width") = 0,
            py::arg("spacing") = 0)
@@ -946,6 +948,10 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("pitch", &RoutingLayer::pitch)
       .def_readwrite("width", &RoutingLayer::width)
       .def_readwrite("spacing", &RoutingLayer::spacing)
+      .def_readwrite("offset", &RoutingLayer::offset, "First track (< 0 = not given).")
+      .def_readwrite("res_sq", &RoutingLayer::res_sq, "Sheet resistance, ohm/square (< 0 = not given).")
+      .def_readwrite("cap_area", &RoutingLayer::cap_area, "Area capacitance, pF/um^2 (< 0 = not given).")
+      .def_readwrite("cap_edge", &RoutingLayer::cap_edge, "Edge capacitance, pF/um (< 0 = not given).")
       .def("__repr__", [](const RoutingLayer& l) {
         return "<RoutingLayer " + l.name + (l.dir == LayerDir::Horizontal ? " H" : " V") + " pitch " +
                std::to_string(l.pitch) + ">";

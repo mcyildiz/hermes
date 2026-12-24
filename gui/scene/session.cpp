@@ -1,5 +1,7 @@
 #include "gui/scene/session.hpp"
 
+#include "gui/scene/layer_info.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -43,6 +45,7 @@ std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOpti
   auto t = std::make_shared<TechInfo>();
   t->stack = std::move(st);
   t->grid = g;
+  add_layer_rules(*t, d);
   return t;
 }
 

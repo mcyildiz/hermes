@@ -205,6 +205,62 @@ std::vector<RoutingLayer> parse_layers_blob(const std::uint8_t* p, std::size_t n
   return out;
 }
 
+// The rest of the routing layers (route.layers keeps its first format, so
+// older versions still read it): count, then per layer: offset, RC.
+std::vector<std::uint8_t> layer_rc_blob(std::span<const RoutingLayer> layers) {
+  BlobWriter w;
+  w.put<std::uint64_t>(layers.size());
+  for (const RoutingLayer& l : layers) {
+    w.put(l.offset);
+    w.put(l.res_sq);
+    w.put(l.cap_area);
+    w.put(l.cap_edge);
+  }
+  return std::move(w.b);
+}
+
+void parse_layer_rc_blob(const std::uint8_t* p, std::size_t n, std::vector<RoutingLayer>& layers) {
+  BlobReader r{p, n};
+  if (r.get<std::uint64_t>() != layers.size()) throw ParseError("design file: bad route.layer_rc section");
+  for (RoutingLayer& l : layers) {
+    l.offset = r.get<Dbu>();
+    l.res_sq = r.get<double>();
+    l.cap_area = r.get<double>();
+    l.cap_edge = r.get<double>();
+  }
+}
+
+// Tracks: count, then per grid: layer, direction, start, step, count.
+std::vector<std::uint8_t> tracks_blob(std::span<const TrackGrid> tracks) {
+  BlobWriter w;
+  w.put<std::uint64_t>(tracks.size());
+  for (const TrackGrid& t : tracks) {
+    w.put(t.layer);
+    w.put(static_cast<std::uint8_t>(t.dir));
+    w.put(t.start);
+    w.put(t.step);
+    w.put(t.count);
+  }
+  return std::move(w.b);
+}
+
+std::vector<TrackGrid> parse_tracks_blob(const std::uint8_t* p, std::size_t n, std::size_t num_layers) {
+  BlobReader r{p, n};
+  const std::uint64_t k = r.get<std::uint64_t>();
+  if (k > n) throw ParseError("design file: bad route.tracks section");
+  std::vector<TrackGrid> out(k);
+  for (TrackGrid& t : out) {
+    t.layer = r.get<std::int32_t>();
+    t.dir = r.get<std::uint8_t>() ? LayerDir::Vertical : LayerDir::Horizontal;
+    t.start = r.get<Dbu>();
+    t.step = r.get<Dbu>();
+    t.count = r.get<std::int64_t>();
+    if (t.layer < 0 || static_cast<std::size_t>(t.layer) >= num_layers || t.step <= 0)
+      throw ParseError("design file: bad route.tracks section");
+  }
+  return out;
+}
+
 // Non-default rules: count, then per rule: from_lef, widths, spacings, name.
 std::vector<std::uint8_t> rules_blob(std::span<const RouteRule> rules) {
   BlobWriter w;
@@ -383,7 +439,11 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
                                     [rows](std::size_t i) { return static_cast<std::uint8_t>(rows[i].orient); }));
   s.push_back(out_col<Id>("row.site", nr, kShuffle, [rows](std::size_t i) { return rows[i].site; }));
   if (!d.route_grid().empty()) s.push_back(out_blob("route.grid", route_blob(d.route_grid())));
-  if (!d.routing_layers().empty()) s.push_back(out_blob("route.layers", layers_blob(d.routing_layers())));
+  if (!d.routing_layers().empty()) {
+    s.push_back(out_blob("route.layers", layers_blob(d.routing_layers())));
+    s.push_back(out_blob("route.layer_rc", layer_rc_blob(d.routing_layers())));
+  }
+  if (!d.tracks().empty()) s.push_back(out_blob("route.tracks", tracks_blob(d.tracks())));
   // Only designs with non-default rules carry these two.
   if (!d.route_rules().empty()) {
     s.push_back(out_blob("route.rules", rules_blob(d.route_rules())));
@@ -973,7 +1033,16 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     }
     if (layout.count("route.layers")) {
       const auto b = read_whole("route.layers");
-      d.set_routing_layers(parse_layers_blob(b.data(), b.size()));
+      auto layers = parse_layers_blob(b.data(), b.size());
+      if (layout.count("route.layer_rc")) {
+        const auto rc = read_whole("route.layer_rc");
+        parse_layer_rc_blob(rc.data(), rc.size(), layers);
+      }
+      d.set_routing_layers(std::move(layers));
+    }
+    if (layout.count("route.tracks")) {
+      const auto b = read_whole("route.tracks");
+      d.set_tracks(parse_tracks_blob(b.data(), b.size(), d.routing_layers().size()));
     }
     if (layout.count("route.rules")) {
       const auto b = read_whole("route.rules");

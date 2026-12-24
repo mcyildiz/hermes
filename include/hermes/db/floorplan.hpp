@@ -33,13 +33,28 @@ struct Row {
 enum class LayerDir : std::uint8_t { Horizontal, Vertical };
 
 /// One routing (metal) layer, bottom to top, as given by a technology LEF
-/// (LAYER ... TYPE ROUTING: DIRECTION, PITCH, WIDTH, SPACING). Lengths in DBU.
+/// (LAYER ... TYPE ROUTING: DIRECTION, PITCH, OFFSET, WIDTH, SPACING, RC).
+/// Lengths in DBU. RC keeps the LEF units; negative = not given.
 struct RoutingLayer {
   std::string name;
   LayerDir dir = LayerDir::Horizontal;
   Dbu pitch = 0;     ///< Track pitch in the preferred direction (0 = unknown).
   Dbu width = 0;     ///< Default wire width.
-  Dbu spacing = 0;   ///< Minimum spacing.
+  Dbu spacing = 0;   ///< Minimum spacing of default-width wires (0 = unknown).
+  Dbu offset = -1;   ///< First track from the origin, preferred direction (< 0 = not given).
+  double res_sq = -1.0;    ///< Sheet resistance, ohm/square (RESISTANCE RPERSQ).
+  double cap_area = -1.0;  ///< Area capacitance, pF/um^2 (CAPACITANCE CPERSQDIST).
+  double cap_edge = -1.0;  ///< Fringe capacitance per edge, pF/um (EDGECAPACITANCE).
+};
+
+/// Routing tracks of one layer (DEF TRACKS): `count` parallel lines at
+/// start + k * step. Horizontal lines are at y positions, vertical at x.
+struct TrackGrid {
+  std::int32_t layer = 0;  ///< Index into Design::routing_layers().
+  LayerDir dir = LayerDir::Horizontal;  ///< Direction the lines run in.
+  Dbu start = 0, step = 0;
+  std::int64_t count = 0;
+  bool operator==(const TrackGrid&) const = default;
 };
 
 /// A non-default routing rule (LEF NONDEFAULTRULE, DEF NONDEFAULTRULES):

@@ -153,6 +153,18 @@ bool color_swatch(const char* id, Color& c) {
   return ch;
 }
 
+/// A thin line through the swatch just drawn, along the layer's preferred
+/// direction: dark on light colors, light on dark ones.
+void direction_mark(const Color& c, bool horizontal) {
+  const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+  const float cx = std::floor((a.x + b.x) * 0.5f), cy = std::floor((a.y + b.y) * 0.5f), pad = 5.0f;
+  const bool light = 0.299f * c.r + 0.587f * c.g + 0.114f * c.b > 0.45f;
+  const ImU32 col = light ? IM_COL32(12, 14, 20, 200) : IM_COL32(255, 255, 255, 210);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  if (horizontal) dl->AddRectFilled({a.x + pad, cy - 1}, {b.x - pad, cy + 1}, col);
+  else dl->AddRectFilled({cx - 1, a.y + pad}, {cx + 1, b.y - pad}, col);
+}
+
 char g_open_path[1024] = "";
 int g_synth_cells = 200000;
 char g_find[256] = "";
@@ -290,6 +302,7 @@ void layers_panel(App& app, float x, float y, float h) {
   auto scene = app.scene();
   auto det = app.detail();
   const auto routes = app.session.routes();
+  const auto tech = app.session.tech();
   auto count_of = [&](int i) -> std::string {
     if (!scene) return "";
     switch (L[i].kind) {
@@ -344,6 +357,8 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::TableSetColumnIndex(0);
       if (l.kind == LayerKind::Tracks) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
       else color_swatch("##c", l.color);
+      if (l.kind == LayerKind::Metal && tech && l.metal < tech->stack.num_layers())
+        direction_mark(l.color, tech->stack.layers[static_cast<std::size_t>(l.metal)].dir == LayerDir::Horizontal);
       ImGui::SameLine();
       ImGui::AlignTextToFramePadding();
       if (!l.visible) ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
@@ -381,7 +396,6 @@ void layers_panel(App& app, float x, float y, float h) {
       const char* why = !L.any_metal_visible()   ? "Tracks: turn on the layers to see them for."
                         : app.tracks_too_dense() ? "Tracks: zoom in to see them."
                                                  : nullptr;
-      const auto tech = app.session.tech();
       bool derived = false;
       for (int i = 0; tech && i < L.num_metals(); ++i)
         derived |= L.visible(L.metal_layer(i)) && tech->tracks_derived[static_cast<std::size_t>(i)];

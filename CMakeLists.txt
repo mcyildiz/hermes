@@ -43,6 +43,7 @@ add_library(hermes_core
   src/log/sinks.cpp
   src/par/thread_pool.cpp
   src/par/job.cpp
+  src/par/stage_clock.cpp
   src/compute/cpu_backend.cpp
   src/db/design.cpp
   src/db/geometry.cpp
@@ -65,6 +66,7 @@ add_library(hermes_core
   src/track/http_post.cpp
   src/flow/flow.cpp
   src/flow/steps.cpp
+  src/flow/runtime_report.cpp
   src/region/region.cpp
   src/io/common.cpp
   src/io/lefdef.cpp

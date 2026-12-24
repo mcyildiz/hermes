@@ -24,6 +24,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/par/row_bands.hpp"
+#include "hermes/par/stage_clock.hpp"
 #include "hermes/place/analytic.hpp"
 #include "hermes/place/congestion.hpp"
 #include "hermes/region/region.hpp"
@@ -631,6 +632,110 @@ void test_backend_registry() {
   CHECK(compute::backend().name() == "cpu");
 }
 
+// ---------------------------------------------------------------------------
+// Runtime measurement
+// ---------------------------------------------------------------------------
+
+/// Keeps the calling thread busy for `ms` of its own CPU time.
+void burn(double ms) {
+  const std::uint64_t end = par::detail::thread_cpu_ns() + static_cast<std::uint64_t>(ms * 1e6);
+  while (par::detail::thread_cpu_ns() < end) {
+  }
+}
+
+void test_stage_clock() {
+  {
+    par::StageClock c("serial");
+    burn(5);
+    c.stage("parallel");
+    par::parallel_for_each(0, 40, [](std::size_t) { burn(2); });
+    c.stage("serial");  // resumes
+    burn(5);
+    c.stage("nested");
+    par::parallel_for_each(0, 4, [](std::size_t) {
+      par::parallel_for_each(0, 10, [](std::size_t) { burn(1); });
+    });
+    c.stage("sleep");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto s = c.finish();
+    CHECK(s.size() == 4 && s[0].name == "serial" && s[1].name == "parallel" && s[2].name == "nested");
+    // All CPU time is found, wherever it was spent (upper bounds are loose:
+    // sanitizer builds and busy machines).
+    CHECK(s[0].cpu_s >= 0.010 && s[0].cpu_s < 0.030 && s[0].threads == 1);
+    CHECK(s[1].cpu_s >= 0.080 && s[1].cpu_s < 0.160);
+    CHECK(s[1].threads >= 1 && s[1].threads <= par::num_threads());
+    if (par::num_threads() > 1) CHECK(s[1].threads > 1 && s[2].threads > 1);
+    CHECK(s[2].cpu_s >= 0.040 && s[2].cpu_s < 0.100);
+    CHECK(s[3].wall_s >= 0.020 && s[3].cpu_s < 0.010);
+    CHECK(c.finish().empty());
+  }
+  {
+    // One thread: CPU time never exceeds wall time.
+    par::ThreadLimit lim(1);
+    par::StageClock c("one");
+    par::parallel_for_each(0, 10, [](std::size_t) { burn(1); });
+    const auto s = c.finish();
+    CHECK(s[0].threads == 1 && s[0].cpu_s >= 0.010 && s[0].cpu_s <= s[0].wall_s * 1.01);
+  }
+  if (par::num_threads() > 2) {
+    // Different workers may serve different loops; the limit still holds.
+    par::ThreadLimit lim(2);
+    par::StageClock c("two");
+    for (int i = 0; i < 50; ++i) par::parallel_for_each(0, 4, [](std::size_t) { burn(0.1); });
+    CHECK(c.finish()[0].threads <= 2);
+  }
+  {
+    // An inner clock's work also counts in the clock around it.
+    par::StageClock outer("outer");
+    std::vector<par::StageTime> in;
+    {
+      par::StageClock inner("inner");
+      par::parallel_for_each(0, 20, [](std::size_t) { burn(1); });
+      in = inner.finish();
+    }
+    const auto out = outer.finish();
+    CHECK(in[0].cpu_s >= 0.020 && out[0].cpu_s >= in[0].cpu_s && out[0].threads == in[0].threads);
+  }
+  {
+    // Loops of another thread are not this clock's.
+    par::StageClock c("idle");
+    std::thread other([] { par::parallel_for_each(0, 100, [](std::size_t) { burn(1); }); });
+    other.join();
+    CHECK(c.finish()[0].cpu_s < 0.050);
+  }
+}
+
+void test_runtime_report() {
+  Design d = make_design(4000, 11, /*placed=*/false);
+  FlowOptions o;
+  o.placer.max_iterations = 60;
+  o.placer.log_interval = 0;
+  const FlowReport r = run_flow(d, o);
+  // The detailed router is a stub: it must not show up with a time.
+  CHECK(r.runtime.size() == 2 && r.runtime[0].step == "placement" && r.runtime[1].step == "global route");
+  CHECK(r.runtime[0].items == r.placement.instances && r.runtime[0].items > 0);
+  CHECK(r.runtime[1].items == r.global_route.nets_routed);
+  for (const RuntimeReport& rt : r.runtime) {
+    const par::StageTime t = rt.total();
+    CHECK(t.wall_s > 0 && t.cpu_s > 0 && t.threads >= 1 && t.threads <= rt.threads_available);
+    CHECK(rt.gpu.empty() && rt.text().find("GPU") == std::string::npos);
+  }
+  // The stages cover the step: no time goes missing.
+  CHECK(r.runtime[0].total().wall_s > 0.8 * r.stage_seconds[0].second);
+  CHECK(r.runtime[0].total().wall_s <= r.stage_seconds[0].second);
+
+  // With a GPU backend it gets its own line.
+  RuntimeReport g = r.runtime[0];
+  g.gpu = "metal";
+  g.gpu_threads = 1280;
+  g.stages[0].gpu_s = 0.5;
+  CHECK(g.text().find("GPU (metal): 1280 threads; busy 0.500 s") != std::string::npos);
+  // Nothing rerouted: no division by zero.
+  RuntimeReport none = r.runtime[1];
+  none.items = 0;
+  CHECK(none.wall_us_per_item() == 0.0 && none.text().find("nan") == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -661,6 +766,8 @@ int main() {
       {"region_local_only", test_region_local_only},
       {"remote_loopback_matches_local", test_remote_loopback_matches_local},
       {"backend_registry", test_backend_registry},
+      {"stage_clock", test_stage_clock},
+      {"runtime_report", test_runtime_report},
   };
   for (const auto& t : tests) {
     const int before = g_failures;

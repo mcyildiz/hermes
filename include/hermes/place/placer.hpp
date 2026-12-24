@@ -4,6 +4,7 @@
 
 #include "hermes/db/design.hpp"
 #include "hermes/par/job.hpp"
+#include "hermes/par/stage_clock.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/route/global_router.hpp"
 #include "hermes/timing/sta.hpp"
@@ -94,6 +95,8 @@ struct PlacementResult {
   int refine_iterations = 0;
   double legalize_ms = 0.0;          ///< Macro + cell legalization (and refinement) time.
   bool cancelled = false;            ///< Stopped early by RunControl::request_cancel().
+  std::size_t instances = 0;         ///< Movable cells and macros at the start.
+  std::vector<par::StageTime> stages;  ///< Time per step, in order.
 };
 
 /// Placer-owned per-object state, in arrays indexed by design ids. Created by

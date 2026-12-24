@@ -258,6 +258,7 @@ bool Session::start_flow(const FlowOptions& opts, std::string* why) {
         if (opts.run_routing && !r->cancelled) {
           RouteStepResult rs;
           rs.stats = r->global_route;
+          rs.runtime = r->runtime.at(1);  // placement, global route
           out.route = rs;
         }
         if (!r->cancelled) {

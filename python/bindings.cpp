@@ -1214,6 +1214,29 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readonly("completed", &DetailedRouteResult::completed)
       .def_readonly("drc_violations", &DetailedRouteResult::drc_violations);
 
+  py::class_<par::StageTime>(m, "StageTime")
+      .def_readonly("name", &par::StageTime::name)
+      .def_readonly("wall_s", &par::StageTime::wall_s)
+      .def_readonly("cpu_s", &par::StageTime::cpu_s)
+      .def_readonly("gpu_s", &par::StageTime::gpu_s)
+      .def_readonly("threads", &par::StageTime::threads);
+
+  py::class_<RuntimeReport>(m, "RuntimeReport",
+                            "Runtime of one step: time per instance or net, threads, CPU vs wall time. str() is the table.")
+      .def_readonly("step", &RuntimeReport::step)
+      .def_readonly("item", &RuntimeReport::item)
+      .def_readonly("items", &RuntimeReport::items)
+      .def_readonly("threads_available", &RuntimeReport::threads_available)
+      .def_readonly("cores", &RuntimeReport::cores)
+      .def_readonly("stages", &RuntimeReport::stages)
+      .def_readonly("gpu", &RuntimeReport::gpu)
+      .def_readonly("gpu_threads", &RuntimeReport::gpu_threads)
+      .def_property_readonly("total", &RuntimeReport::total)
+      .def_property_readonly("wall_us_per_item", &RuntimeReport::wall_us_per_item)
+      .def_property_readonly("cpu_us_per_item", &RuntimeReport::cpu_us_per_item)
+      .def_property_readonly("cores_busy", &RuntimeReport::cores_busy)
+      .def("__str__", &RuntimeReport::text);
+
   py::class_<FlowReport>(m, "FlowReport")
       .def_readonly("placement", &FlowReport::placement)
       .def_readonly("global_route", &FlowReport::global_route)
@@ -1224,6 +1247,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_property_readonly("qor", [](const FlowReport& r) -> py::object {
         return r.has_qor ? py::cast(r.qor) : py::none();
       }, "End-of-run QoR report (None if FlowOptions.report_qor was off).")
+      .def_readonly("runtime", &FlowReport::runtime, "RuntimeReport per step that ran.")
       .def_readonly("stage_seconds", &FlowReport::stage_seconds);
 
   // The GIL is released so engine threads can log to Python sinks.

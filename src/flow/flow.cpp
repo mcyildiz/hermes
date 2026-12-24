@@ -37,6 +37,7 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
   // Placement with the router in the loop for congestion feedback.
   if (ctl) ctl->begin_stage("placement", 0.0, opts.run_routing ? 0.85 : 0.98);
   rep.placement = place_design(design, eng, opts.placer, ctl);
+  rep.runtime.push_back(placement_runtime(rep.placement));
   if (rep.placement.cancelled || (ctl && ctl->cancelled())) {
     rep.cancelled = true;
     HLOG_INFO(log_flow, "flow cancelled after {:.3f} s", seconds_since(t0));
@@ -52,6 +53,7 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
     if (ctl) ctl->begin_stage("global route", 0.85, 0.95);
     const RouteStepResult gr = global_route_design(design, eng, RouteMode::Full, ctl);
     rep.global_route = gr.stats;
+    rep.runtime.push_back(gr.runtime);
     rep.stage_seconds.emplace_back("global route", seconds_since(t0));
     if (rep.global_route.cancelled || (ctl && ctl->cancelled())) {
       rep.cancelled = true;
@@ -62,6 +64,12 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
       if (ctl) ctl->begin_stage("detailed route", 0.95, 0.98);
       DetailedRouter droute;
       rep.detailed_route = droute.route(design, rep.global_route);
+      // Empty until the detailed router does work: then nothing is reported.
+      if (const DetailedRouteResult& dr = rep.detailed_route; !dr.stages.empty()) {
+        rep.runtime.push_back(make_runtime_report("detailed route", "net", dr.nets_routed, dr.stages, false,
+                                                  /*uses_backend=*/false));
+        log_runtime(rep.runtime.back());
+      }
       rep.stage_seconds.emplace_back("detailed route", seconds_since(td));
     }
     HLOG_INFO(log_flow, "routing done in {:.3f} s", seconds_since(t0));

@@ -293,6 +293,20 @@ report = job.result()
   stores cells by region, so a region-local edit copies one or two chunks
   instead of chunks across the whole id range.
 
+### Runtime report
+
+Placement, legalization and routing steps end with a table (log channel
+`flow.runtime`; `--log flow.runtime=off` hides it): wall and CPU time per
+stage and per instance (placement: movable cells and macros) or per net
+(routing: nets routed), CPU threads used, and CPU time / wall time, the
+average number of cores kept busy. A GPU backend gets its own line and column.
+
+`par::StageClock` (`hermes/par/stage_clock.hpp`) measures it. CPU time covers
+the calling thread and the pool workers while they run this step's blocks, not
+workers waiting for work or other jobs in the process. CPU time / wall time is
+not the speedup over one thread: cores that wait on memory, or slower
+efficiency cores, count as busy too. Python: `print(report.runtime[0])`.
+
 ### What can run on a GPU
 
 | Algorithm | GPU fit | Why |

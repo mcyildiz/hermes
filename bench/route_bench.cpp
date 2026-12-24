@@ -116,8 +116,8 @@ int main(int argc, char** argv) {
     const GlobalRouteResult res = r.route(d);
     const double ms = ms_since(t0);
     auto sec = [&](const char* k) {
-      for (const auto& [n, v] : res.seconds)
-        if (n == k) return v * 1000.0;
+      for (const par::StageTime& s : res.stages)
+        if (s.name == k) return s.wall_s * 1000.0;
       return 0.0;
     };
     std::printf("%8d %4dx%-4d %10.1f %10.1f %10.1f %12.6g %10.4g %5d  %llu / %.4g\n", par::num_threads(),

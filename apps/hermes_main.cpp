@@ -460,7 +460,12 @@ int run_batch(const SessionArgs& a) {
       tr->summary("nets", static_cast<double>(snap->num_nets()));
     }
     tr->summary("total_s", now_s() - t0);
-    if (auto p = s.last_placement()) tr->summary("iterations", static_cast<double>(p->iterations));
+    if (auto p = s.last_placement()) {
+      const RuntimeReport rt = placement_runtime(*p);
+      tr->summary("iterations", static_cast<double>(p->iterations));
+      tr->summary("place_us_per_instance", rt.wall_us_per_item());
+      tr->summary("place_cores_busy", rt.cores_busy());
+    }
     if (auto t = s.last_timing()) {
       tr->summary("wns_ps", t->wns_ps);
       tr->summary("tns_ps", t->tns_ps);
@@ -468,6 +473,8 @@ int run_batch(const SessionArgs& a) {
     if (auto r = s.last_route()) {
       tr->summary("route_wl", r->stats.wirelength);
       tr->summary("route_overflow", r->stats.total_overflow);
+      tr->summary("route_us_per_net", r->runtime.wall_us_per_item());
+      tr->summary("route_cores_busy", r->runtime.cores_busy());
     }
     if (auto q = s.qor()) tr->set_qor(*q);
     else if (auto snap = s.snapshot(); snap && s.last_placement()) tr->summary("hpwl", s.last_placement()->hpwl);

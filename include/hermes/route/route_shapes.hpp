@@ -14,6 +14,7 @@
 // The model needs only points, a layer stack and a GCell grid, so it runs
 // on design snapshots from any thread.
 
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -26,7 +27,9 @@ namespace hermes {
 struct WireSegment {
   Point a, b;        ///< Axis-parallel: a.x == b.x or a.y == b.y.
   int layer = 0;     ///< Index into the LayerStack.
+  std::int32_t width = 0;  ///< Wire width in DBU, always > 0 (LayerStack::wire_width).
 };
+static_assert(sizeof(WireSegment) == 40);  // width sits in what was padding
 
 struct ViaShape {
   Point at;
@@ -45,9 +48,10 @@ class EstimatedRouteModel {
 
   /// Appends the wires (and vias, if `vias` is given) of one net whose pin
   /// locations are `pins` (first pin = star source). Returns the number of
-  /// segments appended.
+  /// segments appended. `rule` is the net's routing rule (Net::rule): it
+  /// sets the wire widths, not the topology or layers.
   std::size_t route_net(std::span<const Point> pins, std::vector<WireSegment>& out,
-                        std::vector<ViaShape>* vias = nullptr) const;
+                        std::vector<ViaShape>* vias = nullptr, Id rule = kInvalidId) const;
 
  private:
   LayerStack stack_;

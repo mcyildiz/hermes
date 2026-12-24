@@ -315,9 +315,24 @@ void layers_panel(App& app, float x, float y, float h) {
   group_table("ROUTING", "Routing");
   if (auto t = app.session.tech()) {
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped("Wires are estimated (router stub).");
+    ImGui::TextWrapped("Wires are estimates, not the router's routes.");
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", t->wires_source.c_str());
+  }
+  if (auto snap = app.session.snapshot(); snap && !snap->route_rules().empty()) {
+    ImGui::Checkbox("Only NDR nets", &app.ndr_only);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Show only wires of nets with a non-default routing rule, at any zoom");
+    if (det && app.detail_wanted()) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("%s wide", count_str(det->ndr_wires).c_str());
+    }
+  }
+  if (scene && scene->num_unplaced > 0) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+    ImGui::TextWrapped("%s cells are not placed yet; they are stacked at their input location.",
+                       count_str(scene->num_unplaced).c_str());
+    ImGui::PopStyleColor();
   }
   if (scene && !app.detail_wanted() && L.any_metal_visible()) {
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
@@ -408,7 +423,10 @@ void cell_details(App& app, const DesignSnapshot& s, Id id) {
   const auto pins = s.cell_pins(id);
   section(std::format("PINS ({})", pins.size()).c_str());
   if (ImGui::BeginChild("pins", {0, std::min(260.0f, 26.0f * pins.size() + 8)}, ImGuiChildFlags_None)) {
-    if (ImGui::BeginTable("pt", 3, ImGuiTableFlags_SizingStretchProp)) {
+    if (ImGui::BeginTable("pt", 3)) {
+      ImGui::TableSetupColumn("pin", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+      ImGui::TableSetupColumn("dir", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+      ImGui::TableSetupColumn("net", ImGuiTableColumnFlags_WidthStretch, 2.0f);
       static const char* dirs[] = {"in", "out", "inout"};
       for (Id p : pins) {
         ImGui::PushID(p);
@@ -462,14 +480,34 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     row("HPWL", app.um(bb.width() + bb.height()) + unit);
     row("Box", app.um(bb.width()) + " x " + app.um(bb.height()) + unit);
     row("Weight", std::format("{:.3g}", s.net(id).weight));
-    if (auto t = app.session.tech()) {
-      std::vector<Point> pts;
-      for (Id p : pins) pts.push_back(s.pin_location(p));
-      std::vector<WireSegment> segs;
-      t->routes.route_net(pts, segs);
-      Dbu wl = 0;
-      for (const auto& w : segs) wl += std::abs(w.b.x - w.a.x) + std::abs(w.b.y - w.a.y);
-      row("Est. wire", app.um(wl) + unit);
+    const Id rule = s.net(id).rule;
+    const auto rules = s.route_rules();
+    row("Rule", rule >= 0 && static_cast<std::size_t>(rule) < rules.size() ? rules[static_cast<std::size_t>(rule)].name
+                                                                           : "default");
+    double wl = 0;
+    for (const auto& w : app.selected_wires) wl += w.length;
+    row("Est. wire", app.um(static_cast<Dbu>(wl)) + unit);
+    if (app.clicked_wire) {
+      const std::uint32_t st = app.clicked_wire->style;
+      row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.um(style::width_of(st)) + unit);
+    }
+    ImGui::EndTable();
+  }
+  section("WIRE WIDTHS");
+  if (ImGui::BeginTable("widths", 3)) {
+    ImGui::TableSetupColumn("layer", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("width", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+    ImGui::TableSetupColumn("count", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+    for (const auto& w : app.selected_wires) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::TextUnformatted(app.layers[w.layer].name.c_str());
+      ImGui::TableSetColumnIndex(1);
+      if (w.ndr) ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+      ImGui::Text("%s%s", app.um(w.width).c_str(), w.ndr ? " NDR" : "");
+      if (w.ndr) ImGui::PopStyleColor();
+      ImGui::TableSetColumnIndex(2);
+      ImGui::TextDisabled("%zu wires", w.count);
     }
     ImGui::EndTable();
   }

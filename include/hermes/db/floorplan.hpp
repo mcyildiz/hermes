@@ -42,6 +42,16 @@ struct RoutingLayer {
   Dbu spacing = 0;   ///< Minimum spacing.
 };
 
+/// A non-default routing rule (LEF NONDEFAULTRULE, DEF NONDEFAULTRULES):
+/// wire widths and spacings that nets using it get instead of the layers'
+/// defaults. Lengths in DBU, indexed like Design::routing_layers(); 0 or a
+/// missing entry = the layer's default.
+struct RouteRule {
+  std::string name;
+  std::vector<Dbu> width, spacing;
+  bool from_lef = false;   ///< Defined by the technology LEF (a DEF writer need not repeat it).
+};
+
 /// Global-routing grid and capacities, as given by the input (e.g. a
 /// Bookshelf .route file of the ISPD 2011 / DAC 2012 routability contests).
 /// Routers may use it or build their own grid; it is optional input.

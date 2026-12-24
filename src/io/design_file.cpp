@@ -205,6 +205,35 @@ std::vector<RoutingLayer> parse_layers_blob(const std::uint8_t* p, std::size_t n
   return out;
 }
 
+// Non-default rules: count, then per rule: from_lef, widths, spacings, name.
+std::vector<std::uint8_t> rules_blob(std::span<const RouteRule> rules) {
+  BlobWriter w;
+  w.put<std::uint64_t>(rules.size());
+  for (const RouteRule& r : rules) {
+    w.put(static_cast<std::uint8_t>(r.from_lef));
+    w.vec(r.width);
+    w.vec(r.spacing);
+    w.vec(std::vector<char>(r.name.begin(), r.name.end()));
+  }
+  return std::move(w.b);
+}
+
+std::vector<RouteRule> parse_rules_blob(const std::uint8_t* p, std::size_t n) {
+  BlobReader r{p, n};
+  const std::uint64_t k = r.get<std::uint64_t>();
+  if (k > n) throw ParseError("design file: bad route.rules section");
+  std::vector<RouteRule> out(k);
+  for (RouteRule& u : out) {
+    u.from_lef = r.get<std::uint8_t>() != 0;
+    r.vec(u.width);
+    r.vec(u.spacing);
+    std::vector<char> name;
+    r.vec(name);
+    u.name.assign(name.begin(), name.end());
+  }
+  return out;
+}
+
 RouteGrid parse_route_blob(const std::uint8_t* p, std::size_t n) {
   BlobReader r{p, n};
   RouteGrid g;
@@ -355,6 +384,11 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
   s.push_back(out_col<Id>("row.site", nr, kShuffle, [rows](std::size_t i) { return rows[i].site; }));
   if (!d.route_grid().empty()) s.push_back(out_blob("route.grid", route_blob(d.route_grid())));
   if (!d.routing_layers().empty()) s.push_back(out_blob("route.layers", layers_blob(d.routing_layers())));
+  // Only designs with non-default rules carry these two.
+  if (!d.route_rules().empty()) {
+    s.push_back(out_blob("route.rules", rules_blob(d.route_rules())));
+    s.push_back(out_col<Id>("net.rule", nets.size(), kShuffle, [nets](std::size_t i) { return nets[i].rule; }));
+  }
   for (const auto& [tag, bytes] : o.extra) {
     if (tag.size() + 2 >= kTagBytes) throw std::invalid_argument("extra section tag too long: " + tag);
     s.push_back(out_blob("x." + tag, bytes));
@@ -802,6 +836,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   });
   sinks["net.weight"] = field_sink<double>(nets, nn, "net.weight", [](Net& n, double w) { n.weight = w; });
   sinks["net.flags"] = field_sink<std::uint8_t>(nets, nn, "net.flags", [](Net& n, std::uint8_t f) { n.removed = f & 1; });
+  sinks["net.rule"] = field_sink<Id>(nets, nn, "net.rule", [](Net& n, Id r) { n.rule = r; }, false);
   sinks["pin.cell"] = field_sink<Id>(pins, np, "pin.cell", [](Pin& p, Id v) { p.cell = v; });
   sinks["pin.net"] = field_sink<Id>(pins, np, "pin.net", [](Pin& p, Id v) { p.net = v; });
   sinks["pin.dx"] = field_sink<Dbu>(pins, np, "pin.dx", [](Pin& p, Dbu v) { p.offset.x = v; });
@@ -854,7 +889,8 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   // Allocate the destinations concurrently (first touch is most of the cost).
   par::parallel_for_each(0, prepares.size(), [&](std::size_t i) { prepares[i](); });
   for (const auto& [tag, L] : layout) {
-    if (!sinks.count(tag) && tag != "meta" && tag != "route.grid" && tag != "route.layers" && tag.rfind("x.", 0) != 0) {
+    if (!sinks.count(tag) && tag != "meta" && tag != "route.grid" && tag != "route.layers" && tag != "route.rules" &&
+        tag.rfind("x.", 0) != 0) {
       HLOG_VERBOSE(lg_hdb, "{}: skipping unknown section '{}' (written by a newer hermes?)", path, tag);
     }
   }
@@ -938,6 +974,15 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     if (layout.count("route.layers")) {
       const auto b = read_whole("route.layers");
       d.set_routing_layers(parse_layers_blob(b.data(), b.size()));
+    }
+    if (layout.count("route.rules")) {
+      const auto b = read_whole("route.rules");
+      d.set_route_rules(parse_rules_blob(b.data(), b.size()));
+    }
+    if (layout.count("net.rule")) {
+      const Id nrules = static_cast<Id>(d.route_rules().size());
+      for (const Net& n : d.nets())
+        if (n.rule < kInvalidId || n.rule >= nrules) throw ParseError(path + ": net with an unknown route rule");
     }
   }
   if (extra) {

@@ -31,11 +31,12 @@ namespace hermes::gui {
 
 /// One rectangle / segment / marker as the GPU gets it (20 bytes).
 ///  Rect:    (x0, y0) - (x1, y1).
-///  Segment: from (x0, y0) to (x1, y1), drawn `width` pixels wide.
+///  Segment: from (x0, y0) to (x1, y1), drawn at its wire width (style bits
+///           12-31) but at least DrawStyle::line_px pixels wide.
 ///  Marker:  centered at (x0, y0), x1 = half size in pixels.
 struct Instance {
   float x0, y0, x1, y1;
-  std::uint32_t style;  ///< Display layer (bits 0-7) | flags (see below).
+  std::uint32_t style;  ///< Display layer (bits 0-7) | flags | wire width (see below).
 };
 static_assert(sizeof(Instance) == 20);
 
@@ -44,9 +45,20 @@ inline constexpr std::uint32_t kLayerMask = 0xffu;
 inline constexpr std::uint32_t kMarker = 1u << 8;    ///< Pixel-sized marker at (x0, y0).
 inline constexpr std::uint32_t kFixed = 1u << 9;     ///< Fixed object (drawn hatched / dimmer).
 inline constexpr std::uint32_t kUnplaced = 1u << 10; ///< Location not meaningful yet.
+inline constexpr std::uint32_t kNdr = 1u << 11;      ///< Wire whose width is not its layer's default.
+/// Wires carry their width in DBU in the top 20 bits (so an Instance stays
+/// 20 bytes); 0 = no width (die outline, rows, grid lines).
+inline constexpr int kWidthShift = 12;
+inline constexpr std::uint32_t kMaxWidth = (1u << 20) - 1;
 inline constexpr std::uint32_t make(int layer, std::uint32_t flags = 0) {
   return static_cast<std::uint32_t>(layer) | flags;
 }
+inline constexpr std::uint32_t make_wire(int layer, std::int64_t width, bool ndr) {
+  const std::uint32_t w = width < 0 ? 0u : width > kMaxWidth ? kMaxWidth : static_cast<std::uint32_t>(width);
+  return static_cast<std::uint32_t>(layer) | (ndr ? kNdr : 0u) | (w << kWidthShift);
+}
+inline constexpr std::uint32_t width_of(std::uint32_t s) { return s >> kWidthShift; }
+inline constexpr bool is_ndr(std::uint32_t s) { return (s & kNdr) != 0; }
 inline constexpr int layer_of(std::uint32_t s) { return static_cast<int>(s & kLayerMask); }
 }  // namespace style
 
@@ -121,6 +133,8 @@ struct DetailOptions {
   bool pins = true;
   bool wires = true;
   bool vias = true;
+  /// Only nets with a non-default routing rule (Net::rule), of any size.
+  bool only_ndr = false;
   std::size_t max_nets = 400000;  ///< Budget; Detail::truncated if exceeded.
   std::size_t max_segments = 4000000;
   /// Skip nets with more pins (clock / reset trees would cover the view).
@@ -139,6 +153,7 @@ struct Detail {
   std::vector<std::uint32_t> layer_begin;
   std::vector<Instance> vias;     ///< Markers (Vias layer).
   std::size_t nets = 0;
+  std::size_t ndr_wires = 0;      ///< Wires with style::kNdr.
   std::size_t skipped_big_nets = 0;
   bool truncated = false;
   double build_ms = 0.0;
@@ -155,6 +170,7 @@ void net_wires(const DesignSnapshot& s, const TechInfo& tech, Id net, const Scen
 struct PickResult {
   enum class Kind : std::uint8_t { None, Cell, Net, Pin } kind = Kind::None;
   Id id = kInvalidId;
+  std::int32_t wire = -1;   ///< Kind::Net: index of the wire hit in Detail::wires.
 };
 
 struct PickContext {

@@ -101,6 +101,7 @@ uniform vec2 u_px2ndc;
 uniform vec4 u_palette[32];
 uniform uint u_mask;
 uniform float u_line_px;
+uniform float u_grow_px;
 uniform int u_override;
 uniform vec4 u_color;
 out vec4 v_color;
@@ -118,7 +119,11 @@ void main() {
   float len = length(dpx);
   vec2 dir = len > 1e-6 ? dpx / len : vec2(1.0, 0.0);
   vec2 n = vec2(-dir.y, dir.x);
-  float hw = 0.5 * u_line_px;
+  // Wires are drawn at their real width once that is more than the minimum
+  // line; non-default widths get a thicker minimum so they stand out.
+  float min_px = (a_style & 2048u) != 0u ? 2.5 * u_line_px : u_line_px;
+  float width_px = float(a_style >> 12u) * u_scale.x / u_px2ndc.x;
+  float hw = 0.5 * (max(min_px, width_px) + u_grow_px);
   vec2 cpx = mix(-dir * hw, dpx + dir * hw, corner.x) + n * hw * (corner.y * 2.0 - 1.0);
   gl_Position = vec4(a + cpx * u_px2ndc, 0.0, 1.0);
   v_color = u_override != 0 ? u_color : u_palette[layer];
@@ -429,6 +434,7 @@ class GlRenderer final : public Renderer {
     if (!count) return;
     common(seg_, s);
     glUniform1f(seg_.line_px, s.line_px);
+    glUniform1f(seg_.grow_px, s.grow_px);
     bind(b, first);
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(count));
     instances_ += count;

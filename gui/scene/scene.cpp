@@ -292,10 +292,11 @@ void append_net(const DesignSnapshot& s, const TechInfo& tech, Id net, const Sce
   for (Id p : s.net_pins(net)) pts.push_back(s.pin_location(p));
   segs.clear();
   if (vias) vias->clear();
-  tech.routes.route_net(pts, segs, vias);
+  tech.routes.route_net(pts, segs, vias, s.net(net).rule);
+  const LayerStack& stack = tech.routes.stack();
   for (const WireSegment& w : segs) {
     out_w.push_back({sc.fx(w.a.x), sc.fy(w.a.y), sc.fx(w.b.x), sc.fy(w.b.y),
-                     style::make(metal_display_layer(w.layer))});
+                     style::make_wire(metal_display_layer(w.layer), w.width, w.width != stack.wire_width(w.layer))});
     if (out_net) out_net->push_back(net);
   }
   if (vias && out_v)
@@ -356,6 +357,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const TechInfo& tech, cons
       for (std::size_t i = b * bs; i < e; ++i) {
         const Id net = static_cast<Id>(i);
         if (s.net(net).removed) continue;
+        if (o.only_ndr && s.net(net).rule == kInvalidId) continue;
         const auto pins = s.net_pins(net);
         if (pins.size() < 2) continue;
         Dbu x0 = std::numeric_limits<Dbu>::max(), y0 = x0, x1 = std::numeric_limits<Dbu>::min(), y1 = x1;
@@ -367,7 +369,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const TechInfo& tech, cons
           y1 = std::max(y1, q.y);
         }
         if (x1 < w.xlo || x0 > w.xhi || y1 < w.ylo || y0 > w.yhi) continue;
-        if (pins.size() > o.max_net_pins) {
+        if (!o.only_ndr && pins.size() > o.max_net_pins) {
           ++big[b];
           continue;
         }
@@ -431,6 +433,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const TechInfo& tech, cons
     for (std::size_t i = 0; i < d.wires.size(); ++i) {
       const std::uint32_t k = pos[static_cast<std::size_t>(style::layer_of(d.wires[i].style))]++;
       w2[k] = d.wires[i];
+      d.ndr_wires += style::is_ndr(d.wires[i].style);
       n2[k] = d.wire_nets[i];
     }
     d.wires = std::move(w2);
@@ -502,10 +505,12 @@ PickResult pick(const PickContext& ctx, Point p) {
     for (std::size_t i = 0; i < v.size(); ++i) {
       const int layer = style::layer_of(v[i].style);
       if (layer >= L.size() || !L.pickable(layer)) continue;
-      const double d2 = seg_dist2(px, py, v[i]);
+      // Distance to the drawn wire, not to its center line.
+      const double d1 = std::max(0.0, std::sqrt(seg_dist2(px, py, v[i])) - 0.5 * style::width_of(v[i].style));
+      const double d2 = d1 * d1;
       if (d2 <= best) {
         best = d2;
-        r = {PickResult::Kind::Net, ctx.detail->wire_nets[i]};
+        r = {PickResult::Kind::Net, ctx.detail->wire_nets[i], static_cast<std::int32_t>(i)};
       }
     }
     if (r.kind != PickResult::Kind::None) return r;

@@ -3,10 +3,13 @@
 // LEF/DEF readers that fill a hermes::Design.
 //
 // Scope: what placement needs from ISPD 2015 / ICCAD 2015 style benchmarks.
-//   LEF: UNITS, SITE (size), MACRO (class, size, origin, pin direction/use and
-//        pin shapes). Technology sections (LAYER, VIA, VIARULE, SPACING, ...)
+//   LEF: UNITS, routing LAYERs (direction, pitch, width, spacing),
+//        NONDEFAULTRULE (layer widths and spacings), SITE (size), MACRO (class, size, origin, pin direction/use and
+//        pin shapes). Other technology sections (VIA, VIARULE, SPACING, ...)
 //        and OBS are skipped.
-//   DEF: DESIGN, UNITS, DIEAREA, ROW, COMPONENTS, PINS, NETS. Routing-related
+//   DEF: DESIGN, UNITS, DIEAREA, ROW, NONDEFAULTRULES (layer widths and
+//        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
+//        NONDEFAULTRULE). Routing-related
 //        and other sections (TRACKS, GCELLGRID, VIAS, SPECIALNETS, BLOCKAGES,
 //        REGIONS, GROUPS, ...) are skipped. Routed wiring inside NETS is
 //        skipped too.
@@ -89,6 +92,16 @@ struct LefLayer {
   double spacing = 0.0;     ///< First plain SPACING value.
 };
 
+/// LEF NONDEFAULTRULE: widths and spacings per layer. Microns, 0 = not given.
+struct LefRule {
+  struct Layer {
+    std::string name;
+    double width = 0.0, spacing = 0.0;
+  };
+  std::string name;
+  std::vector<Layer> layers;
+};
+
 /// Cell library accumulated from one or more LEF files (e.g. tech.lef then
 /// cells.lef). Later definitions of the same name replace earlier ones.
 class LefLibrary {
@@ -98,6 +111,9 @@ class LefLibrary {
   /// same name replaces the earlier one in place.
   std::vector<LefLayer> routing_layers;
   void add_routing_layer(LefLayer l);
+  /// Non-default rules in LEF order; a later one of the same name replaces.
+  std::vector<LefRule> rules;
+  void add_rule(LefRule r);
 
   const LefMacro* find_macro(std::string_view name) const;
   const LefSite* find_site(std::string_view name) const;
@@ -131,6 +147,7 @@ struct DefReadReport {
   std::size_t num_unplaced = 0;
   std::size_t num_io_pins = 0;
   std::size_t num_nets = 0;
+  std::size_t num_ndr_nets = 0;      ///< Nets with a non-default routing rule.
   std::size_t num_pins = 0;          ///< Pins created in the Design.
   std::size_t num_rows = 0;
   Dbu site_width = 0;                ///< Width of the majority row site.
@@ -169,7 +186,8 @@ struct DefWriteOptions {
 
 /// Writes the design as DEF 5.8: DIEAREA, ROW, COMPONENTS (PLACED / FIXED /
 /// UNPLACED with orientation), PINS (top-level I/O pins, PLACED at their
-/// location), NETS (connectivity, + WEIGHT for weights != 1). Removed objects
+/// location), NONDEFAULTRULES (rules that did not come from the LEF), NETS
+/// (connectivity, + WEIGHT for weights != 1, + NONDEFAULTRULE). Removed objects
 /// and unconnected pins are skipped. Formatting runs in parallel.
 /// Reading the result back with the same LEF gives the same placement.
 void write_def(const Design& d, const std::string& path, const DefWriteOptions& opts = {});

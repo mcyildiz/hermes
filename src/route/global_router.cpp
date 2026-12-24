@@ -1616,13 +1616,16 @@ void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegm
   };
   std::sort(vs.begin(), vs.end(), [&](std::size_t a, std::size_t b) { return vkey(a) < vkey(b); });
   const std::uint32_t rowlen = static_cast<std::uint32_t>(std::max(1, g.nx() - 1));
+  const Id rule = design.net(net).rule;
   auto emit = [&](const std::vector<std::size_t>& ks, std::uint32_t step, bool h) {
     for (std::size_t a = 0; a < ks.size();) {
       std::size_t b = a + 1;
       while (b < ks.size() && E[ks[b]] == E[ks[b - 1]] + step && layer_of(ks[b]) == layer_of(ks[a]) &&
              (!h || E[ks[b]] % rowlen != 0))
         ++b;
-      wires.push_back({center(g.ends(E[ks[a]]).first), center(g.ends(E[ks[b - 1]]).second), layer_of(ks[a])});
+      const int l = layer_of(ks[a]);
+      wires.push_back({center(g.ends(E[ks[a]]).first), center(g.ends(E[ks[b - 1]]).second), l,
+                       static_cast<std::int32_t>(g.stack().wire_width(l, rule))});
       a = b;
     }
   };

@@ -97,7 +97,7 @@ include/hermes/
   route/global_router.hpp   GlobalRouter (congestion oracle + router)
   route/detailed_router.hpp DetailedRouter
   route/route_usage.hpp     Layer stack + 3-D routing usage (per-layer demand/capacity in tracks, vias)
-  route/route_shapes.hpp    Wire shapes of the router's current routes (EstimatedRouteModel, for viewers)
+  route/route_shapes.hpp    Wires with layer and width, and vias (EstimatedRouteModel, for viewers)
   qor/qor.hpp               End-of-run QoR report: density, evenness, 3-D congestion, 3-D wirelength, maps
   track/run_tracker.hpp     Run tracking: runs, progress, stages, metrics, results -> SQLite / run server
   core/json.hpp             Minimal JSON writer
@@ -548,8 +548,8 @@ summary with map buttons), an optional **Console**, an optional
 * **The window comes first.** It opens before anything is read (first frame
   in ~70 ms); loading runs as a background job with a progress bar.
 * **Level of detail.** The scene worker turns each design snapshot into
-  (1) a std-cell density image of the whole die, drawn while cells are under
-  ~2.5 px (a 1M-cell chip shows up as soon as it is loaded), (2) one
+  (1) a std-cell density image of the whole die, drawn while more than
+  100k cells are in view and cells are under ~2.5 px (a 1M-cell chip shows up as soon as it is loaded), (2) one
   20-byte instance per std cell, sorted into tiles so a frame draws only the
   tile rows in view with one instanced draw each, plus macros and I/O pins,
   and (3) on zoom-in, a **detail** window of pins, wires and vias around the
@@ -571,12 +571,27 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 
 ### Wires
 
-The global router does not store routes yet. `route/route_shapes.hpp`'s
-`EstimatedRouteModel` reproduces its routes (star from the first pin, L per
+The GUI draws estimated wires, also after `global_route`: it does not read the
+router's own routes (`GlobalRouter::net_shapes`) yet. `route/route_shapes.hpp`'s
+`EstimatedRouteModel` builds them (star from the first pin, L per
 sink, greedy length-tier layer assignment) and a test checks that the drawn
 wires add up exactly to the per-layer wirelength and via counts of the QoR
-report. The Layers panel says the wires are estimated. When the router keeps
-real routes, the detail builder reads those instead.
+report's estimate. The Layers panel says the wires are estimated.
+
+Every wire has a width (`WireSegment::width`, database units) and is drawn at
+that width, but never thinner than a visible line. The width comes from the
+net's routing rule on that layer, else the layer's LEF `WIDTH`, else half the
+pitch. Routing rules are the LEF `NONDEFAULTRULE` and DEF `NONDEFAULTRULES`
+entries (`Design::route_rules`, `Net::rule`); LEF/DEF and .hdb round trips keep
+them. Wires wider than their layer's default are NDR wires: they keep a thicker
+minimum line, and **Only NDR nets** in the Layers panel (console: `ndr on`)
+hides all other wires and dims the cells. The global router does not yet charge
+extra tracks for wide wires.
+
+Clicking a wire selects its net: the whole net is highlighted, across the whole
+die, with the clicked wire in amber, and the inspector lists the net's rule and
+wire widths per layer. `App::click_target` is the one place that decides what a
+click on a wire selects. Console: `click x y` (um).
 
 ### Heatmaps
 
@@ -592,7 +607,7 @@ One command registry serves the console, `-c`/`--script`, `hermes shell`,
 Python (`hermes.Console`) and the AI assistant's tools. `help` lists commands: the steps
 (`place global_place legalize global_route timing qor flow`), `open synth
 cancel wait settle report results save write source select find clear zoom
-zoomfrac layer layers heatmap heatmaps move undo info threads screenshot panel
+zoomfrac click ndr layer layers heatmap heatmaps move undo info threads screenshot panel
 frames sleep bench_frames bench_report echo quit`. One `ScriptRunner`
 (`gui/scene/commands.hpp`) runs startup commands, command files, queued
 console input and the headless modes the same way: a step waits for the

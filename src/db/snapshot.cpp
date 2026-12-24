@@ -41,7 +41,7 @@ void SnapshotPublisher::on_flush(const Design&, const ChangeSet& ch) {
       const std::size_t i = static_cast<std::size_t>(id);
       cell_chunks_.mark(static_cast<Id>((slot && i < slot->size() ? (*slot)[i] : i) >> s));
     }
-    // Net records change only through set_net_weight (net_data) or
+    // Net records change only through set_net_weight / set_net_rule (net_data) or
     // structural edits; nets that merely have moved pins are not copied.
     for (Id id : (ch.structure ? ch.nets : ch.net_data).ids()) net_chunks_.mark(id >> s);
     for (Id id : ch.pins.ids()) pin_chunks_.mark(id >> s);
@@ -185,6 +185,7 @@ void SnapshotPublisher::build() {
                            t->cell_master.assign(d_.cell_master_ids().begin(), d_.cell_master_ids().end());
                            t->rows.assign(d_.rows().begin(), d_.rows().end());
                            t->routing_layers.assign(d_.routing_layers().begin(), d_.routing_layers().end());
+                           t->route_rules.assign(d_.route_rules().begin(), d_.route_rules().end());
                          });
     s->topo_ = std::move(t);
   } else {

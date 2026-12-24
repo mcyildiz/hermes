@@ -50,6 +50,7 @@ Design::Design(const Design& o)
       site_names_(o.site_names_),
       route_grid_(o.route_grid_),
       routing_layers_(o.routing_layers_),
+      route_rules_(o.route_rules_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
       tracking_(o.tracking_),
@@ -86,6 +87,7 @@ Design::Design(Design&& o) noexcept
       site_names_(std::move(o.site_names_)),
       route_grid_(std::move(o.route_grid_)),
       routing_layers_(std::move(o.routing_layers_)),
+      route_rules_(std::move(o.route_rules_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
       tracking_(o.tracking_),
@@ -116,6 +118,7 @@ Design& Design::operator=(Design&& o) noexcept {
   site_names_ = std::move(o.site_names_);
   route_grid_ = std::move(o.route_grid_);
   routing_layers_ = std::move(o.routing_layers_);
+  route_rules_ = std::move(o.route_rules_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
   tracking_ = o.tracking_;
@@ -188,6 +191,11 @@ void Design::set_route_grid(RouteGrid g) {
 
 void Design::set_routing_layers(std::vector<RoutingLayer> layers) {
   routing_layers_ = std::move(layers);
+  pending_.floorplan = true;
+}
+
+void Design::set_route_rules(std::vector<RouteRule> rules) {
+  route_rules_ = std::move(rules);
   pending_.floorplan = true;
 }
 
@@ -354,6 +362,20 @@ void Design::set_net_weight(Id net, double weight) {
   check_net(net);
   record(kNetWeight, net, kInvalidId, std::bit_cast<Dbu>(nets_[net].weight));
   nets_[net].weight = weight;
+  pending_.net_records = true;
+  if (tracking_active()) {
+    pending_.nets.mark(net);
+    pending_.net_data.mark(net);
+  }
+}
+
+void Design::set_net_rule(Id net, Id rule) {
+  check_net(net);
+  if (rule != kInvalidId && static_cast<std::size_t>(static_cast<std::uint32_t>(rule)) >= route_rules_.size())
+    bad_id("route rule", rule);
+  if (nets_[net].rule == rule) return;
+  record(kNetRule, net, kInvalidId, nets_[net].rule);
+  nets_[net].rule = rule;
   pending_.net_records = true;
   if (tracking_active()) {
     pending_.nets.mark(net);
@@ -532,6 +554,14 @@ void Design::undo_one(const UndoRecord& r) {
       break;
     case kNetWeight:
       nets_[r.id].weight = std::bit_cast<double>(r.a);
+      pending_.net_records = true;
+      if (track) {
+        pending_.nets.mark(r.id);
+        pending_.net_data.mark(r.id);
+      }
+      break;
+    case kNetRule:
+      nets_[r.id].rule = static_cast<Id>(r.a);
       pending_.net_records = true;
       if (track) {
         pending_.nets.mark(r.id);

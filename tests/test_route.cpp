@@ -456,6 +456,37 @@ void test_route_usage_matches_stats() {
   CHECK(q.congestion.routed);
 }
 
+// Every wire has a width: the layer's default, or that of the net's rule.
+void test_wire_widths() {
+  Design d = make(3000);
+  const LayerStack base = layer_stack_for(d);
+  RouteRule wide{"WIDE", {}, {}, false};
+  for (const LayerInfo& l : base.layers) {
+    CHECK(l.width > 0);
+    wide.width.push_back(2 * l.width);
+  }
+  wide.width.back() = 0;  // default on the top layer
+  d.set_route_rules({wide});
+  for (std::size_t n = 0; n < d.num_nets(); n += 10) d.set_net_rule(static_cast<Id>(n), 0);
+  GlobalRouter r(opts());
+  r.route(d);
+  const LayerStack st = layer_stack_for(d);
+  const int top = st.num_layers() - 1;
+  std::vector<WireSegment> w;
+  std::size_t wrong = 0, ndr = 0, total = 0;
+  for (std::size_t n = 0; n < d.num_nets(); ++n) {
+    w.clear();
+    r.net_shapes(d, static_cast<Id>(n), w);
+    for (const WireSegment& s : w) {
+      const Dbu def = st.layers[static_cast<std::size_t>(s.layer)].width;
+      wrong += s.width != (n % 10 == 0 && s.layer != top ? 2 * def : def);
+      ndr += s.width != def;
+      ++total;
+    }
+  }
+  CHECK(total > 0 && ndr > 0 && wrong == 0);
+}
+
 void test_placer_map_in_tracks() {
   Design d = make(8000);
   GlobalRouter r(opts());
@@ -522,6 +553,7 @@ int main(int argc, char** argv) {
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"cancel_leaves_consistent_state", test_cancel_leaves_consistent_state},
       {"route_usage_matches_stats", test_route_usage_matches_stats},
+      {"wire_widths", test_wire_widths},
       {"placer_map_in_tracks", test_placer_map_in_tracks},
       {"routability_feedback_on_track_map", test_routability_feedback_on_track_map},
   };

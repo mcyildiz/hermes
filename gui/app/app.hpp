@@ -8,6 +8,7 @@
 #include <chrono>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -106,6 +107,20 @@ class App final : public ViewApi {
   std::size_t chat_seen = 0;       ///< Transcript entries mirrored to the console.
   LayerSet layers;
   Selection selection, hover;
+  /// Show only wires of nets with a non-default routing rule, at any zoom.
+  bool ndr_only = false;
+  /// Wire segment the current net was selected by (style carries layer and
+  /// width); empty when it was selected otherwise.
+  std::optional<Instance> clicked_wire;
+  /// Wires of the selected net per metal layer (net selections only).
+  struct LayerWires {
+    int layer = 0;              ///< Display layer.
+    std::size_t count = 0;
+    double length = 0;          ///< DBU
+    Dbu width = 0;
+    bool ndr = false;
+  };
+  std::vector<LayerWires> selected_wires;
   std::vector<HeatmapEntry> heatmaps;
   int heatmap = -1;               ///< Index into heatmaps, -1 = off.
   float heat_alpha = 0.65f;
@@ -145,6 +160,8 @@ class App final : public ViewApi {
   /// Marks the start of a continuous move for B / Backspace (back).
   void remember_view();
   void select(Selection s, bool zoom = false);
+  /// A click at world point p: picks the object there and selects it.
+  void click(Point p);
   /// animate: a short ease (mouse/keys); scripts and commands jump.
   void zoom_to_selection(bool animate = false);
   void fit_view(bool animate);
@@ -176,6 +193,9 @@ class App final : public ViewApi {
   void upload_detail();
   void update_selection_geometry();
   void request_detail_if_needed();
+  /// What clicking on a picked object selects. The one place to change when
+  /// a click on a wire should select something other than the whole net.
+  Selection click_target(const PickResult& r) const;
   void step_script();
   void pull_log();
   void pull_assistant();
@@ -217,6 +237,7 @@ class App final : public ViewApi {
   Rect detail_window_;
   DetailOptions pending_detail_;
   bool detail_pending_ = false;
+  bool view_changed_ = false;     ///< Camera or filter moved; update() has not seen it yet.
   std::uint64_t detail_layers_key_ = 0;
   bool pin_density_wanted_ = false;
   // Selection geometry.

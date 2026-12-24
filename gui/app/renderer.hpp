@@ -40,8 +40,8 @@ struct DrawStyle {
   float fill_alpha = 0.55f;     ///< Interior alpha of rectangles big enough to have a border.
   float border_px = 1.0f;
   float min_px = 0.0f;          ///< Rectangles are drawn at least this big.
-  float grow_px = 0.0f;         ///< Inflate rectangles (selection halo).
-  float line_px = 1.0f;         ///< Segment width.
+  float grow_px = 0.0f;         ///< Inflate rectangles and segments (selection halo).
+  float line_px = 1.0f;         ///< Minimum segment width; wires wider than this on screen keep their width.
   float alpha = 1.0f;           ///< Global alpha multiplier.
   bool outline_only = false;
   bool override_color = false;

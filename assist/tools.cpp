@@ -397,6 +397,10 @@ void add_builtin_tools(ToolRegistry& R) {
            const Rect b = snap->net_bbox(id);
            Json j = Json::object({{"name", name},
                                   {"weight", snap->net(id).weight},
+                                  {"rule", snap->net(id).rule >= 0 &&
+                                                   static_cast<std::size_t>(snap->net(id).rule) < snap->route_rules().size()
+                                               ? snap->route_rules()[static_cast<std::size_t>(snap->net(id).rule)].name
+                                               : std::string("default")},
                                   {"bbox_um", rect_um(*snap, b)},
                                   {"hpwl_um", um(*snap, b.width() + b.height())}});
            const auto pins = snap->net_pins(id);

@@ -117,6 +117,10 @@ void test_scene_holds_every_cell() {
   for (std::size_t t = 0; t + 1 < sc->tile_begin.size(); ++t) CHECK(sc->tile_begin[t] <= sc->tile_begin[t + 1]);
   // Each cell is in the tile of its center and matches the design.
   int bad = 0;
+  auto same_box = [&](const Instance& r, const Cell& c) {
+    const float x = static_cast<float>(c.loc.x - d.die().xlo), y = static_cast<float>(c.loc.y - d.die().ylo);
+    return r.x0 == x && r.y0 == y && r.x1 == x + static_cast<float>(c.width) && r.y1 == y + static_cast<float>(c.height);
+  };
   for (int iy = 0; iy < sc->tiles_y; ++iy)
     for (int ix = 0; ix < sc->tiles_x; ++ix) {
       const auto [b, e] = sc->tile_row_range(iy, ix, ix);
@@ -126,9 +130,11 @@ void test_scene_holds_every_cell() {
         if (static_cast<int>(cx / sc->tile_w) != ix && !(ix == sc->tiles_x - 1)) ++bad;
         if (static_cast<int>(cy / sc->tile_h) != iy && !(iy == sc->tiles_y - 1)) ++bad;
         const Cell& c = d.cell(sc->cell_ids[k]);
-        if (r.x0 != static_cast<float>(c.loc.x - d.die().xlo) || r.x1 - r.x0 != static_cast<float>(c.width)) ++bad;
+        if (!same_box(r, c)) ++bad;
       }
     }
+  for (std::size_t m = 0; m < sc->macros.size(); ++m)
+    if (!same_box(sc->macros[m], d.cell(sc->macro_ids[m]))) ++bad;
   CHECK(bad == 0);
   // Density image conserves std-cell area.
   const ScalarImage& img = sc->density;
@@ -238,6 +244,63 @@ void test_pick() {
   // Wires unselectable: click through to the cell/macro below or nothing.
   for (int l = LayerSet::kFirstMetal; l < layers.size(); ++l) layers[l].selectable = false;
   CHECK(pick(ctx, mid).kind != PickResult::Kind::Net);
+}
+
+// Wires carry their width; nets with a non-default rule can be picked out.
+void test_ndr_wires() {
+  Design d = small(20000);
+  const LayerStack base = layer_stack_for(d);
+  RouteRule rule{"WIDE", {}, {}, false};
+  for (const LayerInfo& l : base.layers) rule.width.push_back(3 * l.width);
+  d.set_route_rules({rule});
+  for (std::size_t n = 0; n < d.num_nets(); n += 50) d.set_net_rule(static_cast<Id>(n), 0);
+  auto snap = snap_of(d);
+  CHECK(snap->route_rules().size() == 1);
+  auto sc = build_scene(snap);
+  auto tech = make_tech_info(d);
+  DetailOptions o;
+  o.window = d.die();
+  auto all = build_detail(*sc, *tech, o);
+  std::size_t wrong = 0, ndr = 0;
+  for (std::size_t i = 0; i < all->wires.size(); ++i) {
+    const std::uint32_t st = all->wires[i].style;
+    const bool want = all->wire_nets[i] % 50 == 0;
+    const Dbu def = base.layers[static_cast<std::size_t>(style::layer_of(st) - LayerSet::kFirstMetal)].width;
+    wrong += style::is_ndr(st) != want || style::width_of(st) != static_cast<std::uint32_t>(want ? 3 * def : def);
+    ndr += want;
+  }
+  CHECK(wrong == 0 && ndr > 0 && all->ndr_wires == ndr);
+  // The filter keeps exactly those nets, whatever their pin count.
+  o.only_ndr = true;
+  o.max_net_pins = 2;
+  auto only = build_detail(*sc, *tech, o);
+  CHECK(only->wires.size() == ndr && only->ndr_wires == ndr && only->skipped_big_nets == 0);
+  // A click near the edge of a wide wire hits it, and names the wire.
+  LayerSet layers;
+  layers.set_metals(tech->routes.stack());
+  layers[LayerSet::kPins].selectable = false;
+  layers[LayerSet::kIoPins].selectable = false;
+  PickContext ctx{sc.get(), only.get(), &layers, 1.0, 0.5};
+  std::size_t tried = 0, miss = 0;
+  for (const Instance& w : only->wires) {
+    if (w.x0 == w.x1 || ++tried > 100) continue;  // horizontal ones
+    const Dbu half = style::width_of(w.style) / 2;
+    const Point p{d.die().xlo + static_cast<Dbu>(0.5 * (w.x0 + w.x1)), d.die().ylo + static_cast<Dbu>(w.y0) + half};
+    const PickResult r = pick(ctx, p);
+    miss += r.kind != PickResult::Kind::Net || r.wire < 0 || only->wire_nets[static_cast<std::size_t>(r.wire)] != r.id;
+  }
+  CHECK(tried > 0 && miss == 0);
+  // The whole net of a wire: a star of wires reaching every pin.
+  const Id net = only->wire_nets.front();
+  std::vector<Instance> wires;
+  net_wires(*snap, *tech, net, *sc, wires);
+  for (Id p : snap->net_pins(net)) {
+    const Point q = snap->pin_location(p);
+    bool reached = false;
+    for (const Instance& w : wires)
+      reached |= (w.x0 == sc->fx(q.x) && w.y0 == sc->fy(q.y)) || (w.x1 == sc->fx(q.x) && w.y1 == sc->fy(q.y));
+    CHECK(reached);
+  }
 }
 
 void test_worker_latest_wins() {
@@ -508,6 +571,7 @@ int main() {
       {"scene_identical_across_threads", test_scene_identical_across_threads},
       {"detail_window", test_detail_window},
       {"pick", test_pick},
+      {"ndr_wires", test_ndr_wires},
       {"worker_latest_wins", test_worker_latest_wins},
       {"session_flow_nonblocking", test_session_flow_nonblocking},
       {"session_open_hdb", test_session_open_hdb},

@@ -41,7 +41,8 @@ std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOpti
   // Same GCell grid as the global router.
   const BinGrid g = GlobalRouter(router).gcell_grid(d);
   auto t = std::make_shared<TechInfo>();
-  t->wires_source = "Estimated: global router stub (star + L-shape), greedy layer assignment; layers from " + st.source;
+  t->wires_source = "Estimated from the pin locations (star + L-shapes, greedy layer assignment), not the global router's routes; "
+                    "widths from the net's routing rule or the layer default; layers from " + st.source;
   t->routes = EstimatedRouteModel(std::move(st), g);
   return t;
 }

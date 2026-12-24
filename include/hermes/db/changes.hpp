@@ -59,7 +59,7 @@ class DirtySet {
 ///  * `nets`:  nets whose pin set, weight, or any pin position changed. This
 ///             includes every net on a dirty cell or dirty pin (derived once
 ///             per flush, not on every move).
-///  * `net_data`: nets whose own record (Net: weight) changed, a subset of
+///  * `net_data`: nets whose own record (Net: weight, rule) changed, a subset of
 ///             `nets`. Readers that copy Net records (snapshots) use it;
 ///             added/removed nets come with `structure`.
 ///  * `pin_records` / `net_records`: some Pin / Net record changed without a

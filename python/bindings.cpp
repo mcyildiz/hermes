@@ -951,6 +951,15 @@ PYBIND11_MODULE(_hermes, m) {
                std::to_string(l.pitch) + ">";
       });
 
+  py::class_<RouteRule>(m, "RouteRule", "Non-default routing rule: width / spacing per routing layer (0 = default).")
+      .def(py::init([](std::string name, std::vector<Dbu> width, std::vector<Dbu> spacing) {
+             return RouteRule{std::move(name), std::move(width), std::move(spacing), false};
+           }),
+           py::arg("name"), py::arg("width") = std::vector<Dbu>{}, py::arg("spacing") = std::vector<Dbu>{})
+      .def_readwrite("name", &RouteRule::name)
+      .def_readwrite("width", &RouteRule::width)
+      .def_readwrite("spacing", &RouteRule::spacing);
+
   py::class_<Row>(m, "Row")
       .def_readonly("origin", &Row::origin)
       .def_readonly("site_width", &Row::site_width)
@@ -962,6 +971,7 @@ PYBIND11_MODULE(_hermes, m) {
 
   py::class_<Net>(m, "Net")
       .def_readonly("weight", &Net::weight)
+      .def_property_readonly("rule", [](const Net& n) { return opt(n.rule); })
       .def_readonly("removed", &Net::removed);
 
   py::class_<Pin>(m, "Pin")
@@ -1037,6 +1047,13 @@ PYBIND11_MODULE(_hermes, m) {
           [](const Design& d) { return std::vector<RoutingLayer>(d.routing_layers().begin(), d.routing_layers().end()); },
           [](Design& d, std::vector<RoutingLayer> v) { d.set_routing_layers(std::move(v)); },
           "Metal layers bottom to top (from a technology LEF).")
+      .def_property(
+          "route_rules",
+          [](const Design& d) { return std::vector<RouteRule>(d.route_rules().begin(), d.route_rules().end()); },
+          [](Design& d, std::vector<RouteRule> v) { d.set_route_rules(std::move(v)); },
+          "Non-default routing rules; Net.rule is an index into this list.")
+      .def("set_net_rule", [](Design& d, Id net, std::optional<Id> rule) { d.set_net_rule(net, rule.value_or(kInvalidId)); },
+           py::arg("net"), py::arg("rule"))
       .def("set_orient", &Design::set_orient, py::arg("cell"), py::arg("orient"))
       .def("set_pin_offset", &Design::set_pin_offset, py::arg("pin"), py::arg("offset"))
       .def("set_net_weight", &Design::set_net_weight, py::arg("net"), py::arg("weight"))

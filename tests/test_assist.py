@@ -24,7 +24,7 @@ def test_console_tools_and_commands():
     assert json.loads(c.call_tool("query_cell", name=cell))["name"] == cell
     with pytest.raises(RuntimeError):
         c.call_tool("query_cell", name="no_such_cell")
-    c.run("place iters=5")  # waits for the job
+    c.run("flow iters=5")  # waits for the job
     assert json.loads(c.summary())["last_flow"]["placement"]["iterations"] >= 0
 
 

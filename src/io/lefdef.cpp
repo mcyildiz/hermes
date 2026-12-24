@@ -65,6 +65,16 @@ void LefLibrary::add_routing_layer(LefLayer l) {
   routing_layers.push_back(std::move(l));
 }
 
+void LefLibrary::add_rule(LefRule r) {
+  for (LefRule& o : rules) {
+    if (o.name == r.name) {
+      o = std::move(r);
+      return;
+    }
+  }
+  rules.push_back(std::move(r));
+}
+
 LefSite& LefLibrary::add_site(LefSite s) {
   std::string key = s.name;
   return sites_.insert_or_assign(std::move(key), std::move(s)).first->second;
@@ -273,8 +283,9 @@ class LefParser {
         parse_macro();
       } else if (t == "LAYER") {
         parse_layer();
-      } else if (t == "VIA" || t == "VIARULE" ||
-                 t == "NONDEFAULTRULE") {
+      } else if (t == "NONDEFAULTRULE") {
+        parse_rule();
+      } else if (t == "VIA" || t == "VIARULE") {
         const std::string name(lx_.expect_any("name"));
         // A VIA/VIARULE header line may carry extra words (e.g. DEFAULT,
         // GENERATE); skip_block scans for `END <name>` regardless.
@@ -349,6 +360,46 @@ class LefParser {
       }
     }
     if (routing) lib_.add_routing_layer(std::move(l));
+  }
+
+  // NONDEFAULTRULE name ... END name. Keeps the width and spacing of each
+  // LAYER ... END block; vias, cuts and same-net spacings are skipped.
+  void parse_rule() {
+    LefRule r;
+    r.name = std::string(lx_.expect_any("rule name"));
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END");
+      if (t == "END") {
+        lx_.expect(r.name);
+        break;
+      }
+      if (t == "LAYER") {
+        LefRule::Layer l;
+        l.name = std::string(lx_.expect_any("layer name"));
+        for (;;) {
+          const std::string_view u = lx_.expect_any("END");
+          if (u == "END") {
+            lx_.expect(l.name);
+            break;
+          }
+          if (u == "WIDTH" || u == "SPACING") {
+            (u == "WIDTH" ? l.width : l.spacing) = lx_.number("value");
+            lx_.skip_statement();
+          } else if (u != ";") {
+            lx_.skip_statement();
+          }
+        }
+        r.layers.push_back(std::move(l));
+      } else if (t == "VIA") {
+        const std::string via(lx_.expect_any("via name"));
+        lx_.skip_block(via);
+      } else if (t == "SPACING") {
+        lx_.skip_block("SPACING");
+      } else if (t != ";") {
+        lx_.skip_statement();
+      }
+    }
+    lib_.add_rule(std::move(r));
   }
 
   void parse_site() {
@@ -510,6 +561,7 @@ struct NetRec {
   std::uint32_t first = 0, count = 0;  // global connection numbers
   const struct ConnRec* conns = nullptr;  // this net's connection records
   double weight = 1.0;
+  std::string_view rule;  // + NONDEFAULTRULE, empty = default
   bool mustjoin = false;
   std::size_t line = 0;
 };
@@ -559,9 +611,11 @@ class DefParser {
         parse_pins();
       } else if (t == "NETS") {
         parse_nets();
+      } else if (t == "NONDEFAULTRULES") {
+        parse_rules();
       } else if (t == "VIAS" || t == "SPECIALNETS" || t == "BLOCKAGES" ||
                  t == "REGIONS" || t == "GROUPS" || t == "FILLS" ||
-                 t == "NONDEFAULTRULES" || t == "SCANCHAINS" || t == "PINPROPERTIES" ||
+                 t == "SCANCHAINS" || t == "PINPROPERTIES" ||
                  t == "PROPERTYDEFINITIONS" || t == "STYLES" || t == "SLOTS" ||
                  t == "COMPONENTMASKSHIFT" || t == "BEGINEXT") {
         if (t == "BEGINEXT") {
@@ -924,6 +978,62 @@ class DefParser {
     io_pins_.insert_or_assign(std::move(name), std::move(io));
   }
 
+  // NONDEFAULTRULES n ; - name + LAYER l WIDTH w [SPACING s] ... ;
+  void parse_rules() {
+    section_count();
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END NONDEFAULTRULES");
+      if (t == "END") {
+        lx_.expect("NONDEFAULTRULES");
+        return;
+      }
+      if (t != "-") lx_.fail("expected '-' to start a rule, got '" + std::string(t) + "'");
+      DefRule r;
+      r.name = std::string(lx_.expect_any("rule name"));
+      for (std::string_view u = lx_.expect_any(";"); u != ";"; u = lx_.expect_any(";")) {
+        if (u == "LAYER") {
+          r.layers.push_back({std::string(lx_.expect_any("layer name")), 0, 0});
+        } else if ((u == "WIDTH" || u == "SPACING") && !r.layers.empty()) {
+          (u == "WIDTH" ? r.layers.back().width : r.layers.back().spacing) = to_dbu(lx_.number("value"));
+        } else if (u == "VIA" || u == "VIARULE") {
+          lx_.expect_any("via name");
+        }
+      }
+      def_rules_.push_back(std::move(r));
+    }
+  }
+
+  /// The design's rules: the LEF's, then the DEF's (a DEF rule replaces a
+  /// LEF rule of the same name). Fills rule_ids_ for the nets.
+  void build_rules() {
+    std::vector<RouteRule> rules;
+    auto layer_index = [&](const std::string& name) {
+      for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i)
+        if (lib_.routing_layers[i].name == name) return static_cast<int>(i);
+      return -1;  // cut layer, or not in the LEF
+    };
+    auto add = [&](const std::string& name, bool from_lef, const auto& layers, auto to_len) {
+      const auto [it, fresh] = rule_ids_.try_emplace(name, static_cast<Id>(rules.size()));
+      if (fresh) rules.emplace_back();
+      RouteRule r;
+      r.name = name;
+      r.from_lef = from_lef;
+      r.width.assign(lib_.routing_layers.size(), 0);
+      r.spacing.assign(lib_.routing_layers.size(), 0);
+      for (const auto& l : layers) {
+        const int i = layer_index(l.name);
+        if (i < 0) continue;
+        r.width[static_cast<std::size_t>(i)] = to_len(l.width);
+        r.spacing[static_cast<std::size_t>(i)] = to_len(l.spacing);
+      }
+      rules[static_cast<std::size_t>(it->second)] = std::move(r);
+    };
+    if (dbu_ > 0.0)
+      for (const LefRule& r : lib_.rules) add(r.name, true, r.layers, [&](double v) { return um(v); });
+    for (const DefRule& r : def_rules_) add(r.name, false, r.layers, [](Dbu v) { return v; });
+    if (!rules.empty()) design_.set_route_rules(std::move(rules));
+  }
+
   struct NetChunk {
     std::vector<NetRec> nets;
     std::vector<ConnRec> conns;
@@ -975,17 +1085,20 @@ class DefParser {
       const std::string_view t = lx.expect_any(";");
       if (t == ";") break;
       if (t == "+") {
-        // Net options and routed wiring: only + WEIGHT is kept.
-        if (lx.peek() == "WEIGHT") {
-          lx.next();
-          n.weight = lx.number("net weight");
-        }
-        for (std::string_view w = lx.expect_any(";"); w != ";"; w = lx.expect_any(";")) {
-          if (w == "+" && lx.peek() == "WEIGHT") {
+        // Net options and routed wiring: + WEIGHT and + NONDEFAULTRULE are kept.
+        auto option = [&] {
+          const std::string_view o = lx.peek();
+          if (o == "WEIGHT") {
             lx.next();
             n.weight = lx.number("net weight");
+          } else if (o == "NONDEFAULTRULE") {
+            lx.next();
+            n.rule = lx.expect_any("rule name");
           }
-        }
+        };
+        option();
+        for (std::string_view w = lx.expect_any(";"); w != ";"; w = lx.expect_any(";"))
+          if (w == "+") option();
         break;
       }
       if (t != "(") lx.fail("expected '(' in net '" + std::string(n.name) + "', got '" + std::string(t) + "'");
@@ -1148,6 +1261,18 @@ class DefParser {
     par::parallel_for(0, nn, 16384, [&](std::size_t lo, std::size_t hi) {
       for (std::size_t i = lo; i < hi; ++i) dnets[i] = Net{nets_[kept[i]].weight, false};
     });
+    build_rules();
+    for (std::size_t i = 0; i < nn; ++i) {
+      const NetRec& r = nets_[kept[i]];
+      if (r.rule.empty()) continue;
+      const auto it = rule_ids_.find(r.rule);
+      if (it == rule_ids_.end()) {
+        HERMES_DEF_WARN_AT("DEF-0009", r.line, "net '" + std::string(r.name) + "' uses unknown rule '" + std::string(r.rule) + "'; default widths are used");
+        continue;
+      }
+      dnets[i].rule = it->second;
+      ++rep_.num_ndr_nets;
+    }
     rep_.num_nets = nn;
 
     pt.lap("nets");
@@ -1391,6 +1516,16 @@ class DefParser {
   std::vector<std::string> row_sites_;
   std::vector<CompRec> comps_;
   std::vector<NetRec> nets_;
+  struct DefRule {
+    struct Layer {
+      std::string name;
+      Dbu width = 0, spacing = 0;
+    };
+    std::string name;
+    std::vector<Layer> layers;
+  };
+  std::vector<DefRule> def_rules_;
+  StringMap<Id> rule_ids_;  // rule name -> Design::route_rules() index
 };
 
 }  // namespace
@@ -1488,6 +1623,33 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     put_int(head, r.site_step);
     head += " 0 ;\n";
   }
+  if (const auto own = std::count_if(d.route_rules().begin(), d.route_rules().end(),
+                                     [](const RouteRule& r) { return !r.from_lef; })) {
+    head += "\nNONDEFAULTRULES ";
+    put_int(head, static_cast<long long>(own));
+    head += " ;\n";
+    for (const RouteRule& r : d.route_rules()) {
+      if (r.from_lef) continue;
+      head += "- ";
+      head += r.name;
+      const auto at = [](const std::vector<Dbu>& v, std::size_t i) { return i < v.size() ? v[i] : Dbu{0}; };
+      for (std::size_t i = 0; i < d.routing_layers().size(); ++i) {
+        const RoutingLayer& l = d.routing_layers()[i];
+        const Dbu w = at(r.width, i), s = at(r.spacing, i);
+        if (w <= 0 && s <= 0) continue;
+        head += "\n  + LAYER ";
+        head += l.name;
+        head += " WIDTH ";
+        put_int(head, w > 0 ? w : l.width);
+        if (s > 0) {
+          head += " SPACING ";
+          put_int(head, s);
+        }
+      }
+      head += " ;\n";
+    }
+    head += "END NONDEFAULTRULES\n";
+  }
   std::size_t live = 0;
   for (const Cell& c : d.cells()) live += !c.removed;
   head += "\nCOMPONENTS ";
@@ -1578,6 +1740,10 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
       if (net.weight != 1.0) {
         out += " + WEIGHT ";
         put_int(out, std::llround(net.weight));
+      }
+      if (net.rule != kInvalidId) {
+        out += " + NONDEFAULTRULE ";
+        out += d.route_rules()[static_cast<std::size_t>(net.rule)].name;
       }
       out += " ;\n";
     });

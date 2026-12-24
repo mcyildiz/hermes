@@ -1,6 +1,7 @@
 #include "gui/app/app.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <format>
@@ -24,6 +25,7 @@ const auto g_start = std::chrono::steady_clock::now();
 constexpr Color kBackground{0.059f, 0.067f, 0.082f, 1.0f};  // #0f1115
 constexpr Color kSelect{1.0f, 0.82f, 0.30f, 1.0f};         // amber
 constexpr Color kNetHi{0.22f, 0.90f, 1.0f, 1.0f};          // cyan
+constexpr std::size_t kDensityMinCells = 100000;  // fewer cells in view are drawn one by one
 constexpr Color kHover{1.0f, 1.0f, 1.0f, 0.55f};
 
 double pct(std::vector<double> v, double p) {
@@ -96,6 +98,21 @@ App::App() {
                   zoom_to({static_cast<Dbu>(x - w / 2), static_cast<Dbu>(y - h / 2), static_cast<Dbu>(x + w / 2),
                            static_cast<Dbu>(y + h / 2)});
                   return CommandResult{};
+                }});
+  commands.add({"click", "<x> <y>", "Click the design at x, y (um; DBU without units): selects what is there", false,
+                [this](CommandContext&, const std::vector<std::string>& a) {
+                  if (a.size() < 3 || !scene_) return CommandResult{false, "usage: click <x> <y> (needs a design)", {}};
+                  const double u = dbu_per_um() > 0 ? dbu_per_um() : 1.0;
+                  click({static_cast<Dbu>(std::llround(std::atof(a[1].c_str()) * u)),
+                         static_cast<Dbu>(std::llround(std::atof(a[2].c_str()) * u))});
+                  const std::string t = selection_text();
+                  return CommandResult{true, t.empty() ? "nothing there" : t, {}};
+                }});
+  commands.add({"ndr", "[on|off]", "Show only wires of nets with a non-default routing rule (at any zoom)", false,
+                [this](CommandContext&, const std::vector<std::string>& a) {
+                  ndr_only = a.size() > 1 ? a[1] != "off" : !ndr_only;
+                  view_changed_ = true;
+                  return CommandResult{true, {}, {}};
                 }});
   commands.add({"bench_frames", "<label> <n> [pan|zoom]", "Record frame times over n frames (benchmarks)", false,
                 [](CommandContext&, const std::vector<std::string>& a) {
@@ -362,6 +379,7 @@ void App::go_to(const Cam& c, bool animate, bool remember) {
     view_.scale = c.scale;
   }
   have_view_ = true;
+  view_changed_ = true;
   fit_pending_ = false;
 }
 
@@ -443,11 +461,27 @@ bool App::select_net(std::string_view name, bool zoom, std::string* why) {
   return true;
 }
 
-void App::clear_selection() { selection = {}; }
+void App::clear_selection() { select({}); }
 
 void App::select(Selection s, bool zoom) {
   selection = s;
+  clicked_wire.reset();
   if (zoom) zoom_to_selection();
+}
+
+Selection App::click_target(const PickResult& r) const {
+  // A wire selects its whole net: all its wires and pins are highlighted.
+  return {r.kind, r.id};
+}
+
+void App::click(Point p) {
+  if (!scene_) return;
+  const Detail* d = detail_wanted_ ? detail_.get() : nullptr;
+  const PickContext ctx{scene_.get(), d, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale)};
+  const PickResult r = pick(ctx, p);
+  select(click_target(r));
+  if (d && r.wire >= 0) clicked_wire = d->wires[static_cast<std::size_t>(r.wire)];
+  sel_version_ = ~std::uint64_t{0};  // the clicked segment may differ on the same net
 }
 
 void App::zoom_to_selection(bool animate) {
@@ -515,7 +549,7 @@ bool App::screenshot(const std::string& path, std::string* why) {
 
 bool App::view_settled() const {
   if (!session.has_design()) return !session.busy();
-  if (session.busy() || anim_active_) return false;
+  if (session.busy() || anim_active_ || view_changed_ || detail_pending_) return false;
   auto snap = session.snapshot();
   if (!scene_ || !snap || scene_->version != snap->version()) return false;
   if (!worker_->idle()) return false;
@@ -540,8 +574,8 @@ std::string App::stats() const {
                      scene_->num_std, scene_->num_macros, scene_->tiles_x, scene_->tiles_y, scene_->build_ms,
                      scene_->density_ms);
   if (detail_)
-    s += std::format("detail: {} pins, {} nets, {} wires, {} vias in {:.1f} ms{}\n", detail_->pins.size(), detail_->nets,
-                     detail_->wires.size(), detail_->vias.size(), detail_->build_ms,
+    s += std::format("detail: {} pins, {} nets, {} wires ({} NDR width), {} vias in {:.1f} ms{}\n", detail_->pins.size(),
+                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->vias.size(), detail_->build_ms,
                      detail_->truncated ? " (truncated)" : "");
   s += std::format("view: {:.4g} um/px, mode {}, {} cells in view\n", view_.world_per_px() / std::max(1e-12, dbu_per_um() > 0 ? dbu_per_um() : 1.0),
                    density_mode_ ? "density" : detail_wanted_ ? "cells+detail" : "cells", fstats.visible_cells);
@@ -598,8 +632,14 @@ std::string App::describe(const Selection& sel) const {
       const Cell& c = snap->cell(sel.id);
       return std::format("{} ({}{})", snap->cell_name(sel.id), c.is_macro ? "macro " : "", snap->cell_master(sel.id));
     }
-    case PickResult::Kind::Net:
-      return std::format("net {} ({} pins)", snap->net_name(sel.id), snap->net_pins(sel.id).size());
+    case PickResult::Kind::Net: {
+      const Id rule = snap->net(sel.id).rule;
+      const auto rules = snap->route_rules();
+      return std::format("net {} ({} pins{})", snap->net_name(sel.id), snap->net_pins(sel.id).size(),
+                         rule >= 0 && static_cast<std::size_t>(rule) < rules.size()
+                             ? ", rule " + rules[static_cast<std::size_t>(rule)].name
+                             : "");
+    }
     case PickResult::Kind::Pin: {
       const Pin& p = snap->pin(sel.id);
       return p.cell == kInvalidId ? std::format("I/O pin {}", snap->pin_name(sel.id))
@@ -640,6 +680,9 @@ void App::sync_design() {
   scene_.reset();
   detail_.reset();
   selection = hover = {};
+  clicked_wire.reset();
+  selected_wires.clear();
+  detail_pending_ = false;
   sel_built_ = {};
   back_.clear();
   anim_active_ = false;
@@ -694,21 +737,22 @@ void App::upload_detail() {
 void App::request_detail_if_needed() {
   detail_wanted_ = false;
   auto tech = session.tech();
-  if (!scene_ || !tech || density_mode_) return;
+  // NDR wires are few, so with the filter on they show at any zoom.
+  if (!scene_ || !tech || (density_mode_ && !ndr_only)) return;
   // Wires and vias only once cells are clearly visible (else they cover
   // everything); pins a bit later still.
   const double cell_h_px = scene_->avg_cell_h * view_.scale;
-  const bool close = cell_h_px >= 16.0 || fstats.visible_cells <= 4000;
-  const bool pins = layers.visible(LayerSet::kPins) && cell_h_px >= 10.0;
+  const bool close = ndr_only || cell_h_px >= 16.0 || fstats.visible_cells <= 4000;
+  const bool pins = !density_mode_ && layers.visible(LayerSet::kPins) && cell_h_px >= 10.0;
   const bool wires = close && layers.any_metal_visible();
   const bool vias = close && layers.visible(LayerSet::kVias);
   if (!pins && !wires && !vias) return;
-  if (fstats.visible_cells > 300000) return;  // wires would be a carpet; density/cells say more
+  if (fstats.visible_cells > 300000 && !ndr_only) return;  // wires would be a carpet; density/cells say more
   detail_wanted_ = true;
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
   const Rect vis{static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
                  static_cast<Dbu>(view_.cy + hh)};
-  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0);
+  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0);
   auto covers = [&](const Rect& w) {
     return w.xlo <= vis.xlo && w.ylo <= vis.ylo && w.xhi >= vis.xhi && w.yhi >= vis.yhi;
   };
@@ -725,6 +769,7 @@ void App::request_detail_if_needed() {
   o.pins = pins;
   o.wires = wires;
   o.vias = vias;
+  o.only_ndr = ndr_only;
   pending_detail_ = o;
   detail_pending_ = true;
   detail_layers_key_ = key;
@@ -737,8 +782,11 @@ void App::update_selection_geometry() {
   auto tech = session.tech();
   if (!snap || !tech) return;
   if (sel_built_ == selection && sel_version_ == snap->version()) return;
+  // A new version may have moved the clicked segment (the net stays selected).
+  if (sel_version_ != ~std::uint64_t{0}) clicked_wire.reset();
   sel_built_ = selection;
   sel_version_ = snap->version();
+  selected_wires.clear();
   std::vector<Instance> rects, wires, marks;
   const std::uint32_t rs = style::make(LayerSet::kStdCells);
   auto add_cell = [&](Id c) {
@@ -750,7 +798,6 @@ void App::update_selection_geometry() {
     marks.push_back({scene_->fx(q.x), scene_->fy(q.y), 3.0f, 0, style::make(LayerSet::kPins, style::kMarker)});
   };
   auto add_net = [&](Id n) {
-    if (snap->net_pins(n).size() > 5000) return;  // huge nets: pins only
     net_wires(*snap, *tech, n, *scene_, wires);
   };
   if (selection.kind == PickResult::Kind::Cell && static_cast<std::size_t>(selection.id) < snap->num_cells()) {
@@ -759,16 +806,30 @@ void App::update_selection_geometry() {
     for (Id p : snap->cell_pins(selection.id)) {
       add_pin(p);
       const Id n = snap->pin(p).net;
-      if (n != kInvalidId && nets++ < 200) add_net(n);
+      // Huge nets (clocks) would hide the cell's other nets.
+      if (n != kInvalidId && snap->net_pins(n).size() <= 5000 && nets++ < 200) add_net(n);
     }
   } else if (selection.kind == PickResult::Kind::Net && static_cast<std::size_t>(selection.id) < snap->num_nets()) {
     add_net(selection.id);
+    std::array<LayerWires, LayerSet::kMaxLayers> per{};
+    for (const Instance& w : wires) {
+      LayerWires& l = per[static_cast<std::size_t>(style::layer_of(w.style))];
+      ++l.count;
+      l.length += std::abs(static_cast<double>(w.x1) - w.x0) + std::abs(static_cast<double>(w.y1) - w.y0);
+      l.width = style::width_of(w.style);
+      l.ndr = style::is_ndr(w.style);
+    }
+    for (int i = 0; i < LayerSet::kMaxLayers; ++i)
+      if (per[static_cast<std::size_t>(i)].count) {
+        per[static_cast<std::size_t>(i)].layer = i;
+        selected_wires.push_back(per[static_cast<std::size_t>(i)]);
+      }
+    if (clicked_wire) wires.push_back(*clicked_wire);  // last: drawn in the selection color
     for (Id p : snap->net_pins(selection.id)) add_pin(p);
   } else if (selection.kind == PickResult::Kind::Pin && static_cast<std::size_t>(selection.id) < snap->num_pins()) {
     add_pin(selection.id);
     if (snap->pin(selection.id).net != kInvalidId) add_net(snap->pin(selection.id).net);
   }
-  for (Instance& w : wires) w.style = style::make(LayerSet::kStdCells);  // drawn with override color
   renderer_->upload(BufferId::SelRects, rects);
   renderer_->upload(BufferId::SelWires, wires);
   renderer_->upload(BufferId::SelMarkers, marks);
@@ -814,7 +875,6 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
   // Level of detail.
   fstats.visible_cells = 0;
   if (scene_) {
-    density_mode_ = scene_->num_std > 0 && scene_->avg_cell_h * view_.scale < 2.5;
     const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
     int ix0, iy0, ix1, iy1;
     scene_->tiles_for({static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
@@ -824,8 +884,12 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
       const auto [b, e] = scene_->tile_row_range(iy, ix0, ix1);
       fstats.visible_cells += e - b;
     }
+    // The density image is for views with more cells than pixels to show
+    // them; fewer cells are always drawn one by one, however small.
+    density_mode_ = scene_->avg_cell_h * view_.scale < 2.5 && fstats.visible_cells > kDensityMinCells;
   }
   request_detail_if_needed();
+  view_changed_ = false;
   if (auto d = worker_->detail(); d && d != detail_) {
     detail_ = d;
     detail_pending_ = false;
@@ -908,6 +972,8 @@ void App::render() {
       s.alpha = static_cast<float>(std::clamp((row_px - 5) / 10, 0.0, 1.0));
       r.draw_segments(BufferId::Rows, 0, r.size(BufferId::Rows), s);
     }
+    // With the NDR filter on, cells and macros step back behind the wires.
+    const float back = ndr_only ? 0.35f : 1.0f;
     // Std cells: density image when cells are below ~2 px, else rectangles of the tiles in view.
     std::size_t drawn = 0;
     if (density_mode_) {
@@ -916,16 +982,20 @@ void App::render() {
         is.mono = true;
         is.color = layers[LayerSet::kStdCells].color;
         is.vmin = 0;
-        is.vmax = std::max(1.0f, scene_->density.vmax);
-        is.alpha = 0.95f;
-        is.linear = false;
+        // Full color = bin full of cells. Not the image's maximum: one spot
+        // where cells pile up would fade all the others.
+        is.vmax = 1.0f;
+        is.alpha = 0.95f * back;
+        // Bins smaller than a pixel: crisp sampling would skip some.
+        is.linear = scene_->die.width() * view_.scale < scene_->density.w;
         r.draw_image(ImageId::Density, is);
       }
     } else {
       DrawStyle s = st;
       s.fill_alpha = cell_w_px > 8 ? 0.42f : 0.8f;
+      s.alpha = back;
       s.border_px = cell_w_px > 8 ? 1.0f : 0.0f;
-      s.min_px = 1.0f;
+      s.min_px = fstats.visible_cells <= 4000 ? 3.0f : 1.0f;
       const double hw = view_.fb_w * 0.5 / view_.scale + scene_->max_cell_w;
       const double hh = view_.fb_h * 0.5 / view_.scale + scene_->max_cell_h;
       int ix0, iy0, ix1, iy1;
@@ -942,6 +1012,7 @@ void App::render() {
     {
       DrawStyle s = st;
       s.fill_alpha = 0.28f;
+      s.alpha = back;
       s.border_px = 1.5f;
       s.min_px = 2.0f;
       r.draw_rects(BufferId::Macros, 0, r.size(BufferId::Macros), s);
@@ -984,14 +1055,16 @@ void App::render() {
       DrawStyle s = st;
       s.visible_mask = 0xffffffffu;
       s.override_color = true;
-      const float lw = 2.0f * std::max(1.0f, ui_scale * 0.75f);
+      s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
+      const std::size_t nw = r.size(BufferId::SelWires);
       s.color = kBackground;  // dark casing for contrast over busy areas
-      s.line_px = lw + 2.0f;
-      r.draw_segments(BufferId::SelWires, 0, r.size(BufferId::SelWires), s);
+      s.grow_px = 2.0f;
+      r.draw_segments(BufferId::SelWires, 0, nw, s);
       s.color = kNetHi;
-      s.line_px = lw;
-      r.draw_segments(BufferId::SelWires, 0, r.size(BufferId::SelWires), s);
+      s.grow_px = 0.0f;
+      r.draw_segments(BufferId::SelWires, 0, nw, s);
       s.color = kSelect;
+      if (clicked_wire && nw) r.draw_segments(BufferId::SelWires, nw - 1, 1, s);
       s.outline_only = true;
       s.border_px = 2.0f;
       s.grow_px = 2.0f;
@@ -1155,10 +1228,8 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
         const Point a = screen_to_world(down_x_, down_y_), b = screen_to_world(x, y);
         go_to(fit_cam({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}), true, true);
       }
-    } else if (!panning_ && scene_) {
-      PickContext ctx{scene_.get(), detail_wanted_ ? detail_.get() : nullptr, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale)};
-      const PickResult r = pick(ctx, screen_to_world(x, y));
-      selection = {r.kind, r.id};
+    } else if (!panning_) {
+      click(screen_to_world(x, y));
     }
     panning_ = box_zoom_ = false;
   }

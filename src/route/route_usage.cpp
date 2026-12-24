@@ -38,7 +38,7 @@ std::uint64_t RouteUsage3D::total_vias() const {
   return s;
 }
 
-LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
+static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) {
   LayerStack st;
   const Dbu p0 = default_pitch(d);
   if (!d.routing_layers().empty()) {
@@ -50,7 +50,7 @@ LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
       const RoutingLayer& l = layers[static_cast<std::size_t>(i)];
       Dbu pitch = l.pitch > 0 ? l.pitch : l.width + l.spacing;
       if (pitch <= 0) pitch = p0;
-      st.layers.push_back({l.name, l.dir, pitch, i >= first});
+      st.layers.push_back({l.name, l.dir, pitch, i >= first, l.width});
     }
     return st;
   }
@@ -65,7 +65,7 @@ LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
       Dbu pitch = static_cast<Dbu>(std::llround(at(rg.min_wire_width) + at(rg.min_wire_spacing)));
       if (pitch <= 0) pitch = p0;
       st.layers.push_back({"M" + std::to_string(l + 1), h >= v ? LayerDir::Horizontal : LayerDir::Vertical,
-                           pitch, h > 0.0 || v > 0.0});
+                           pitch, h > 0.0 || v > 0.0, static_cast<Dbu>(std::llround(at(rg.min_wire_width)))});
     }
     return st;
   }
@@ -75,6 +75,18 @@ LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
   for (int i = 0; i < 6; ++i) {
     st.layers.push_back({"M" + std::to_string(i + 1), i % 2 == 0 ? LayerDir::Horizontal : LayerDir::Vertical,
                          p0 * mult[i], i >= o.first_routing_layer});
+  }
+  return st;
+}
+
+LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
+  LayerStack st = base_layer_stack(d, o);
+  for (LayerInfo& l : st.layers)
+    if (l.width <= 0) l.width = std::max<Dbu>(1, l.pitch / 2);
+  for (const RouteRule& r : d.route_rules()) {
+    auto& w = st.rule_width.emplace_back();
+    for (std::size_t l = 0; l < st.layers.size(); ++l)
+      w.push_back(l < r.width.size() && r.width[l] > 0 ? r.width[l] : st.layers[l].width);
   }
   return st;
 }

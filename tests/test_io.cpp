@@ -497,6 +497,69 @@ void test_def_keeps_locations_and_writes() {
   CHECK(e.rows().size() == d.rows().size() && e.rows()[0].num_sites == d.rows()[0].num_sites);
 }
 
+// Non-default rules: LEF and DEF definitions, per-net use, DEF and .hdb
+// round trips.
+void test_route_rules() {
+  io::LefLibrary lib;
+  io::read_lef(kData + "/sample.lef", lib);
+  io::read_lef_string(
+      "NONDEFAULTRULE LEFWIDE\n  HARDSPACING ;\n"
+      "  LAYER metal2\n    WIDTH 0.3 ;\n    SPACING 0.25 ;\n  END metal2\n"
+      "  VIA v12w\n    LAYER metal1 ;\n      RECT 0 0 1 1 ;\n  END v12w\n"
+      "  SPACING\n    SAMENET metal1 metal1 0.1 ;\n  END SPACING\nEND LEFWIDE\n"
+      "NONDEFAULTRULE BOTH\n  LAYER metal1\n    WIDTH 0.5 ;\n  END metal1\nEND BOTH\n",
+      lib);
+  CHECK(lib.rules.size() == 2);
+  const std::string def =
+      "VERSION 5.8 ;\nDESIGN w ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 10000 10000 ) ;\n"
+      "NONDEFAULTRULES 2 ;\n- DWDS\n  + HARDSPACING\n  + LAYER metal1 WIDTH 200\n    SPACING 210\n"
+      "  + LAYER metal2 WIDTH 240\n  + VIA v12w\n ;\n- BOTH + LAYER metal1 WIDTH 400 ;\nEND NONDEFAULTRULES\n"
+      "COMPONENTS 2 ;\n- u1 INV + PLACED ( 0 0 ) N ;\n- u2 INV + PLACED ( 5000 4000 ) N ;\nEND COMPONENTS\n"
+      "NETS 5 ;\n- a ( u1 A ) ( u2 A ) + NONDEFAULTRULE DWDS + WEIGHT 3 ;\n"
+      "- b ( u1 Y ) + ROUTED metal1 ( 0 0 ) ( 10 0 ) + NONDEFAULTRULE LEFWIDE ;\n"
+      "- c ( u2 Y ) ;\n- d ( u1 X ) + USE CLOCK + NONDEFAULTRULE BOTH ;\n"
+      "- e ( u2 X ) + NONDEFAULTRULE NOSUCH ;\nEND NETS\nEND DESIGN\n";
+  io::DefReadReport rep;
+  Design d = io::read_def_string(def, lib, &rep);
+  auto rule_of = [](const Design& x, const char* net) {
+    const Id r = x.net(x.find_net(net)).rule;
+    return r == kInvalidId ? std::string() : x.route_rules()[static_cast<std::size_t>(r)].name;
+  };
+  auto check = [&](const Design& x) {
+    CHECK(x.route_rules().size() == 3);
+    CHECK(rule_of(x, "a") == "DWDS" && rule_of(x, "b") == "LEFWIDE" && rule_of(x, "c").empty());
+    CHECK(rule_of(x, "d") == "BOTH" && rule_of(x, "e").empty());
+    CHECK(x.net(x.find_net("a")).weight == 3.0);
+    for (const RouteRule& r : x.route_rules()) {
+      if (r.name == "DWDS") CHECK((r.width == std::vector<Dbu>{200, 240} && r.spacing == std::vector<Dbu>{210, 0} && !r.from_lef));
+      if (r.name == "LEFWIDE") CHECK((r.width == std::vector<Dbu>{0, 300} && r.spacing == std::vector<Dbu>{0, 250} && r.from_lef));
+      if (r.name == "BOTH") CHECK((r.width == std::vector<Dbu>{400, 0} && !r.from_lef));  // the DEF's definition wins
+    }
+  };
+  check(d);
+  CHECK(rep.num_ndr_nets == 3);
+  bool warned = false;
+  for (const auto& w : rep.warnings) warned |= has(w, "unknown rule 'NOSUCH'");
+  CHECK(warned);
+  const std::string base = (fs::temp_directory_path() / "hermes_route_rules").string();
+  io::write_def(d, base + ".def");
+  check(io::read_def(base + ".def", lib));
+  io::save_design(d, base + ".hdb");
+  check(io::load_design(base + ".hdb"));
+  check(Design(d));
+  fs::remove(base + ".def");
+  fs::remove(base + ".hdb");
+  // Editing: undo and bad ids.
+  const Id a = d.find_net("a");
+  {
+    Transaction t(d);
+    d.set_net_rule(a, kInvalidId);
+    CHECK(rule_of(d, "a").empty());
+  }
+  CHECK(rule_of(d, "a") == "DWDS");
+  CHECK(!throws<std::out_of_range>([&] { d.set_net_rule(a, 7); }).empty());
+}
+
 void test_def_weight_and_warnings() {
   io::LefLibrary lib;
   io::read_lef(kData + "/sample.lef", lib);
@@ -745,6 +808,7 @@ int main() {
       {"bookshelf_roundtrip_and_parallel", test_bookshelf_roundtrip_and_parallel},
       {"def_keeps_locations_and_writes", test_def_keeps_locations_and_writes},
       {"def_weight_and_warnings", test_def_weight_and_warnings},
+      {"route_rules", test_route_rules},
       {"def_parallel_matches_serial", test_def_parallel_matches_serial},
       {"directory_detection", test_directory_detection},
       {"manifest", test_manifest},

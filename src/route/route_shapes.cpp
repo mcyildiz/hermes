@@ -19,7 +19,7 @@ EstimatedRouteModel::EstimatedRouteModel(LayerStack stack, BinGrid grid)
 // Must match build_route_usage() (src/route/route_usage.cpp): same source
 // pin, same L orientation, same tiers, same clamping.
 std::size_t EstimatedRouteModel::route_net(std::span<const Point> pins, std::vector<WireSegment>& out,
-                                           std::vector<ViaShape>* vias) const {
+                                           std::vector<ViaShape>* vias, Id rule) const {
   if (pins.size() < 2 || hl_.empty()) return 0;
   const Rect& reg = grid_.region();
   auto clamp = [&](Point p) { return Point{std::clamp(p.x, reg.xlo, reg.xhi), std::clamp(p.y, reg.ylo, reg.yhi)}; };
@@ -38,12 +38,12 @@ std::size_t EstimatedRouteModel::route_net(std::span<const Point> pins, std::vec
     int lh = -1, lv = -1;
     if (a.x != b.x) {
       lh = hl_[static_cast<std::size_t>(std::min<int>(tier(std::abs(bx - ax)), static_cast<int>(hl_.size()) - 1))];
-      out.push_back({a, {b.x, a.y}, lh});
+      out.push_back({a, {b.x, a.y}, lh, static_cast<std::int32_t>(stack_.wire_width(lh, rule))});
       ++n;
     }
     if (a.y != b.y) {
       lv = vl_[static_cast<std::size_t>(std::min<int>(tier(std::abs(by - ay)), static_cast<int>(vl_.size()) - 1))];
-      out.push_back({{b.x, a.y}, b, lv});
+      out.push_back({{b.x, a.y}, b, lv, static_cast<std::int32_t>(stack_.wire_width(lv, rule))});
       ++n;
     }
     if (lh < 0 && lv < 0) continue;

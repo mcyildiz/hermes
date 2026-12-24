@@ -35,6 +35,7 @@ struct LayerInfo {
   LayerDir dir = LayerDir::Horizontal;
   Dbu pitch = 0;          ///< Track pitch used for capacity (DBU).
   bool routable = true;   ///< false: pin access only (no global-route demand).
+  Dbu width = 0;          ///< Default wire width (> 0; half the pitch when the input gives none).
 };
 
 /// Metal layers bottom to top, and where they came from.
@@ -43,7 +44,17 @@ struct LayerStack {
   /// "lef" (technology LEF), "route file" (Bookshelf .route) or
   /// "default (assumed)" when the input has no layer data.
   std::string source;
+  /// Wire widths of the design's non-default rules: [rule][layer], every
+  /// entry > 0 (the layer's default where the rule gives none).
+  std::vector<std::vector<Dbu>> rule_width;
   int num_layers() const { return static_cast<int>(layers.size()); }
+  /// Width of a wire on `layer` of a net with routing rule `rule` (Net::rule).
+  Dbu wire_width(int layer, Id rule = kInvalidId) const {
+    const auto l = static_cast<std::size_t>(layer);
+    return rule >= 0 && static_cast<std::size_t>(rule) < rule_width.size()
+               ? rule_width[static_cast<std::size_t>(rule)][l]
+               : layers[l].width;
+  }
 };
 
 struct RouteUsageOptions {

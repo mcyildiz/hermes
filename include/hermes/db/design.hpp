@@ -55,6 +55,9 @@ struct Net {
   double weight = 1.0;      ///< Input weight (e.g. DEF NETS + WEIGHT). Engines
                             ///< keep their own working weights (PlacerState).
   bool removed = false;     ///< Tombstone.
+  /// Non-default routing rule (index into Design::route_rules()), or
+  /// kInvalidId for the layers' default widths. Input data, like weight.
+  Id rule = kInvalidId;
 };
 
 class Design;
@@ -149,6 +152,10 @@ class Design {
   /// Routing layers bottom to top (from a technology LEF; may be empty).
   void set_routing_layers(std::vector<RoutingLayer> layers);
   std::span<const RoutingLayer> routing_layers() const { return routing_layers_; }
+  /// Non-default routing rules of the input; nets refer to them by index
+  /// (Net::rule).
+  void set_route_rules(std::vector<RouteRule> rules);
+  std::span<const RouteRule> route_rules() const { return route_rules_; }
 
   // --- Netlist construction / editing --------------------------------------
   /// Cell and net names must be unique among live objects of their kind;
@@ -216,6 +223,8 @@ class Design {
   }
   void set_pin_offset(Id pin, Point offset);
   void set_net_weight(Id net, double weight);
+  /// Gives a net a non-default rule (kInvalidId = back to the default).
+  void set_net_rule(Id net, Id rule);
 
   /// Library cell (LEF MACRO) a cell instantiates, "" if none (e.g. Bookshelf
   /// nodes). Cold data in a side table; writers (DEF) and timing use it.
@@ -307,6 +316,7 @@ class Design {
     kMove, kResize, kFixed, kOrient, kPlaced,  // cell attribute (a, b = old values)
     kPinOffset,                       // pin (a, b = old offset)
     kNetWeight,                       // net (a = bit pattern of old weight)
+    kNetRule,                         // net (a = old rule)
     kAddCell, kAddNet, kAddPin,       // undo pops the object
     kConnect,                         // pin, aux = net; undo detaches (last in net list)
     kDisconnect,                      // pin, aux = net, a = position in net list
@@ -368,6 +378,7 @@ class Design {
   NameTable site_names_;
   RouteGrid route_grid_;
   std::vector<RoutingLayer> routing_layers_;
+  std::vector<RouteRule> route_rules_;
   NameTable master_names_;
   std::vector<Id> cell_master_;     ///< cell id -> master_names_ id (may be short)
 

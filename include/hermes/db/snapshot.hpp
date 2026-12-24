@@ -68,10 +68,11 @@ class DesignSnapshot {
   const Rect& die() const { return die_; }
   Dbu row_height() const { return row_height_; }
   double dbu_per_micron() const { return dbu_per_micron_; }
-  /// Placement rows and routing layers, as of the last structural change
+  /// Placement rows, routing layers and non-default rules, as of the last structural change
   /// (readers set them once at load).
   std::span<const Row> rows() const { return topo_->rows; }
   std::span<const RoutingLayer> routing_layers() const { return topo_->routing_layers; }
+  std::span<const RouteRule> route_rules() const { return topo_->route_rules; }
 
   std::size_t num_cells() const { return cells_.size(); }
   std::size_t num_nets() const { return nets_.size(); }
@@ -131,6 +132,7 @@ class DesignSnapshot {
     std::vector<Id> cell_master;
     std::vector<Row> rows;
     std::vector<RoutingLayer> routing_layers;
+    std::vector<RouteRule> route_rules;
   };
 
   std::uint64_t version_ = 0;

@@ -88,6 +88,12 @@ class App final : public ViewApi {
   /// Console input, buttons, drops: view commands (and cancel) run at once;
   /// a step that needs the design waits behind the running job (queued).
   void run_command(const std::string& line, bool echo = true);
+  /// A line typed in the terminal hermes was started from: the same as
+  /// console input, with the results also printed there.
+  void run_terminal_command(const std::string& line);
+  /// Copy commands and their results to stdout (a terminal reads commands).
+  void set_terminal(bool on) { terminal_ = on; }
+  bool terminal_prompt = false;    ///< A prompt waits on the terminal's current line.
   void add_script(const std::vector<std::string>& lines);
   bool script_running() const { return !script_.idle(); }
   std::size_t queued_commands() const { return script_.pending(); }
@@ -113,6 +119,7 @@ class App final : public ViewApi {
   bool heat_auto_range = true;
   bool show_layers = true, show_inspector = true, show_console = false, show_stats = false;
   std::string console_input;
+  bool console_typing = false;    ///< The console's input line has the keyboard.
   std::vector<std::string> history;
   struct ConsoleLine {
     std::string text;
@@ -235,6 +242,11 @@ class App final : public ViewApi {
   std::string screenshot_path_;
   void execute(const std::string& line, bool echo);
   void show_result(const std::string& line, const CommandResult& r, bool echo);
+  /// A console line that also goes to the terminal, if one reads commands.
+  void say(const std::string& text, int kind);
+  void print_terminal(const std::string& text);
+  bool terminal_ = false;
+  bool typed_in_terminal_ = false;  ///< The next command is on the terminal already.
   ScriptRunner script_;
   bool exit_after_script_ = false;
   int exit_code_ = 0;

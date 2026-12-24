@@ -7,14 +7,18 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include "gui/app/app.hpp"
 #include "gui/app/platform_input.hpp"
+#include "gui/scene/line_reader.hpp"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -59,8 +63,28 @@ void handle_input(App& app, float sc) {
   }
   if (ImGui::IsMouseReleased(0)) app.on_mouse_button(0, false, mx, my, mods);
   if (ImGui::IsMouseReleased(1)) app.on_mouse_button(1, false, mx, my, mods);
+  // The console key and Esc work wherever the focus is, except while another
+  // text field or a popup has the keyboard. Esc closes the console first; the
+  // next one clears the selection.
+  static bool popup_before = false;  // ImGui has already closed a popup on Esc by now.
+  const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+  const bool elsewhere = popup || popup_before || (io.WantTextInput && !app.console_typing);
+  popup_before = popup;
+  bool esc = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (!elsewhere) {
+    const bool tilde = app.console_typing && io.KeyShift;  // "open ~/designs"
+    const bool toggle = ImGui::IsKeyPressed(ImGuiKey_GraveAccent, false) && !tilde;
+    if (app.show_console && (esc || toggle)) {
+      app.show_console = false;
+      ImGui::SetWindowFocus(nullptr);  // Give the keys back to the canvas.
+      esc = false;
+    } else if (toggle) {
+      app.on_key(ImGuiKey_GraveAccent, mods);
+    }
+  }
   if (!io.WantCaptureKeyboard) {
-    static const ImGuiKey keys[] = {ImGuiKey_F,     ImGuiKey_Escape,     ImGuiKey_GraveAccent, ImGuiKey_L,
+    if (esc) app.on_key(ImGuiKey_Escape, mods);
+    static const ImGuiKey keys[] = {ImGuiKey_F,     ImGuiKey_L,
                                     ImGuiKey_I,     ImGuiKey_A,     ImGuiKey_Z,          ImGuiKey_Equal,       ImGuiKey_KeypadAdd,
                                     ImGuiKey_Minus, ImGuiKey_KeypadSubtract, ImGuiKey_LeftArrow, ImGuiKey_RightArrow,
                                     ImGuiKey_UpArrow, ImGuiKey_DownArrow,
@@ -68,10 +92,48 @@ void handle_input(App& app, float sc) {
                                     ImGuiKey_Backspace, ImGuiKey_0, ImGuiKey_Keypad0};
     for (ImGuiKey k : keys)
       if (ImGui::IsKeyPressed(k)) app.on_key(k, mods);
-  } else if (ImGui::IsKeyPressed(ImGuiKey_Escape) && app.show_console) {
-    app.show_console = false;
   }
 }
+
+/// Commands typed in the terminal hermes was started from. A thread waits for
+/// the input; the UI thread only picks up finished lines, once per frame.
+class Terminal {
+ public:
+  explicit Terminal(App& app) : app_(app), in_(STDIN_FILENO, [] { glfwPostEmptyEvent(); }) {
+    app_.set_terminal(true);
+    std::puts("Commands work here and in the window's console (`). 'help' lists them, 'quit' closes hermes.");
+  }
+  ~Terminal() { app_.set_terminal(false); }
+
+  void frame() {
+    if (closed_) return;
+    const bool ended = in_.ended();  // Before take(): no line is lost.
+    for (const std::string& line : in_.take()) {
+      app_.terminal_prompt = false;
+      app_.run_terminal_command(line);
+    }
+    if (ended) {
+      closed_ = true;
+      std::puts("\nend of terminal input; the window stays open (use its console)");
+      app_.set_terminal(false);
+      return;
+    }
+    // Prompt when a command would start right away. Typing while a job runs
+    // works too (steps are queued).
+    if (app_.session.busy() || app_.script_running()) {
+      app_.terminal_prompt = false;
+    } else if (!app_.terminal_prompt && !app_.wants_quit() && in_.foreground()) {
+      std::printf("hermes> ");
+      app_.terminal_prompt = true;
+    }
+    std::fflush(stdout);
+  }
+
+ private:
+  App& app_;
+  LineReader in_;
+  bool closed_ = false;
+};
 
 void load_fonts(App& app, float scale) {
   ImGuiIO& io = ImGui::GetIO();
@@ -191,6 +253,10 @@ int run_gui(const GuiLaunch& L) {
     app.add_script(script);
     app.set_exit_after_script(exit_after);
 
+    // Not with --exit (scripts, benchmarks): stdin may belong to the caller.
+    std::optional<Terminal> terminal;
+    if (!exit_after && isatty(STDIN_FILENO)) terminal.emplace(app);
+
     bool first = true;
     while (!glfwWindowShouldClose(win) && !app.wants_quit()) {
       if (first || !vsync || bench || app.animating())
@@ -210,6 +276,7 @@ int run_gui(const GuiLaunch& L) {
       app.render();
       ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
       app.after_frame();
+      if (terminal) terminal->frame();
       glfwSwapBuffers(win);
       if (first) {
         app.ttff_ms = app.now_ms();
@@ -223,6 +290,7 @@ int run_gui(const GuiLaunch& L) {
         last_title = title;
       }
     }
+    terminal.reset();
     app.session.cancel();
     app.session.wait();
     ret = app.exit_code();

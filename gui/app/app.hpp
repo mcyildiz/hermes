@@ -139,6 +139,11 @@ class App final : public ViewApi {
   bool show_layers = true, show_inspector = true, show_console = false, show_stats = false;
   std::string console_input;
   bool console_typing = false;    ///< The console's input line has the keyboard.
+  // Keyboard focus follows the mouse (follow_mouse() in launch.cpp).
+  int text_focus_frame = -100;    ///< Last frame a text field asked for the keyboard (it gets it 1-2 frames later).
+  bool canvas_waits = false;      ///< The mouse went to the canvas while a field held unfinished text.
+  bool focus_console = false;     ///< The mouse entered the console / the chat: put the cursor in its input line.
+  bool focus_chat = false;
   std::vector<std::string> history;
   struct ConsoleLine {
     std::string text;

@@ -77,6 +77,12 @@ void test_layer_defaults() {
   CHECK(l.num_metals() >= 2);
   CHECK(!l.visible(LayerSet::kRows) && !l.visible(LayerSet::kVias) && !l.any_metal_visible());
   CHECK(l.visible(LayerSet::kStdCells) && l.visible(LayerSet::kMacros) && l.visible(LayerSet::kDie));
+  // Wires are on, so a layer turned on shows them; the switch leaves layers alone.
+  CHECK(l.wires_on() && l.find("wires") == LayerSet::kWires);
+  l.show_metals(true);
+  l[LayerSet::kWires].visible = false;
+  CHECK(!l.wires_on() && l.any_metal_visible());
+  l.show_metals(false);
   // The same layers in the next design keep what the user turned on.
   l[LayerSet::kFirstMetal + 1].visible = true;
   l.set_metals(make_tech_info(small(500))->stack);

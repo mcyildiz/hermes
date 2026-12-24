@@ -109,6 +109,7 @@ class App final : public ViewApi {
   Selection selection, hover;
   /// Show only wires of nets with a non-default routing rule, at any zoom.
   bool ndr_only = false;
+  void set_ndr_only(bool on);
   /// Wire segment the current net was selected by (style carries layer and
   /// width); empty when it was selected otherwise.
   std::optional<Instance> clicked_wire;
@@ -236,6 +237,7 @@ class App final : public ViewApi {
   bool density_mode_ = false, detail_wanted_ = false;
   Rect detail_window_;
   DetailOptions pending_detail_;
+  std::uint64_t pending_detail_version_ = 0;
   bool detail_pending_ = false;
   bool view_changed_ = false;     ///< Camera or filter moved; update() has not seen it yet.
   std::uint64_t detail_layers_key_ = 0;
@@ -243,6 +245,7 @@ class App final : public ViewApi {
   // Selection geometry.
   Selection sel_built_;
   std::uint64_t sel_version_ = 0;
+  std::shared_ptr<const RouteShapes> sel_routes_;
   // Interaction.
   bool left_down_ = false, panning_ = false, box_zoom_ = false;
   bool right_down_ = false, right_box_ = false;

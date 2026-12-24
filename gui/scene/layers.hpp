@@ -5,7 +5,8 @@
 // Fixed layers come first (die, rows, cells, macros, pins, ...), then one
 // layer per routing (metal) layer of the design's stack, then vias and the
 // GCell grid. Each layer has a color, a visible flag and a selectable flag;
-// picking ignores layers that are hidden or not selectable.
+// picking ignores layers that are hidden or not selectable. Rows, routing
+// layers, vias and the grid start hidden.
 
 #include <array>
 #include <cstdint>
@@ -42,7 +43,8 @@ class LayerSet {
                        kPins = 6, kVias = 7, kGcellGrid = 8, kFirstMetal = 9;
 
   LayerSet();
-  /// Rebuilds the metal layers from a layer stack (keeps fixed layers' state).
+  /// Rebuilds the metal layers from a layer stack. New ones start hidden;
+  /// a layer that was there before keeps its state.
   void set_metals(const LayerStack& stack);
 
   int size() const { return static_cast<int>(layers_.size()); }
@@ -60,6 +62,7 @@ class LayerSet {
   }
   std::uint32_t visible_mask() const;
   bool any_metal_visible() const;
+  void show_metals(bool on);
 
  private:
   std::vector<DisplayLayer> layers_;

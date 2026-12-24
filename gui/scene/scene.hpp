@@ -10,8 +10,9 @@
 //   2. Scene::cells     one rectangle per std cell, sorted by tile so the
 //                       renderer draws only the tile rows in view.
 //      Scene::macros    always drawn as rectangles (few, large).
-//   3. Detail           pins, wires and vias of the nets in a window around
-//                       the view, built on demand when zoomed in.
+//   3. Detail           pins, and the global router's wires and vias on the
+//                       visible layers, in a window around the view, built
+//                       on demand.
 //
 // Coordinates are floats relative to Scene::origin (the die's lower-left
 // corner), in DBU. A float holds integers exactly up to 2^24 DBU (8.4 mm at
@@ -65,8 +66,8 @@ inline constexpr int layer_of(std::uint32_t s) { return static_cast<int>(s & kLa
 /// Static technology data the viewer needs, taken from the Design once at
 /// load (it does not change while engines run).
 struct TechInfo {
-  EstimatedRouteModel routes;   ///< Router's wire model (layer stack + GCell grid).
-  std::string wires_source;     ///< What the drawn wires are, for the UI.
+  LayerStack stack;             ///< Routing layers, as the router sees them.
+  BinGrid grid;                 ///< The router's GCell grid.
 };
 
 /// A float image over a world rectangle (row-major, y up).
@@ -133,12 +134,13 @@ struct DetailOptions {
   bool pins = true;
   bool wires = true;
   bool vias = true;
-  /// Only nets with a non-default routing rule (Net::rule), of any size.
+  /// Only nets with a non-default routing rule (Net::rule).
   bool only_ndr = false;
-  std::size_t max_nets = 400000;  ///< Budget; Detail::truncated if exceeded.
-  std::size_t max_segments = 4000000;
-  /// Skip nets with more pins (clock / reset trees would cover the view).
-  std::size_t max_net_pins = 2000;
+  /// Display layers whose wires are wanted (LayerSet::visible_mask()).
+  std::uint32_t layer_mask = 0xffffffffu;
+  /// The router's routes; without them there are no wires or vias.
+  std::shared_ptr<const RouteShapes> routes;
+  std::size_t max_segments = 4000000;  ///< Budget (wires; vias too); Detail::truncated if exceeded.
 };
 
 struct Detail {
@@ -152,18 +154,28 @@ struct Detail {
   /// wires of display layer L are [layer_begin[L], layer_begin[L + 1]).
   std::vector<std::uint32_t> layer_begin;
   std::vector<Instance> vias;     ///< Markers (Vias layer).
-  std::size_t nets = 0;
+  std::size_t nets = 0;           ///< Nets with a wire or via here.
   std::size_t ndr_wires = 0;      ///< Wires with style::kNdr.
-  std::size_t skipped_big_nets = 0;
   bool truncated = false;
   double build_ms = 0.0;
 };
 
-std::shared_ptr<Detail> build_detail(const Scene& scene, const TechInfo& tech, const DetailOptions& o);
+std::shared_ptr<Detail> build_detail(const Scene& scene, const DetailOptions& o);
 
-/// Wires of one net (for highlighting a selection), same model as Detail.
-void net_wires(const DesignSnapshot& s, const TechInfo& tech, Id net, const Scene& scene,
-               std::vector<Instance>& wires, std::vector<Instance>* vias = nullptr);
+/// Wires of one net on all layers (for highlighting a selection), placed as
+/// in Detail.
+void net_wires(const RouteShapes& routes, Id net, const Scene& scene, std::vector<Instance>& wires);
+
+/// Thin lines (no layer, no width) that complete a net's picture: from each
+/// pin to the net's route in its GCell. For a net without wires (not routed,
+/// or inside one GCell) from its first pin to the others.
+void net_guides(const RouteShapes* routes, Id net, const Scene& scene, std::vector<Instance>& lines);
+
+/// Where a net is drawn inside its GCells. A global route has no track, and
+/// drawn on GCell centers all nets of a GCell would cover each other. So
+/// each net is shifted as a whole, by less than half a GCell: it stays in
+/// its GCells, connected, and can be told apart and clicked.
+void net_shift(const BinGrid& grid, Id net, double& dx, double& dy);
 
 // --- Picking ---------------------------------------------------------------
 

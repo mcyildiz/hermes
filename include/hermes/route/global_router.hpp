@@ -222,6 +222,10 @@ class GlobalRouter {
   /// of one net, for viewers.
   void net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
                   std::vector<ViaShape>* vias = nullptr) const;
+  /// An immutable copy of all routes with their layers, safe to read from
+  /// any thread. Null before the first route, or when routes have no layers
+  /// (cancelled full route, layer_assignment off).
+  std::shared_ptr<const RouteShapes> shapes(const Design& design) const;
   /// 3-D usage of the current routes (per-layer demand/capacity in tracks,
   /// vias). Before any route, the estimate build_route_usage() on this
   /// router's grid.

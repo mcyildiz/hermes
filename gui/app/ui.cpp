@@ -234,6 +234,7 @@ void layers_panel(App& app, float x, float y, float h) {
   LayerSet& L = app.layers;
   auto scene = app.scene();
   auto det = app.detail();
+  const auto routes = app.session.routes();
   auto count_of = [&](int i) -> std::string {
     if (!scene) return "";
     switch (L[i].kind) {
@@ -252,8 +253,9 @@ void layers_panel(App& app, float x, float y, float h) {
       case LayerKind::Vias:
         return det && app.detail_wanted() ? count_str(det->vias.size()) : "";
       case LayerKind::Metal:
-        if (det && app.detail_wanted() && static_cast<std::size_t>(i) + 1 < det->layer_begin.size())
-          return count_str(det->layer_begin[static_cast<std::size_t>(i) + 1] - det->layer_begin[static_cast<std::size_t>(i)]);
+        // Of the whole design, also while hidden: tells which layers have wires.
+        if (routes && i - LayerSet::kFirstMetal < routes->stack().num_layers())
+          return count_str(routes->wires_on(i - LayerSet::kFirstMetal));
         return "";
       default:
         return "";
@@ -313,16 +315,27 @@ void layers_panel(App& app, float x, float y, float h) {
   };
   group_table("DESIGN", "Design");
   group_table("ROUTING", "Routing");
-  if (auto t = app.session.tech()) {
-    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped("Wires are estimates, not the router's routes.");
+  if (app.session.has_design()) {
+    ImGui::BeginDisabled(!routes);
+    if (ImGui::SmallButton("All layers")) L.show_metals(true);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("No layers")) L.show_metals(false);
+    ImGui::EndDisabled();
+    const bool stale = app.session.routes_stale();
+    ImGui::PushStyleColor(ImGuiCol_Text, stale ? kWarn : kMuted);
+    if (!routes) ImGui::TextWrapped("No routes yet. Run Route, then turn on the layers to see.");
+    else if (stale) ImGui::TextWrapped("The design changed after routing. Run Route to update the wires.");
+    else if (det && det->truncated && app.detail_wanted()) ImGui::TextWrapped("Too many wires to show all: zoom in.");
     ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", t->wires_source.c_str());
+    if (routes && ImGui::IsItemHovered())
+      ImGui::SetTooltip("Wires are the global router's routes, on the layers it chose.\n"
+                        "A global route has no exact track: nets are spread inside their GCells to tell them apart.");
   }
   if (auto snap = app.session.snapshot(); snap && !snap->route_rules().empty()) {
-    ImGui::Checkbox("Only NDR nets", &app.ndr_only);
+    bool only = app.ndr_only;
+    if (ImGui::Checkbox("Only NDR nets", &only)) app.set_ndr_only(only);
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Show only wires of nets with a non-default routing rule, at any zoom");
+      ImGui::SetTooltip("Show only wires of nets with a non-default routing rule");
     if (det && app.detail_wanted()) {
       ImGui::SameLine();
       ImGui::TextDisabled("%s wide", count_str(det->ndr_wires).c_str());
@@ -334,12 +347,6 @@ void layers_panel(App& app, float x, float y, float h) {
                        count_str(scene->num_unplaced).c_str());
     ImGui::PopStyleColor();
   }
-  if (scene && !app.detail_wanted() && L.any_metal_visible()) {
-    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped("Zoom in to see pins and wires.");
-    ImGui::PopStyleColor();
-  }
-
   section("HEATMAP");
   const char* cur = app.heatmap >= 0 && app.heatmap < static_cast<int>(app.heatmaps.size())
                         ? app.heatmaps[static_cast<std::size_t>(app.heatmap)].name.c_str()
@@ -486,15 +493,17 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
                                                                            : "default");
     double wl = 0;
     for (const auto& w : app.selected_wires) wl += w.length;
-    row("Est. wire", app.um(static_cast<Dbu>(wl)) + unit);
+    row("Routed wire", !app.selected_wires.empty()  ? app.um(static_cast<Dbu>(wl)) + unit
+                       : app.session.routes() ? "none (inside one GCell)"
+                                              : "not routed");
     if (app.clicked_wire) {
       const std::uint32_t st = app.clicked_wire->style;
       row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.um(style::width_of(st)) + unit);
     }
     ImGui::EndTable();
   }
-  section("WIRE WIDTHS");
-  if (ImGui::BeginTable("widths", 3)) {
+  if (!app.selected_wires.empty()) section("WIRE WIDTHS");
+  if (!app.selected_wires.empty() && ImGui::BeginTable("widths", 3)) {
     ImGui::TableSetupColumn("layer", ImGuiTableColumnFlags_WidthStretch, 1.0f);
     ImGui::TableSetupColumn("width", ImGuiTableColumnFlags_WidthStretch, 1.3f);
     ImGui::TableSetupColumn("count", ImGuiTableColumnFlags_WidthStretch, 0.8f);

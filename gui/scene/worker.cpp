@@ -25,12 +25,10 @@ void SceneWorker::request_scene(std::shared_ptr<const DesignSnapshot> snap, cons
   cv_.notify_all();
 }
 
-void SceneWorker::request_detail(std::shared_ptr<const Scene> scene, std::shared_ptr<const TechInfo> tech,
-                                 const DetailOptions& o) {
+void SceneWorker::request_detail(std::shared_ptr<const Scene> scene, const DetailOptions& o) {
   {
     std::lock_guard lk(mu_);
     want_detail_scene_ = std::move(scene);
-    want_tech_ = std::move(tech);
     want_detail_opts_ = o;
     want_detail_ = true;
   }
@@ -43,6 +41,7 @@ void SceneWorker::reset() {
   want_snap_.reset();
   want_detail_ = false;
   want_detail_scene_.reset();
+  want_detail_opts_ = {};
   scene_.reset();
   detail_.reset();
   requested_version_ = 0;
@@ -84,13 +83,12 @@ void SceneWorker::run() {
       if (epoch == epoch_) scene_ = std::move(sc);
     } else if (want_detail_) {
       auto sc = std::move(want_detail_scene_);
-      auto tech = std::move(want_tech_);
-      const DetailOptions o = want_detail_opts_;
+      const DetailOptions o = std::move(want_detail_opts_);
       want_detail_ = false;
       ++working_;
       lk.unlock();
       std::shared_ptr<const Detail> d;
-      if (sc && tech) d = build_detail(*sc, *tech, o);
+      if (sc) d = build_detail(*sc, o);
       lk.lock();
       --working_;
       if (epoch == epoch_ && d) detail_ = std::move(d);

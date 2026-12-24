@@ -58,7 +58,6 @@ add_library(hermes_core
   src/route/global_router.cpp
   src/route/detailed_router.cpp
   src/route/route_usage.cpp
-  src/route/route_shapes.cpp
   src/route/route_graph.cpp
   src/qor/qor.cpp
   src/track/run_tracker.cpp

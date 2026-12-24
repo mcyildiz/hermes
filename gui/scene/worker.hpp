@@ -26,8 +26,7 @@ class SceneWorker {
   /// Builds a scene for `snap` (replaces a pending scene request).
   void request_scene(std::shared_ptr<const DesignSnapshot> snap, const SceneOptions& o);
   /// Builds detail for a scene (replaces a pending detail request).
-  void request_detail(std::shared_ptr<const Scene> scene, std::shared_ptr<const TechInfo> tech,
-                      const DetailOptions& o);
+  void request_detail(std::shared_ptr<const Scene> scene, const DetailOptions& o);
   /// Drops pending requests and the results (a new design was opened).
   void reset();
 
@@ -49,7 +48,6 @@ class SceneWorker {
   std::shared_ptr<const DesignSnapshot> want_snap_;
   SceneOptions want_scene_opts_;
   std::shared_ptr<const Scene> want_detail_scene_;
-  std::shared_ptr<const TechInfo> want_tech_;
   DetailOptions want_detail_opts_;
   bool want_detail_ = false;
   std::uint64_t requested_version_ = 0;

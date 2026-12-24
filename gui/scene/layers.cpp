@@ -34,7 +34,7 @@ Color metal_color(int i) {
 LayerSet::LayerSet() {
   layers_.resize(kFirstMetal);
   layers_[kDie] = {"Die", LayerKind::Die, hex(0x8b93a7), true, false, false, -1, "Design"};
-  layers_[kRows] = {"Rows", LayerKind::Rows, hex(0x2a2f3a), true, false, false, -1, "Design"};
+  layers_[kRows] = {"Rows", LayerKind::Rows, hex(0x2a2f3a), false, false, false, -1, "Design"};
   layers_[kStdCells] = {"Std cells", LayerKind::StdCells, hex(0x4f7cff), true, true, true, -1, "Design"};
   layers_[kFixedCells] = {"Fixed cells", LayerKind::FixedCells, hex(0x8a93a6), true, true, true, -1, "Design"};
   layers_[kMacros] = {"Macros", LayerKind::Macros, hex(0xd08bff), true, true, true, -1, "Design"};
@@ -50,7 +50,7 @@ void LayerSet::set_metals(const LayerStack& stack) {
   const int n = std::min(stack.num_layers(), kMaxLayers - kFirstMetal);
   for (int i = 0; i < n; ++i) {
     const LayerInfo& li = stack.layers[static_cast<std::size_t>(i)];
-    DisplayLayer l{li.name, LayerKind::Metal, metal_color(i), li.routable, true, true, i, "Routing"};
+    DisplayLayer l{li.name, LayerKind::Metal, metal_color(i), false, true, true, i, "Routing"};
     for (const DisplayLayer& o : old)
       if (o.name == l.name) {
         l.visible = o.visible;
@@ -77,6 +77,10 @@ std::uint32_t LayerSet::visible_mask() const {
   for (int i = 0; i < size() && i < kMaxLayers; ++i)
     if (layers_[static_cast<std::size_t>(i)].visible) m |= 1u << i;
   return m;
+}
+
+void LayerSet::show_metals(bool on) {
+  for (int i = kFirstMetal; i < size(); ++i) layers_[static_cast<std::size_t>(i)].visible = on;
 }
 
 bool LayerSet::any_metal_visible() const {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 #include "hermes/par/parallel.hpp"
@@ -285,28 +286,38 @@ namespace {
 inline int metal_display_layer(int metal) {
   return std::min(LayerSet::kFirstMetal + metal, LayerSet::kMaxLayers - 1);
 }
-void append_net(const DesignSnapshot& s, const TechInfo& tech, Id net, const Scene& sc, std::vector<Point>& pts,
-                std::vector<WireSegment>& segs, std::vector<ViaShape>* vias, std::vector<Instance>& out_w,
-                std::vector<Instance>* out_v, std::vector<Id>* out_net) {
-  pts.clear();
-  for (Id p : s.net_pins(net)) pts.push_back(s.pin_location(p));
-  segs.clear();
-  if (vias) vias->clear();
-  tech.routes.route_net(pts, segs, vias, s.net(net).rule);
-  const LayerStack& stack = tech.routes.stack();
-  for (const WireSegment& w : segs) {
-    out_w.push_back({sc.fx(w.a.x), sc.fy(w.a.y), sc.fx(w.b.x), sc.fy(w.b.y),
-                     style::make_wire(metal_display_layer(w.layer), w.width, w.width != stack.wire_width(w.layer))});
-    if (out_net) out_net->push_back(net);
+
+/// GCell centers in scene coordinates.
+struct GcellCenters {
+  std::vector<double> x, y;
+  GcellCenters(const BinGrid& g, const Scene& sc) : x(static_cast<std::size_t>(g.nx())), y(static_cast<std::size_t>(g.ny())) {
+    for (int i = 0; i < g.nx(); ++i) x[static_cast<std::size_t>(i)] = static_cast<double>(g.bin_rect(i, 0).center().x - sc.origin.x);
+    for (int i = 0; i < g.ny(); ++i) y[static_cast<std::size_t>(i)] = static_cast<double>(g.bin_rect(0, i).center().y - sc.origin.y);
   }
-  if (vias && out_v)
-    for (const ViaShape& v : *vias)
-      out_v->push_back({sc.fx(v.at.x), sc.fy(v.at.y), 2.0f, static_cast<float>(v.to),
-                        style::make(LayerSet::kVias, style::kMarker)});
+};
+
+inline Id net_rule(const DesignSnapshot& s, Id net) {
+  return static_cast<std::size_t>(net) < s.num_nets() ? s.net(net).rule : kInvalidId;
+}
+
+inline Instance wire_instance(const RouteShapes& r, const GcellCenters& c, const RouteShapes::Wire& w, double dx,
+                              double dy, Id rule) {
+  const Dbu width = r.stack().wire_width(w.layer, rule);
+  return {static_cast<float>(c.x[w.x0] + dx), static_cast<float>(c.y[w.y0] + dy), static_cast<float>(c.x[w.x1] + dx),
+          static_cast<float>(c.y[w.y1] + dy),
+          style::make_wire(metal_display_layer(w.layer), width, width != r.stack().wire_width(w.layer))};
 }
 }  // namespace
 
-std::shared_ptr<Detail> build_detail(const Scene& sc, const TechInfo& tech, const DetailOptions& o) {
+void net_shift(const BinGrid& g, Id net, double& dx, double& dy) {
+  // R2 low-discrepancy sequence: neighboring ids land far apart.
+  const double n = static_cast<double>(net) + 1.0;
+  const double u = n * 0.7548776662466927, v = n * 0.5698402909980532;
+  dx = (u - std::floor(u) - 0.5) * 0.9 * static_cast<double>(g.bin_width());
+  dy = (v - std::floor(v) - 0.5) * 0.9 * static_cast<double>(g.bin_height());
+}
+
+std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
   const double t0 = now_ms();
   auto out = std::make_shared<Detail>();
   Detail& d = *out;
@@ -345,80 +356,64 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const TechInfo& tech, cons
     }
   }
 
-  // Wires of nets whose bounding box meets the window.
-  if (o.wires || o.vias) {
-    const std::size_t nn = s.num_nets();
+  // The router's wires and vias that meet the window.
+  if (o.routes && (o.wires || o.vias)) {
+    const RouteShapes& R = *o.routes;
+    const GcellCenters ctr(R.grid(), sc);
+    const std::size_t nn = std::min(R.num_nets(), s.num_nets());
     constexpr std::size_t kBlocks = 64;
     const std::size_t bs = (nn + kBlocks - 1) / kBlocks;
-    std::vector<std::vector<Id>> hits(kBlocks);
-    std::vector<std::size_t> big(kBlocks, 0);
+    struct Part {
+      std::vector<Instance> wires, vias;
+      std::vector<Id> nets;
+      std::size_t hit = 0;
+    };
+    std::vector<Part> parts(kBlocks);
     par::parallel_for_each(0, kBlocks, [&](std::size_t b) {
+      Part& p = parts[b];
       const std::size_t e = std::min(nn, (b + 1) * bs);
       for (std::size_t i = b * bs; i < e; ++i) {
         const Id net = static_cast<Id>(i);
-        if (s.net(net).removed) continue;
-        if (o.only_ndr && s.net(net).rule == kInvalidId) continue;
-        const auto pins = s.net_pins(net);
-        if (pins.size() < 2) continue;
-        Dbu x0 = std::numeric_limits<Dbu>::max(), y0 = x0, x1 = std::numeric_limits<Dbu>::min(), y1 = x1;
-        for (Id p : pins) {
-          const Point q = s.pin_location(p);
-          x0 = std::min(x0, q.x);
-          x1 = std::max(x1, q.x);
-          y0 = std::min(y0, q.y);
-          y1 = std::max(y1, q.y);
-        }
-        if (x1 < w.xlo || x0 > w.xhi || y1 < w.ylo || y0 > w.yhi) continue;
-        if (!o.only_ndr && pins.size() > o.max_net_pins) {
-          ++big[b];
-          continue;
-        }
-        hits[b].push_back(net);
+        const auto ws = R.wires(net);
+        if (ws.empty() || s.net(net).removed) continue;
+        const Id rule = s.net(net).rule;
+        if (o.only_ndr && rule == kInvalidId) continue;
+        double dx, dy;
+        net_shift(R.grid(), net, dx, dy);
+        const std::size_t before = p.wires.size() + p.vias.size();
+        if (o.wires)
+          for (const RouteShapes::Wire& r : ws) {
+            if (!((o.layer_mask >> metal_display_layer(r.layer)) & 1u)) continue;
+            const Instance q = wire_instance(R, ctr, r, dx, dy, rule);
+            if (q.x1 < wx0 || q.x0 > wx1 || q.y1 < wy0 || q.y0 > wy1) continue;
+            p.wires.push_back(q);
+            p.nets.push_back(net);
+          }
+        if (o.vias)
+          for (const RouteShapes::Via& v : R.vias(net)) {
+            const float x = static_cast<float>(ctr.x[v.x] + dx), y = static_cast<float>(ctr.y[v.y] + dy);
+            if (x < wx0 || x > wx1 || y < wy0 || y > wy1) continue;
+            p.vias.push_back({x, y, 2.0f, static_cast<float>(v.hi), style::make(LayerSet::kVias, style::kMarker)});
+          }
+        p.hit += p.wires.size() + p.vias.size() > before;
       }
-    });
-    std::vector<Id> nets;
-    for (std::size_t b = 0; b < kBlocks; ++b) {
-      nets.insert(nets.end(), hits[b].begin(), hits[b].end());
-      d.skipped_big_nets += big[b];
-    }
-    if (nets.size() > o.max_nets) {
-      nets.resize(o.max_nets);
-      d.truncated = true;
-    }
-    d.nets = nets.size();
-    // Route in parallel blocks, concatenate in block order.
-    const std::size_t nb = std::max<std::size_t>(1, std::min<std::size_t>(kBlocks, nets.size() / 256 + 1));
-    const std::size_t rb = (nets.size() + nb - 1) / nb;
-    std::vector<std::vector<Instance>> bw(nb), bv(nb);
-    std::vector<std::vector<Id>> bn(nb);
-    par::parallel_for_each(0, nb, [&](std::size_t b) {
-      std::vector<Point> pts;
-      std::vector<WireSegment> segs;
-      std::vector<ViaShape> vias;
-      const std::size_t e = std::min(nets.size(), (b + 1) * rb);
-      for (std::size_t k = b * rb; k < e; ++k)
-        append_net(s, tech, nets[k], sc, pts, segs, o.vias ? &vias : nullptr, bw[b], o.vias ? &bv[b] : nullptr,
-                   &bn[b]);
     });
     std::size_t tw = 0, tv = 0;
-    for (std::size_t b = 0; b < nb; ++b) {
-      tw += bw[b].size();
-      tv += bv[b].size();
+    for (const Part& p : parts) {
+      tw += p.wires.size();
+      tv += p.vias.size();
+      d.nets += p.hit;
     }
-    if (o.wires) {
-      d.wires.reserve(std::min(tw, o.max_segments));
-      d.wire_nets.reserve(std::min(tw, o.max_segments));
-    }
-    d.vias.reserve(tv);
-    for (std::size_t b = 0; b < nb; ++b) {
-      if (o.wires) {
-        const std::size_t room = o.max_segments - d.wires.size();
-        const std::size_t take = std::min(room, bw[b].size());
-        d.wires.insert(d.wires.end(), bw[b].begin(), bw[b].begin() + static_cast<std::ptrdiff_t>(take));
-        d.wire_nets.insert(d.wire_nets.end(), bn[b].begin(), bn[b].begin() + static_cast<std::ptrdiff_t>(take));
-        if (take < bw[b].size()) d.truncated = true;
-      }
-      d.vias.insert(d.vias.end(), bv[b].begin(), bv[b].end());
+    d.truncated = tw > o.max_segments || tv > o.max_segments;
+    d.wires.reserve(std::min(tw, o.max_segments));
+    d.wire_nets.reserve(std::min(tw, o.max_segments));
+    d.vias.reserve(std::min(tv, o.max_segments));
+    for (const Part& p : parts) {
+      const auto nw = static_cast<std::ptrdiff_t>(std::min(o.max_segments - d.wires.size(), p.wires.size()));
+      d.wires.insert(d.wires.end(), p.wires.begin(), p.wires.begin() + nw);
+      d.wire_nets.insert(d.wire_nets.end(), p.nets.begin(), p.nets.begin() + nw);
+      const auto nv = static_cast<std::ptrdiff_t>(std::min(o.max_segments - d.vias.size(), p.vias.size()));
+      d.vias.insert(d.vias.end(), p.vias.begin(), p.vias.begin() + nv);
     }
   }
   // Stable counting sort of the wires by layer, so lower metals draw first.
@@ -443,13 +438,57 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const TechInfo& tech, cons
   return out;
 }
 
-void net_wires(const DesignSnapshot& s, const TechInfo& tech, Id net, const Scene& sc, std::vector<Instance>& wires,
-               std::vector<Instance>* vias) {
+void net_wires(const RouteShapes& R, Id net, const Scene& sc, std::vector<Instance>& wires) {
+  const GcellCenters ctr(R.grid(), sc);
+  const Id rule = net_rule(*sc.snap, net);
+  double dx, dy;
+  net_shift(R.grid(), net, dx, dy);
+  for (const RouteShapes::Wire& w : R.wires(net)) wires.push_back(wire_instance(R, ctr, w, dx, dy, rule));
+}
+
+void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Instance>& lines) {
+  const DesignSnapshot& s = *sc.snap;
   if (net < 0 || static_cast<std::size_t>(net) >= s.num_nets()) return;
-  std::vector<Point> pts;
-  std::vector<WireSegment> segs;
-  std::vector<ViaShape> v;
-  append_net(s, tech, net, sc, pts, segs, vias ? &v : nullptr, wires, vias, nullptr);
+  const auto pins = s.net_pins(net);
+  const std::uint32_t st = style::make(LayerSet::kPins);
+  auto line = [&](Point p, double x, double y) {
+    lines.push_back({sc.fx(p.x), sc.fy(p.y), static_cast<float>(x), static_cast<float>(y), st});
+  };
+  const auto ws = R ? R->wires(net) : std::span<const RouteShapes::Wire>{};
+  if (ws.empty()) {
+    for (std::size_t k = 1; k < pins.size(); ++k) {
+      const Point a = s.pin_location(pins[0]);
+      line(s.pin_location(pins[k]), sc.fx(a.x), sc.fy(a.y));
+    }
+    return;
+  }
+  const BinGrid& g = R->grid();
+  const GcellCenters ctr(g, sc);
+  double dx, dy;
+  net_shift(g, net, dx, dy);
+  // A pin whose cell moved since the route may be in a GCell the route does
+  // not reach: go to the nearest GCell of the route instead (not for huge
+  // nets, where the search is too slow).
+  const bool search = pins.size() * ws.size() < 20000000;
+  for (Id p : pins) {
+    const Point q = s.pin_location(p);
+    const Rect& reg = g.region();
+    const auto [ix, iy] = g.bin_of({std::clamp(q.x, reg.xlo, reg.xhi), std::clamp(q.y, reg.ylo, reg.yhi)});
+    int bx = ix, by = iy;
+    long best = std::numeric_limits<long>::max();
+    if (search)
+      for (const RouteShapes::Wire& w : ws) {
+        const int cx = std::clamp<int>(ix, w.x0, w.x1), cy = std::clamp<int>(iy, w.y0, w.y1);
+        const long dist = std::labs(cx - ix) + std::labs(cy - iy);
+        if (dist < best) {
+          best = dist;
+          bx = cx;
+          by = cy;
+          if (dist == 0) break;
+        }
+      }
+    line(q, ctr.x[static_cast<std::size_t>(bx)] + dx, ctr.y[static_cast<std::size_t>(by)] + dy);
+  }
 }
 
 // --- Picking ------------------------------------------------------------------
@@ -505,6 +544,8 @@ PickResult pick(const PickContext& ctx, Point p) {
     for (std::size_t i = 0; i < v.size(); ++i) {
       const int layer = style::layer_of(v[i].style);
       if (layer >= L.size() || !L.pickable(layer)) continue;
+      const double reach = tol + 0.5 * style::width_of(v[i].style);
+      if (px < v[i].x0 - reach || px > v[i].x1 + reach || py < v[i].y0 - reach || py > v[i].y1 + reach) continue;
       // Distance to the drawn wire, not to its center line.
       const double d1 = std::max(0.0, std::sqrt(seg_dist2(px, py, v[i])) - 0.5 * style::width_of(v[i].style));
       const double d2 = d1 * d1;

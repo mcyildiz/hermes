@@ -55,6 +55,11 @@ struct TaskOutput {
   std::optional<TimingStepResult> timing;
   std::shared_ptr<QorReport> qor;
   std::shared_ptr<FlowReport> flow;
+  /// The router's routes after the task, if it may have changed them (set by
+  /// Session; null routes = the router has none).
+  bool routes_changed = false;
+  std::shared_ptr<const RouteShapes> routes;
+  std::uint64_t routes_version = 0;
   /// Logged (channel "cmd") and shown in the console when the task ends.
   std::string summary;
 };
@@ -127,6 +132,11 @@ class Session {
   std::shared_ptr<const LegalizeStepResult> last_legalize() const { return legalize_; }
   std::shared_ptr<const RouteStepResult> last_route() const { return route_; }
   std::shared_ptr<const TimingStepResult> last_timing() const { return timing_; }
+  /// The global router's routes as of the last finished task. Null without
+  /// routes, and while a task that moves cells runs.
+  std::shared_ptr<const RouteShapes> routes() const { return busy() && job_edits_ ? nullptr : routes_; }
+  /// The design changed after the last global route.
+  bool routes_stale() const { return routes_ && design_ && !busy() && design_->version() != routes_version_; }
   std::shared_ptr<const QorReport> qor() const { return qor_; }
   std::uint64_t qor_version() const { return qor_version_; }
 
@@ -166,6 +176,8 @@ class Session {
   std::shared_ptr<const LegalizeStepResult> legalize_;
   std::shared_ptr<const RouteStepResult> route_;
   std::shared_ptr<const TimingStepResult> timing_;
+  std::shared_ptr<const RouteShapes> routes_;
+  std::uint64_t routes_version_ = 0;
   int job_threads_ = 0;
   // Job outputs, filled on the job thread, picked up by poll().
   std::mutex mu_;

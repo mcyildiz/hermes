@@ -57,35 +57,23 @@ std::shared_ptr<const DesignSnapshot> snap_of(Design& d) {
   return pub.latest();
 }
 
-void test_estimated_routes_match_route_usage() {
-  Design d = small(4000);
-  RouteUsageOptions ro;
-  const BinGrid rg = GlobalRouter().gcell_grid(d);  // make_tech_info uses the router's grid
-  ro.grid_x = rg.nx();
-  ro.grid_y = rg.ny();
-  const RouteUsage3D u = build_route_usage(d, ro);
-  auto tech = make_tech_info(d);
-  std::vector<double> wl(static_cast<std::size_t>(u.num_layers()), 0.0);
-  std::uint64_t vias = 0;
-  std::vector<Point> pts;
-  std::vector<WireSegment> segs;
-  std::vector<ViaShape> vs;
-  for (std::size_t n = 0; n < d.num_nets(); ++n) {
-    pts.clear();
-    for (Id p : d.net_pins(static_cast<Id>(n))) pts.push_back(pin_location(d, p));
-    segs.clear();
-    vs.clear();
-    tech->routes.route_net(pts, segs, &vs);
-    for (const WireSegment& s : segs) {
-      CHECK(s.a.x == s.b.x || s.a.y == s.b.y);
-      wl[static_cast<std::size_t>(s.layer)] += static_cast<double>(std::abs(s.b.x - s.a.x) + std::abs(s.b.y - s.a.y));
-    }
-    for (const ViaShape& v : vs) vias += static_cast<std::uint64_t>(v.to - v.from);
-  }
-  for (int l = 0; l < u.num_layers(); ++l)
-    CHECK(std::abs(wl[static_cast<std::size_t>(l)] - u.wirelength[static_cast<std::size_t>(l)]) < 0.5);
-  CHECK(vias == u.total_vias());
-  CHECK(u.total_wirelength() > 0);
+std::shared_ptr<const RouteShapes> route(const Design& d) {
+  GlobalRouter r;
+  r.route(d);
+  return r.shapes(d);
+}
+
+// Clutter is off until asked for: rows and every routing layer.
+void test_layer_defaults() {
+  LayerSet l;
+  l.set_metals(make_tech_info(small(300))->stack);
+  CHECK(l.num_metals() >= 2);
+  CHECK(!l.visible(LayerSet::kRows) && !l.visible(LayerSet::kVias) && !l.any_metal_visible());
+  CHECK(l.visible(LayerSet::kStdCells) && l.visible(LayerSet::kMacros) && l.visible(LayerSet::kDie));
+  // The same layers in the next design keep what the user turned on.
+  l[LayerSet::kFirstMetal + 1].visible = true;
+  l.set_metals(make_tech_info(small(500))->stack);
+  CHECK(l.visible(LayerSet::kFirstMetal + 1) && !l.visible(LayerSet::kFirstMetal));
 }
 
 void test_snapshot_has_masters_and_rows() {
@@ -168,35 +156,61 @@ void test_detail_window() {
   Design d = small(20000);
   auto snap = snap_of(d);
   auto sc = build_scene(snap);
-  auto tech = make_tech_info(d);
   const Rect die = d.die();
   DetailOptions o;
   o.window = {die.xlo + die.width() * 2 / 5, die.ylo + die.height() * 2 / 5, die.xlo + die.width() * 3 / 5,
               die.ylo + die.height() * 3 / 5};
-  auto det = build_detail(*sc, *tech, o);
+  // Without routes: pins only, no made-up wires.
+  auto bare = build_detail(*sc, o);
+  CHECK(bare->wires.empty() && bare->vias.empty() && !bare->pins.empty());
+  o.routes = route(d);
+  auto det = build_detail(*sc, o);
   // Pins: exactly those of cells overlapping the window.
   std::size_t want_pins = 0;
-  std::size_t want_nets = 0;
   for (std::size_t c = 0; c < d.num_cells(); ++c) {
     const Rect b = d.cell(static_cast<Id>(c)).bbox();
     if (b.xhi < o.window.xlo || b.xlo > o.window.xhi || b.yhi < o.window.ylo || b.ylo > o.window.yhi) continue;
     want_pins += d.cell_pins(static_cast<Id>(c)).size();
   }
-  for (std::size_t n = 0; n < d.num_nets(); ++n) {
-    if (d.net_pins(static_cast<Id>(n)).size() < 2) continue;
-    const Rect b = net_bbox(d, static_cast<Id>(n));
-    if (b.xhi < o.window.xlo || b.xlo > o.window.xhi || b.yhi < o.window.ylo || b.ylo > o.window.yhi) continue;
-    ++want_nets;
-  }
   CHECK(det->pins.size() == want_pins);
-  CHECK(det->nets == want_nets);
-  CHECK(!det->wires.empty());
+  CHECK(!det->wires.empty() && !det->vias.empty() && det->nets > 0);
   CHECK(det->wires.size() == det->wire_nets.size());
   CHECK(!det->truncated);
+  // The whole die: every wire of the router, on its layer, inside its GCells.
+  o.window = die;
+  auto all = build_detail(*sc, o);
+  const RouteShapes& R = *o.routes;
+  CHECK(all->wires.size() == R.num_wires() && all->vias.size() == R.num_vias());
+  std::vector<std::size_t> next(d.num_nets(), 0);
+  for (int l = 0; l < R.stack().num_layers(); ++l) {
+    const auto L = static_cast<std::size_t>(LayerSet::kFirstMetal + l);
+    CHECK(all->layer_begin[L + 1] - all->layer_begin[L] == R.wires_on(l));
+  }
+  std::size_t off_layer = 0, off_cell = 0;
+  for (std::size_t i = 0; i < all->wires.size(); ++i) {
+    const Instance& w = all->wires[i];
+    const int metal = style::layer_of(w.style) - LayerSet::kFirstMetal;
+    const auto a = R.grid().bin_of({die.xlo + static_cast<Dbu>(w.x0), die.ylo + static_cast<Dbu>(w.y0)});
+    const auto b = R.grid().bin_of({die.xlo + static_cast<Dbu>(w.x1), die.ylo + static_cast<Dbu>(w.y1)});
+    bool found = false;
+    for (const auto& r : R.wires(all->wire_nets[i]))
+      found |= r.x0 == a.first && r.y0 == a.second && r.x1 == b.first && r.y1 == b.second && r.layer == metal;
+    off_cell += !found;
+    off_layer += (w.y0 == w.y1) != (R.stack().layers[static_cast<std::size_t>(metal)].dir == LayerDir::Horizontal);
+  }
+  CHECK(off_cell == 0 && off_layer == 0);
+  // One layer on: exactly that layer's wires.
+  int top = R.stack().num_layers() - 1;
+  while (top > 0 && R.wires_on(top) == 0) --top;
+  for (int l : {1, top}) {
+    o.layer_mask = 1u << (LayerSet::kFirstMetal + l);
+    CHECK(build_detail(*sc, o)->wires.size() == R.wires_on(l) && R.wires_on(l) > 0);
+  }
+  o.layer_mask = ~0u;
   // Budget.
-  o.max_nets = 10;
-  auto small_det = build_detail(*sc, *tech, o);
-  CHECK(small_det->truncated && small_det->nets == 10);
+  o.max_segments = 10;
+  auto small_det = build_detail(*sc, o);
+  CHECK(small_det->truncated && small_det->wires.size() == 10);
 }
 
 void test_pick() {
@@ -205,7 +219,7 @@ void test_pick() {
   auto sc = build_scene(snap);
   auto tech = make_tech_info(d);
   LayerSet layers;
-  layers.set_metals(tech->routes.stack());
+  layers.set_metals(tech->stack);
   PickContext ctx{sc.get(), nullptr, &layers, 1.0, 0.0};
   const Id c = 1234;
   const Point at = d.cell(c).center();
@@ -227,7 +241,9 @@ void test_pick() {
   // Pin (needs detail) beats the cell under it.
   DetailOptions o;
   o.window = d.cell(c).bbox();
-  auto det = build_detail(*sc, *tech, o);
+  o.routes = route(d);
+  layers.show_metals(true);
+  auto det = build_detail(*sc, o);
   ctx.detail = det.get();
   ctx.tolerance_px = 3.0;
   const Id pin = d.cell_pins(c)[0];
@@ -236,6 +252,9 @@ void test_pick() {
   CHECK(r.kind == PickResult::Kind::Pin && pin_location(d, r.id) == pin_location(d, pin));
   // Wire: a point on a segment of a net, with pins unselectable.
   layers[LayerSet::kPins].selectable = false;
+  o.window = d.die();
+  det = build_detail(*sc, o);
+  ctx.detail = det.get();
   const Instance& w = det->wires.front();
   const double dx = d.die().xlo, dy = d.die().ylo;
   const Point mid{static_cast<Dbu>(dx + 0.5 * (w.x0 + w.x1)), static_cast<Dbu>(dy + 0.5 * (w.y0 + w.y1))};
@@ -260,7 +279,8 @@ void test_ndr_wires() {
   auto tech = make_tech_info(d);
   DetailOptions o;
   o.window = d.die();
-  auto all = build_detail(*sc, *tech, o);
+  o.routes = route(d);
+  auto all = build_detail(*sc, o);
   std::size_t wrong = 0, ndr = 0;
   for (std::size_t i = 0; i < all->wires.size(); ++i) {
     const std::uint32_t st = all->wires[i].style;
@@ -270,14 +290,14 @@ void test_ndr_wires() {
     ndr += want;
   }
   CHECK(wrong == 0 && ndr > 0 && all->ndr_wires == ndr);
-  // The filter keeps exactly those nets, whatever their pin count.
+  // The filter keeps exactly those nets.
   o.only_ndr = true;
-  o.max_net_pins = 2;
-  auto only = build_detail(*sc, *tech, o);
-  CHECK(only->wires.size() == ndr && only->ndr_wires == ndr && only->skipped_big_nets == 0);
+  auto only = build_detail(*sc, o);
+  CHECK(only->wires.size() == ndr && only->ndr_wires == ndr);
   // A click near the edge of a wide wire hits it, and names the wire.
   LayerSet layers;
-  layers.set_metals(tech->routes.stack());
+  layers.set_metals(tech->stack);
+  layers.show_metals(true);
   layers[LayerSet::kPins].selectable = false;
   layers[LayerSet::kIoPins].selectable = false;
   PickContext ctx{sc.get(), only.get(), &layers, 1.0, 0.5};
@@ -290,17 +310,26 @@ void test_ndr_wires() {
     miss += r.kind != PickResult::Kind::Net || r.wire < 0 || only->wire_nets[static_cast<std::size_t>(r.wire)] != r.id;
   }
   CHECK(tried > 0 && miss == 0);
-  // The whole net of a wire: a star of wires reaching every pin.
+  // The whole net of a wire: all its wires, and a line from every pin that
+  // ends on one of them.
   const Id net = only->wire_nets.front();
-  std::vector<Instance> wires;
-  net_wires(*snap, *tech, net, *sc, wires);
-  for (Id p : snap->net_pins(net)) {
-    const Point q = snap->pin_location(p);
-    bool reached = false;
-    for (const Instance& w : wires)
-      reached |= (w.x0 == sc->fx(q.x) && w.y0 == sc->fy(q.y)) || (w.x1 == sc->fx(q.x) && w.y1 == sc->fy(q.y));
-    CHECK(reached);
+  std::vector<Instance> wires, lines;
+  net_wires(*o.routes, net, *sc, wires);
+  net_guides(o.routes.get(), net, *sc, lines);
+  const auto pins = snap->net_pins(net);
+  CHECK(wires.size() == o.routes->wires(net).size() && lines.size() == pins.size());
+  for (std::size_t k = 0; k < std::min(lines.size(), pins.size()); ++k) {
+    const Point q = snap->pin_location(pins[k]);
+    const Instance& l = lines[k];
+    CHECK(l.x0 == sc->fx(q.x) && l.y0 == sc->fy(q.y));
+    bool on = false;
+    for (const Instance& w : wires) on |= l.x1 >= w.x0 && l.x1 <= w.x1 && l.y1 >= w.y0 && l.y1 <= w.y1;
+    CHECK(on);
   }
+  // Not routed: plain lines from the first pin.
+  lines.clear();
+  net_guides(nullptr, net, *sc, lines);
+  CHECK(lines.size() == pins.size() - 1);
 }
 
 void test_worker_latest_wins() {
@@ -496,11 +525,19 @@ void test_step_commands() {
   CHECK(s.qor() && s.qor()->congestion.routed);
   for (const auto& n : s.qor()->notes) CHECK(n.find("changed after the last global route") == std::string::npos);
   const double wl = s.last_route()->stats.wirelength;
+  // The routes to draw: current, then out of date after an edit, then
+  // current again; gone after a new placement.
+  CHECK(s.routes() && s.routes()->num_wires() > 0 && !s.routes_stale());
+  const auto routes0 = s.routes();
 
   // A small edit, then global_route is incremental (the router kept its routes).
-  sr.add({"move u7 30 30", "legalize region=20,20,40,40", "global_route"});
+  sr.add({"move u7 30 30", "legalize region=20,20,40,40"});
+  run_script(sr, ctx, reg);
+  CHECK(s.routes() && s.routes_stale());
+  sr.push("global_route");
   run_script(sr, ctx, reg);
   CHECK(!sr.failed());
+  CHECK(s.routes() && s.routes() != routes0 && !s.routes_stale());
   CHECK(s.last_route()->incremental);
   CHECK(s.last_route()->stats.wirelength > 0.5 * wl);
   sr.push("global_route mode=full");
@@ -517,8 +554,12 @@ void test_step_commands() {
 
   // place route=1 runs placement and then routing in one job.
   sr = ScriptRunner{};
+  sr.push("place iters=20");
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && !s.routes());
   sr.push("place iters=60 route=1");
   run_script(sr, ctx, reg);
+  CHECK(s.routes() && !s.routes_stale());
   CHECK(!sr.failed() && s.last_route() && !s.last_route()->incremental);
 
   // source: a command file runs in place, before the next line.
@@ -565,7 +606,7 @@ int main() {
     const char* name;
     void (*fn)();
   } tests[] = {
-      {"estimated_routes_match_route_usage", test_estimated_routes_match_route_usage},
+      {"layer_defaults", test_layer_defaults},
       {"snapshot_has_masters_and_rows", test_snapshot_has_masters_and_rows},
       {"scene_holds_every_cell", test_scene_holds_every_cell},
       {"scene_identical_across_threads", test_scene_identical_across_threads},

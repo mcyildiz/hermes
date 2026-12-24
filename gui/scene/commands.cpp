@@ -542,7 +542,7 @@ CommandRegistry::CommandRegistry() {
                          static_cast<Dbu>(std::llround(v[2] * s)), static_cast<Dbu>(std::llround(v[3] * s))});
          return ok();
        }});
-  add({"layer", "<name> on|off|select|noselect", "Show, hide, or make a layer (not) selectable", false,
+  add({"layer", "<name> on|off|select|noselect", "Show, hide, or make a layer (not) selectable; 'metals' = all routing layers", false,
        [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() < 3) return fail("usage: layer <name> on|off|select|noselect");
          int vis = -1, sel = -1;

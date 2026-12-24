@@ -41,6 +41,19 @@ int main(int argc, char** argv) {
   auto snap = pub.latest();
   row("first snapshot", now_ms() - t);
   auto tech = make_tech_info(d);
+  // Pattern routes only: this measures drawing, not the router.
+  GlobalRouterOptions ro;
+  ro.max_iterations = 0;
+  GlobalRouter router(ro);
+  t = now_ms();
+  router.route(d);
+  row("pattern route (no rip-up)", now_ms() - t);
+  t = now_ms();
+  const auto routes = router.shapes(d);
+  char rb[96];
+  std::snprintf(rb, sizeof rb, "(%zu wires, %zu vias, %.1f MB)", routes->num_wires(), routes->num_vias(),
+                routes->memory_bytes() / 1e6);
+  row("copy of the routes to draw", now_ms() - t, rb);
 
   for (int threads : {1, par::hardware_threads()}) {
     par::ThreadLimit lim(threads);
@@ -65,16 +78,17 @@ int main(int argc, char** argv) {
     t = now_ms();
     auto sp = build_scene(snap, po);
     row("build scene + pin density", now_ms() - t);
-    for (double frac : {0.01, 0.05, 0.2}) {
+    for (double frac : {0.01, 0.05, 0.2, 1.0}) {
       const Rect die = d.die();
       const double s = std::sqrt(frac);
       DetailOptions o;
+      o.routes = routes;
       o.window = {die.xlo + static_cast<Dbu>(die.width() * (0.5 - s / 2)),
                   die.ylo + static_cast<Dbu>(die.height() * (0.5 - s / 2)),
                   die.xlo + static_cast<Dbu>(die.width() * (0.5 + s / 2)),
                   die.ylo + static_cast<Dbu>(die.height() * (0.5 + s / 2))};
       t = now_ms();
-      auto det = build_detail(*sc, *tech, o);
+      auto det = build_detail(*sc, o);
       std::snprintf(buf, sizeof buf, "(%zu pins, %zu nets, %zu wires, %zu vias%s)", det->pins.size(), det->nets,
                     det->wires.size(), det->vias.size(), det->truncated ? ", truncated" : "");
       char what[64];
@@ -82,7 +96,8 @@ int main(int argc, char** argv) {
       row(what, now_ms() - t, buf);
       if (frac == 0.05) {
         LayerSet layers;
-        layers.set_metals(tech->routes.stack());
+        layers.set_metals(tech->stack);
+        layers.show_metals(true);
         PickContext ctx{sc.get(), det.get(), &layers, static_cast<double>(die.width()) / 1500.0, 4.0};
         t = now_ms();
         for (int k = 0; k < 10; ++k) (void)pick(ctx, die.center());

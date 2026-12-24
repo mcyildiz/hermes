@@ -456,6 +456,61 @@ void test_route_usage_matches_stats() {
   CHECK(q.congestion.routed);
 }
 
+// The immutable copy a viewer draws: the same wires and vias as the router's
+// own, each on a layer of its direction, adding up per layer to the usage.
+void test_shapes_match_routes() {
+  Design d = make(8000);
+  GlobalRouter r(opts());
+  CHECK(r.shapes(d) == nullptr);
+  r.route(d);
+  const auto check = [&] {
+    const auto sh = r.shapes(d);
+    CHECK(sh && sh->num_nets() == d.num_nets());
+    if (!sh) return;
+    const RouteUsage3D u = r.route_usage(d);
+    std::vector<double> wl(static_cast<std::size_t>(u.num_layers()), 0.0);
+    std::vector<std::size_t> count(wl.size(), 0);
+    const BinGrid& g = sh->grid();
+    std::size_t differ = 0, wrong_dir = 0, used = 0;
+    std::uint64_t vias = 0;
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    for (std::size_t n = 0; n < d.num_nets(); ++n) {
+      const Id net = static_cast<Id>(n);
+      w.clear();
+      v.clear();
+      r.net_shapes(d, net, w, &v);
+      const auto sw = sh->wires(net);
+      const auto sv = sh->vias(net);
+      CHECK(sw.size() == w.size() && sv.size() == v.size());
+      for (std::size_t k = 0; k < std::min(w.size(), sw.size()); ++k) {
+        const auto& q = sw[k];
+        differ += g.bin_rect(q.x0, q.y0).center() != w[k].a || g.bin_rect(q.x1, q.y1).center() != w[k].b ||
+                  q.layer != w[k].layer;
+        const bool h = q.y0 == q.y1;
+        wrong_dir += (sh->stack().layers[q.layer].dir == LayerDir::Horizontal) != h || !sh->stack().layers[q.layer].routable;
+        wl[q.layer] += static_cast<double>(std::abs(w[k].b.x - w[k].a.x) + std::abs(w[k].b.y - w[k].a.y));
+        ++count[q.layer];
+      }
+      for (const auto& q : sv) vias += static_cast<std::uint64_t>(q.hi - q.lo);
+    }
+    CHECK(differ == 0 && wrong_dir == 0);
+    CHECK(vias == u.total_vias());
+    for (std::size_t l = 0; l < wl.size(); ++l) {
+      CHECK(std::abs(wl[l] - u.wirelength[l]) <= 0.03 * u.wirelength[l] + 1.0);
+      CHECK(count[l] == sh->wires_on(static_cast<int>(l)));
+      used += count[l] > 0;
+    }
+    CHECK(used >= 3);
+  };
+  check();
+  // After an incremental reroute too.
+  for (Id c = 0; c < 50; ++c) d.move_cell(c, d.cell(c + 1000).loc);
+  d.flush();
+  r.update(d);
+  check();
+}
+
 // Every wire has a width: the layer's default, or that of the net's rule.
 void test_wire_widths() {
   Design d = make(3000);
@@ -554,6 +609,7 @@ int main(int argc, char** argv) {
       {"cancel_leaves_consistent_state", test_cancel_leaves_consistent_state},
       {"route_usage_matches_stats", test_route_usage_matches_stats},
       {"wire_widths", test_wire_widths},
+      {"shapes_match_routes", test_shapes_match_routes},
       {"placer_map_in_tracks", test_placer_map_in_tracks},
       {"routability_feedback_on_track_map", test_routability_feedback_on_track_map},
   };

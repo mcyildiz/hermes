@@ -1596,19 +1596,17 @@ double GlobalRouter::overflow_in(const Rect& area) const {
   return b.empty() ? 0.0 : scan_overflow(s, Region(b), 0.0, nullptr);
 }
 
-void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
-                              std::vector<ViaShape>* vias) const {
-  const State& s = *st_;
-  const auto i = static_cast<std::size_t>(net);
-  if (!s.routed || i >= s.edges.size()) return;
-  const RouteGraph& g = s.g;
-  const auto& E = s.edges[i];
-  const auto& Lv = s.layers[i];
-  auto center = [&](int n) { return g.grid().bin_rect(g.node_x(n), g.node_y(n)).center(); };
+namespace {
+/// Straight runs of a net on one layer: f(first node, last node, layer).
+/// `vs` is scratch space.
+template <class F>
+void for_each_run(const RouteGraph& g, const std::vector<std::uint32_t>& E, const std::vector<std::uint8_t>& Lv,
+                  std::vector<std::size_t>& hs, std::vector<std::size_t>& vs, F&& f) {
   auto layer_of = [&](std::size_t k) { return Lv[k] == kNoLayer ? g.layers_of(E[k]).front() : int{Lv[k]}; };
   // Merge consecutive edges on the same layer: horizontal edges are
   // consecutive ids in a row; vertical ones differ by nx.
-  std::vector<std::size_t> hs, vs;
+  hs.clear();
+  vs.clear();
   for (std::size_t k = 0; k < E.size(); ++k) (g.is_h(E[k]) ? hs : vs).push_back(k);
   auto vkey = [&](std::size_t k) {
     const int n = static_cast<int>(E[k] - g.num_h_edges());
@@ -1616,27 +1614,106 @@ void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegm
   };
   std::sort(vs.begin(), vs.end(), [&](std::size_t a, std::size_t b) { return vkey(a) < vkey(b); });
   const std::uint32_t rowlen = static_cast<std::uint32_t>(std::max(1, g.nx() - 1));
-  const Id rule = design.net(net).rule;
   auto emit = [&](const std::vector<std::size_t>& ks, std::uint32_t step, bool h) {
     for (std::size_t a = 0; a < ks.size();) {
       std::size_t b = a + 1;
       while (b < ks.size() && E[ks[b]] == E[ks[b - 1]] + step && layer_of(ks[b]) == layer_of(ks[a]) &&
              (!h || E[ks[b]] % rowlen != 0))
         ++b;
-      const int l = layer_of(ks[a]);
-      wires.push_back({center(g.ends(E[ks[a]]).first), center(g.ends(E[ks[b - 1]]).second), l,
-                       static_cast<std::int32_t>(g.stack().wire_width(l, rule))});
+      f(g.ends(E[ks[a]]).first, g.ends(E[ks[b - 1]]).second, layer_of(ks[a]));
       a = b;
     }
   };
   emit(hs, 1, true);
   emit(vs, static_cast<std::uint32_t>(g.nx()), false);
+}
+}  // namespace
+
+void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
+                              std::vector<ViaShape>* vias) const {
+  const State& s = *st_;
+  const auto i = static_cast<std::size_t>(net);
+  if (!s.routed || i >= s.edges.size()) return;
+  const RouteGraph& g = s.g;
+  auto center = [&](int n) { return g.grid().bin_rect(g.node_x(n), g.node_y(n)).center(); };
+  const Id rule = design.net(net).rule;
+  std::vector<std::size_t> hs, vs;
+  for_each_run(g, s.edges[i], s.layers[i], hs, vs, [&](int a, int b, int l) {
+    wires.push_back({center(a), center(b), l, static_cast<std::int32_t>(g.stack().wire_width(l, rule))});
+  });
   if (vias) {
     std::vector<int> pins;
     pin_nodes(design, g, net, pins);
     Scratch& sc = scratch(g);
-    net_vias(g, sc, pins, E, Lv, [&](int n, int lo, int hi) { vias->push_back({center(n), lo, hi}); });
+    net_vias(g, sc, pins, s.edges[i], s.layers[i],
+             [&](int n, int lo, int hi) { vias->push_back({center(n), lo, hi}); });
   }
+}
+
+std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) const {
+  const State& s = *st_;
+  if (!s.routed) return nullptr;
+  const RouteGraph& g = s.g;
+  if (g.nx() > 0xffff || g.ny() > 0xffff) return nullptr;
+  const std::size_t nn = s.edges.size();
+  // Blocks of nets in parallel, joined in order.
+  constexpr std::size_t kBlock = 4096;
+  struct Part {
+    std::vector<RouteShapes::Wire> wires;
+    std::vector<RouteShapes::Via> vias;
+    std::vector<std::size_t> per_layer;
+    bool unassigned = false;
+  };
+  const std::size_t nb = (nn + kBlock - 1) / kBlock;
+  std::vector<Part> parts(nb);
+  auto out = std::make_shared<RouteShapes>();
+  out->stack_ = g.stack();
+  out->grid_ = g.grid();
+  out->wire_begin_.assign(nn + 1, 0);
+  out->via_begin_.assign(nn + 1, 0);
+  par::parallel_for_each(0, nb, [&](std::size_t b) {
+    Part& p = parts[b];
+    p.per_layer.assign(static_cast<std::size_t>(g.num_layers()), 0);
+    Scratch& sc = scratch(g);
+    std::vector<int> pins;
+    std::vector<std::size_t> hs, vs;
+    for (std::size_t n = b * kBlock; n < std::min(nn, (b + 1) * kBlock); ++n) {
+      const auto& E = s.edges[n];
+      const std::size_t w0 = p.wires.size(), v0 = p.vias.size();
+      if (!E.empty() && net_live(design, static_cast<Id>(n))) {
+        p.unassigned |= std::find(s.layers[n].begin(), s.layers[n].end(), kNoLayer) != s.layers[n].end();
+        for_each_run(g, E, s.layers[n], hs, vs, [&](int a, int c, int l) {
+          p.wires.push_back({static_cast<std::uint16_t>(g.node_x(a)), static_cast<std::uint16_t>(g.node_y(a)),
+                             static_cast<std::uint16_t>(g.node_x(c)), static_cast<std::uint16_t>(g.node_y(c)),
+                             static_cast<std::uint16_t>(l)});
+          ++p.per_layer[static_cast<std::size_t>(l)];
+        });
+        pin_nodes(design, g, static_cast<Id>(n), pins);
+        net_vias(g, sc, pins, E, s.layers[n], [&](int node, int lo, int hi) {
+          p.vias.push_back({static_cast<std::uint16_t>(g.node_x(node)), static_cast<std::uint16_t>(g.node_y(node)),
+                            static_cast<std::uint8_t>(lo), static_cast<std::uint8_t>(hi)});
+        });
+      }
+      out->wire_begin_[n + 1] = static_cast<std::uint32_t>(p.wires.size() - w0);
+      out->via_begin_[n + 1] = static_cast<std::uint32_t>(p.vias.size() - v0);
+    }
+  });
+  out->per_layer_.assign(static_cast<std::size_t>(g.num_layers()), 0);
+  for (const Part& p : parts) {
+    if (p.unassigned) return nullptr;
+    for (std::size_t l = 0; l < p.per_layer.size(); ++l) out->per_layer_[l] += p.per_layer[l];
+  }
+  for (std::size_t n = 0; n < nn; ++n) {
+    out->wire_begin_[n + 1] += out->wire_begin_[n];
+    out->via_begin_[n + 1] += out->via_begin_[n];
+  }
+  out->wires_.resize(out->wire_begin_[nn]);
+  out->vias_.resize(out->via_begin_[nn]);
+  par::parallel_for_each(0, nb, [&](std::size_t b) {
+    std::copy(parts[b].wires.begin(), parts[b].wires.end(), out->wires_.begin() + out->wire_begin_[b * kBlock]);
+    std::copy(parts[b].vias.begin(), parts[b].vias.end(), out->vias_.begin() + out->via_begin_[b * kBlock]);
+  });
+  return out;
 }
 
 RouteUsage3D GlobalRouter::route_usage(const Design& design) const {

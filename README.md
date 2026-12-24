@@ -97,7 +97,7 @@ include/hermes/
   route/global_router.hpp   GlobalRouter (congestion oracle + router)
   route/detailed_router.hpp DetailedRouter
   route/route_usage.hpp     Layer stack + 3-D routing usage (per-layer demand/capacity in tracks, vias)
-  route/route_shapes.hpp    Wires with layer and width, and vias (EstimatedRouteModel, for viewers)
+  route/route_shapes.hpp    RouteShapes: a copy of the router's wires and vias, by layer, for viewers
   qor/qor.hpp               End-of-run QoR report: density, evenness, 3-D congestion, 3-D wirelength, maps
   track/run_tracker.hpp     Run tracking: runs, progress, stages, metrics, results -> SQLite / run server
   core/json.hpp             Minimal JSON writer
@@ -552,8 +552,8 @@ summary with map buttons), an optional **Console**, an optional
   100k cells are in view and cells are under ~2.5 px (a 1M-cell chip shows up as soon as it is loaded), (2) one
   20-byte instance per std cell, sorted into tiles so a frame draws only the
   tile rows in view with one instanced draw each, plus macros and I/O pins,
-  and (3) on zoom-in, a **detail** window of pins, wires and vias around the
-  view, built in the background and replaced as you pan.
+  and (3) a **detail** window around the view: pins on zoom-in, and wires and
+  vias of the visible layers, built in the background and replaced as you pan.
 * **Frames don't depend on design size.** Geometry goes to the GPU once per
   scene; a frame sets the view and issues a few dozen instanced draws. When
   nothing changes the app sleeps (no busy loop).
@@ -571,12 +571,20 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 
 ### Wires
 
-The GUI draws estimated wires, also after `global_route`: it does not read the
-router's own routes (`GlobalRouter::net_shapes`) yet. `route/route_shapes.hpp`'s
-`EstimatedRouteModel` builds them (star from the first pin, L per
-sink, greedy length-tier layer assignment) and a test checks that the drawn
-wires add up exactly to the per-layer wirelength and via counts of the QoR
-report's estimate. The Layers panel says the wires are estimated.
+The GUI draws the global router's own routes, each wire on the layer the router
+chose. Before `global_route` (or `flow`) there are no wires; the Layers panel
+says so. Routing layers, vias, rows and the GCell grid start hidden: turn on the
+ones to see (**All layers** / **No layers**; console: `layer M3 on`,
+`layer metals on`). Wires show at any zoom. The number next to a layer counts its
+wires in the whole design.
+
+When a routing job ends, `GlobalRouter::shapes` makes an immutable copy of all
+routes (`RouteShapes`, 10 bytes per wire), so drawing never touches the router.
+After an edit the old wires stay, with a note to route again; a new placement
+drops them. A global route goes from GCell center to GCell center and has no
+track, so the GUI shifts each net as a whole by less than half a GCell: nets stay
+in their GCells and can be told apart and clicked. A net whose pins are all in
+one GCell has no global route and no wire.
 
 Every wire has a width (`WireSegment::width`, database units) and is drawn at
 that width, but never thinner than a visible line. The width comes from the
@@ -585,11 +593,13 @@ pitch. Routing rules are the LEF `NONDEFAULTRULE` and DEF `NONDEFAULTRULES`
 entries (`Design::route_rules`, `Net::rule`); LEF/DEF and .hdb round trips keep
 them. Wires wider than their layer's default are NDR wires: they keep a thicker
 minimum line, and **Only NDR nets** in the Layers panel (console: `ndr on`)
-hides all other wires and dims the cells. The global router does not yet charge
+hides all other wires and dims the cells (and turns on all layers if none is
+on). The global router does not yet charge
 extra tracks for wide wires.
 
 Clicking a wire selects its net: the whole net is highlighted, across the whole
-die, with the clicked wire in amber, and the inspector lists the net's rule and
+die and on all layers, with the clicked wire in amber and thin lines from the
+route to the pins, and the inspector lists the net's rule and
 wire widths per layer. `App::click_target` is the one place that decides what a
 click on a wire selects. Console: `click x y` (um).
 

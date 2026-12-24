@@ -41,9 +41,8 @@ std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOpti
   // Same GCell grid as the global router.
   const BinGrid g = GlobalRouter(router).gcell_grid(d);
   auto t = std::make_shared<TechInfo>();
-  t->wires_source = "Estimated from the pin locations (star + L-shapes, greedy layer assignment), not the global router's routes; "
-                    "widths from the net's routing rule or the layer default; layers from " + st.source;
-  t->routes = EstimatedRouteModel(std::move(st), g);
+  t->stack = std::move(st);
+  t->grid = g;
   return t;
 }
 
@@ -114,6 +113,8 @@ void Session::install(std::unique_ptr<Loaded> l) {
   legalize_.reset();
   route_.reset();
   timing_.reset();
+  routes_.reset();
+  routes_version_ = 0;
   engines_ = std::make_unique<FlowEngines>();
   undo_.clear();
   ++generation_;
@@ -213,11 +214,30 @@ bool Session::start_task(std::string kind, SessionTask task, bool edits, std::st
   job_ = start_job(
       kind,
       [d, eng, out, edits, task = std::move(task)](RunControl& ctl) {
-        task(*d, *eng, ctl, *out);
+        // What the GUI draws: the routes the router holds now, whether the
+        // task finished or was cancelled halfway.
+        auto take_routes = [&] {
+          if (!edits && !out->route && !ctl.cancelled()) return;  // timing, QoR, save
+          out->routes_changed = true;
+          out->routes = eng->router.shapes(*d);
+          out->routes_version = eng->routed_version;
+        };
+        try {
+          task(*d, *eng, ctl, *out);
+        } catch (...) {
+          take_routes();
+          throw;
+        }
+        take_routes();
         // Whatever an editing task left unflushed reaches the snapshots. A
         // read-only task (route, timing, QoR) must not flush: that bumps the
         // design version and would mark the routes as out of date.
-        if (edits) d->flush();
+        if (edits) {
+          const std::uint64_t before = d->version();
+          d->flush();
+          // A flow leaves nothing unflushed after routing.
+          if (out->routes_version == before) out->routes_version = d->version();
+        }
       },
       jo);
   return true;
@@ -310,6 +330,10 @@ void Session::poll() {
     note(kind + " cancelled", log::Level::Warn);
   }
   std::shared_ptr<TaskOutput> out = std::move(task_out_);
+  if (out && out->routes_changed) {
+    routes_ = std::move(out->routes);
+    routes_version_ = out->routes_version;
+  }
   if (out && st == JobState::Done) {
     if (out->placement) placement_ = std::make_shared<PlacementResult>(*out->placement);
     if (out->legalize) legalize_ = std::make_shared<LegalizeStepResult>(*out->legalize);

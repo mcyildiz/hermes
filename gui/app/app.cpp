@@ -110,8 +110,7 @@ App::App() {
                 }});
   commands.add({"ndr", "[on|off]", "Show only wires of nets with a non-default routing rule (at any zoom)", false,
                 [this](CommandContext&, const std::vector<std::string>& a) {
-                  ndr_only = a.size() > 1 ? a[1] != "off" : !ndr_only;
-                  view_changed_ = true;
+                  set_ndr_only(a.size() > 1 ? a[1] != "off" : !ndr_only);
                   return CommandResult{true, {}, {}};
                 }});
   commands.add({"bench_frames", "<label> <n> [pan|zoom]", "Record frame times over n frames (benchmarks)", false,
@@ -411,7 +410,20 @@ int App::box_button() const {
   return -1;
 }
 
+void App::set_ndr_only(bool on) {
+  ndr_only = on;
+  // The filter is for seeing those wires: with every layer off, show all.
+  if (on && !layers.any_metal_visible()) layers.show_metals(true);
+  view_changed_ = true;
+}
+
 bool App::set_layer(std::string_view name, int visible, int selectable, std::string* why) {
+  view_changed_ = true;
+  if (name == "metals") {
+    if (visible >= 0) layers.show_metals(visible != 0);
+    for (int i = LayerSet::kFirstMetal; selectable >= 0 && i < layers.size(); ++i) layers[i].selectable = selectable != 0;
+    return true;
+  }
   const int i = layers.find(name);
   if (i < 0) {
     if (why) *why = "no layer '" + std::string(name) + "' (see 'layers')";
@@ -555,6 +567,7 @@ bool App::view_settled() const {
   if (!worker_->idle()) return false;
   if (detail_wanted_) {
     if (!detail_ || detail_->version != scene_->version) return false;
+    if (detail_->opts.routes && detail_->opts.routes != session.routes()) return false;
   }
   return true;
 }
@@ -687,7 +700,7 @@ void App::sync_design() {
   back_.clear();
   anim_active_ = false;
   requested_scene_version_ = ~std::uint64_t{0};
-  if (auto t = session.tech()) layers.set_metals(t->routes.stack());
+  if (auto t = session.tech()) layers.set_metals(t->stack);
   fit_pending_ = true;
   heatmap = -1;
   heat_src_ = nullptr;
@@ -710,7 +723,7 @@ void App::upload_scene() {
   r.upload(BufferId::Die, die);
   // GCell grid lines.
   if (auto t = session.tech()) {
-    const BinGrid& g = t->routes.grid();
+    const BinGrid& g = t->grid;
     std::vector<Instance> lines;
     const std::uint32_t gs = style::make(LayerSet::kGcellGrid);
     const float gx0 = scene_->fx(g.region().xlo), gy0 = scene_->fy(g.region().ylo);
@@ -736,30 +749,30 @@ void App::upload_detail() {
 
 void App::request_detail_if_needed() {
   detail_wanted_ = false;
-  auto tech = session.tech();
-  // NDR wires are few, so with the filter on they show at any zoom.
-  if (!scene_ || !tech || (density_mode_ && !ndr_only)) return;
-  // Wires and vias only once cells are clearly visible (else they cover
-  // everything); pins a bit later still.
+  if (!scene_) return;
+  // Pins once cells are clearly visible. Wires and vias at any zoom: their
+  // layers are off until someone turns them on to see them.
   const double cell_h_px = scene_->avg_cell_h * view_.scale;
-  const bool close = ndr_only || cell_h_px >= 16.0 || fstats.visible_cells <= 4000;
-  const bool pins = !density_mode_ && layers.visible(LayerSet::kPins) && cell_h_px >= 10.0;
-  const bool wires = close && layers.any_metal_visible();
-  const bool vias = close && layers.visible(LayerSet::kVias);
+  const bool pins = !density_mode_ && layers.visible(LayerSet::kPins) && cell_h_px >= 10.0 &&
+                    fstats.visible_cells <= 300000;
+  const auto routes = session.routes();
+  const bool wires = routes && layers.any_metal_visible();
+  const bool vias = routes && layers.visible(LayerSet::kVias);
   if (!pins && !wires && !vias) return;
-  if (fstats.visible_cells > 300000 && !ndr_only) return;  // wires would be a carpet; density/cells say more
   detail_wanted_ = true;
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
   const Rect vis{static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
                  static_cast<Dbu>(view_.cy + hh)};
-  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0);
+  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) |
+                            (wires ? static_cast<std::uint64_t>(layers.visible_mask()) << 8 : 0);
+  const auto want_routes = wires || vias ? routes : nullptr;
   auto covers = [&](const Rect& w) {
     return w.xlo <= vis.xlo && w.ylo <= vis.ylo && w.xhi >= vis.xhi && w.yhi >= vis.yhi;
   };
   const bool have = detail_ && detail_->version == scene_->version && covers(detail_->window) &&
-                    detail_layers_key_ == key;
+                    detail_->opts.routes == want_routes && detail_layers_key_ == key && !detail_pending_;
   const bool asked = detail_pending_ && covers(pending_detail_.window) && detail_layers_key_ == key &&
-                     requested_scene_version_ == scene_->version;
+                     pending_detail_.routes == want_routes && pending_detail_version_ == scene_->version;
   if (have || asked) return;
   // While a job publishes, keep a stale detail a little longer (saves work).
   if (detail_ && session.busy() && covers(detail_->window) && now_ms() - last_detail_request_ms_ < 500) return;
@@ -770,24 +783,28 @@ void App::request_detail_if_needed() {
   o.wires = wires;
   o.vias = vias;
   o.only_ndr = ndr_only;
+  o.layer_mask = layers.visible_mask();
+  o.routes = want_routes;
   pending_detail_ = o;
+  pending_detail_version_ = scene_->version;
   detail_pending_ = true;
   detail_layers_key_ = key;
   last_detail_request_ms_ = now_ms();
-  worker_->request_detail(scene_, tech, o);
+  worker_->request_detail(scene_, o);
 }
 
 void App::update_selection_geometry() {
   auto snap = scene_ ? scene_->snap : nullptr;
-  auto tech = session.tech();
-  if (!snap || !tech) return;
-  if (sel_built_ == selection && sel_version_ == snap->version()) return;
-  // A new version may have moved the clicked segment (the net stays selected).
-  if (sel_version_ != ~std::uint64_t{0}) clicked_wire.reset();
+  if (!snap) return;
+  const auto routes = session.routes();
+  if (sel_built_ == selection && sel_version_ == snap->version() && sel_routes_ == routes) return;
+  // New routes may not have the clicked segment (the net stays selected).
+  if (sel_routes_ != routes) clicked_wire.reset();
+  sel_routes_ = routes;
   sel_built_ = selection;
   sel_version_ = snap->version();
   selected_wires.clear();
-  std::vector<Instance> rects, wires, marks;
+  std::vector<Instance> rects, wires, guides, marks;
   const std::uint32_t rs = style::make(LayerSet::kStdCells);
   auto add_cell = [&](Id c) {
     const Rect b = snap->cell(c).bbox();
@@ -798,7 +815,8 @@ void App::update_selection_geometry() {
     marks.push_back({scene_->fx(q.x), scene_->fy(q.y), 3.0f, 0, style::make(LayerSet::kPins, style::kMarker)});
   };
   auto add_net = [&](Id n) {
-    net_wires(*snap, *tech, n, *scene_, wires);
+    if (routes) net_wires(*routes, n, *scene_, wires);
+    net_guides(routes.get(), n, *scene_, guides);
   };
   if (selection.kind == PickResult::Kind::Cell && static_cast<std::size_t>(selection.id) < snap->num_cells()) {
     add_cell(selection.id);
@@ -832,6 +850,7 @@ void App::update_selection_geometry() {
   }
   renderer_->upload(BufferId::SelRects, rects);
   renderer_->upload(BufferId::SelWires, wires);
+  renderer_->upload(BufferId::SelGuides, guides);
   renderer_->upload(BufferId::SelMarkers, marks);
 }
 
@@ -1057,6 +1076,12 @@ void App::render() {
       s.override_color = true;
       s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       const std::size_t nw = r.size(BufferId::SelWires);
+      s.line_px = std::max(1.0f, ui_scale * 0.5f);
+      s.color = kNetHi;
+      s.alpha = 0.7f;
+      r.draw_segments(BufferId::SelGuides, 0, r.size(BufferId::SelGuides), s);
+      s.alpha = 1.0f;
+      s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       s.color = kBackground;  // dark casing for contrast over busy areas
       s.grow_px = 2.0f;
       r.draw_segments(BufferId::SelWires, 0, nw, s);

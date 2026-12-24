@@ -1,18 +1,13 @@
 #pragma once
 
-// Wire shapes of the global router's current routes, for viewers and
-// reports that want to SEE wires (the GUI), not just usage totals.
+// Wire shapes of the global router's routes, for viewers and reports that
+// want to SEE wires (the GUI), not just usage totals.
 //
-// The router does not store routes yet (it is a stub: star from each net's
-// first pin, horizontal-then-vertical L to every other pin, no layer
-// assignment). EstimatedRouteModel reproduces exactly those routes with the
-// same greedy length-tier layer assignment build_route_usage() uses, so the
-// wires a viewer draws add up to the per-layer wirelength in the QoR report
-// (tested). When a real router keeps its routes, viewers switch to its route
-// store and this model goes away.
-//
-// The model needs only points, a layer stack and a GCell grid, so it runs
-// on design snapshots from any thread.
+// RouteShapes is an immutable copy of every net's route (GlobalRouter::
+// shapes()), so it can be read from any thread while the router works on.
+// Global routes run from GCell center to GCell center; they have a layer but
+// no track inside the GCell. Coordinates are therefore stored as GCell
+// indices (10 bytes per wire, 6 per via).
 
 #include <cstdint>
 #include <span>
@@ -36,27 +31,52 @@ struct ViaShape {
   int from = 0, to = 0;  ///< Layers (from < to): one via per cut in between.
 };
 
-class EstimatedRouteModel {
+class RouteShapes {
  public:
-  EstimatedRouteModel() = default;
-  /// `grid` is the router's GCell grid (RouteUsage3D::grid); its region
-  /// clamps pin locations as build_route_usage does.
-  EstimatedRouteModel(LayerStack stack, BinGrid grid);
+  /// A straight wire from GCell (x0, y0) to (x1, y1), x0 <= x1, y0 <= y1.
+  struct Wire {
+    std::uint16_t x0, y0, x1, y1;
+    std::uint16_t layer;      ///< Index into stack().layers.
+  };
+  /// Vias at GCell (x, y) from layer lo up to layer hi.
+  struct Via {
+    std::uint16_t x, y;
+    std::uint8_t lo, hi;
+  };
+  static_assert(sizeof(Wire) == 10 && sizeof(Via) == 6);
 
   const LayerStack& stack() const { return stack_; }
   const BinGrid& grid() const { return grid_; }
+  std::size_t num_nets() const { return wire_begin_.empty() ? 0 : wire_begin_.size() - 1; }
+  std::size_t num_wires() const { return wires_.size(); }
+  std::size_t num_vias() const { return vias_.size(); }
+  /// Wires of the whole design on one layer.
+  std::size_t wires_on(int layer) const { return per_layer_[static_cast<std::size_t>(layer)]; }
 
-  /// Appends the wires (and vias, if `vias` is given) of one net whose pin
-  /// locations are `pins` (first pin = star source). Returns the number of
-  /// segments appended. `rule` is the net's routing rule (Net::rule): it
-  /// sets the wire widths, not the topology or layers.
-  std::size_t route_net(std::span<const Point> pins, std::vector<WireSegment>& out,
-                        std::vector<ViaShape>* vias = nullptr, Id rule = kInvalidId) const;
+  /// Empty for a net the router does not know, or one inside a single GCell.
+  std::span<const Wire> wires(Id net) const { return slice(wires_, wire_begin_, net); }
+  std::span<const Via> vias(Id net) const { return slice(vias_, via_begin_, net); }
+
+  std::size_t memory_bytes() const {
+    return wires_.capacity() * sizeof(Wire) + vias_.capacity() * sizeof(Via) +
+           (wire_begin_.capacity() + via_begin_.capacity()) * sizeof(std::uint32_t);
+  }
 
  private:
+  friend class GlobalRouter;
+  template <class T>
+  static std::span<const T> slice(const std::vector<T>& v, const std::vector<std::uint32_t>& begin, Id net) {
+    const auto i = static_cast<std::size_t>(net);
+    if (net < 0 || i + 1 >= begin.size()) return {};
+    return {v.data() + begin[i], v.data() + begin[i + 1]};
+  }
+
   LayerStack stack_;
   BinGrid grid_;
-  std::vector<int> hl_, vl_;  // routable layers per direction, bottom to top
+  std::vector<std::uint32_t> wire_begin_, via_begin_;  // num nets + 1
+  std::vector<Wire> wires_;
+  std::vector<Via> vias_;
+  std::vector<std::size_t> per_layer_;
 };
 
 }  // namespace hermes

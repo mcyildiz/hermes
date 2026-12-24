@@ -190,6 +190,7 @@ int run_gui(const GuiLaunch& L) {
     glfwTerminate();
     return kGuiUnavailable;
   }
+  platform_set_app_icon();
   glfwMakeContextCurrent(win);
   glfwSwapInterval(vsync && !bench ? 1 : 0);
 

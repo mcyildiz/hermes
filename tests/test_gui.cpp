@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <string>
 #include <thread>
@@ -480,7 +481,7 @@ void test_session_flow_nonblocking() {
 }
 
 void test_session_open_hdb() {
-  const auto dir = std::filesystem::temp_directory_path() / "hermes_gui_test";
+  const auto dir = std::filesystem::temp_directory_path() / ("hermes_gui_test_" + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
   const std::string path = (dir / "t.hdb").string();
   {
@@ -490,10 +491,19 @@ void test_session_open_hdb() {
   Session s;
   std::string why;
   CHECK(s.open(path, {}, &why));
-  CHECK(!s.open(path, {}, &why));  // one job at a time
   s.wait();
   CHECK(s.has_design());
   CHECK(s.snapshot()->num_cells() == 2000 + 4);
+  CHECK(s.generation() == 1);
+  // One job at a time. This job runs until released, however fast the machine is.
+  std::promise<void> release;
+  CHECK(s.start_task("hold", [f = release.get_future().share()](Design&, FlowEngines&, RunControl&, TaskOutput&) { f.wait(); },
+                     false, &why));
+  why.clear();
+  CHECK(!s.open(path, {}, &why));
+  CHECK(why.find("a job is running (hold)") != std::string::npos);
+  release.set_value();
+  s.wait();
   CHECK(s.generation() == 1);
   CHECK(s.open(path + ".missing", {}, &why));
   s.wait();
@@ -667,7 +677,7 @@ void test_step_commands() {
   CHECK(!sr.failed() && s.last_route() && !s.last_route()->incremental);
 
   // source: a command file runs in place, before the next line.
-  const auto dir = std::filesystem::temp_directory_path() / "hermes_gui_test_source";
+  const auto dir = std::filesystem::temp_directory_path() / ("hermes_gui_test_source_" + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
   {
     std::ofstream f(dir / "steps.cmd");

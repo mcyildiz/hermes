@@ -61,10 +61,12 @@ RouteGraph::RouteGraph(const Design& d, const BinGrid& grid, const RouteUsageOpt
       const std::uint32_t e = edge_between(node(v[0], v[1]), node(v[3], v[4]));
       const auto& ls = layers_of(e);
       if (lc.empty() || std::find(ls.begin(), ls.end(), l) == ls.end()) continue;
-      const double pitch = static_cast<double>(std::max<Dbu>(1, stack_.layers[static_cast<std::size_t>(l)].pitch));
+      const double pitch = std::max(1.0, stack_.layers[static_cast<std::size_t>(l)].pitch);
       lc[e] = static_cast<float>(std::floor(std::max(0.0, rg.adjust_capacity[k]) / pitch + 1e-3));
     }
   }
+  lcap0_ = lcap_;
+  taken_.assign(static_cast<std::size_t>(L), {});
   par::parallel_for(0, E, 1 << 14, [&](std::size_t lo, std::size_t hi) {
     for (std::size_t e = lo; e < hi; ++e) {
       float c = 0.0f;
@@ -72,6 +74,26 @@ RouteGraph::RouteGraph(const Design& d, const BinGrid& grid, const RouteUsageOpt
       cap_[e] = c;
     }
   });
+}
+
+void RouteGraph::refresh_capacity(std::uint32_t e) {
+  const auto [a, b] = ends(e);
+  const auto i = static_cast<std::size_t>(a), j = static_cast<std::size_t>(b);
+  float c = 0.0f;
+  for (int layer : layers_of(e)) {
+    const auto l = static_cast<std::size_t>(layer);
+    float& lc = lcap_[l][e];
+    if (const auto& t = taken_[l]; !t.empty()) {
+      const auto& gc = gcap_[l];
+      const float full = lcap0_[l][e];
+      float left = std::min(gc[i] - t[i], gc[j] - t[j]);
+      // An edge the route file limits further.
+      if (full < std::floor(std::min(gc[i], gc[j]) + 1e-3f)) left = std::min(left, full - std::max(t[i], t[j]));
+      lc = std::clamp(std::floor(left + 1e-3f), 0.0f, full);
+    }
+    c += lc;
+  }
+  cap_[e] = c;
 }
 
 double RouteGraph::edge_length(std::uint32_t e) const {

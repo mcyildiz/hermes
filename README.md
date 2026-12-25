@@ -609,7 +609,21 @@ congestion a weight in the shared choice.
 
 **Nets inside one GCell** have no edge in the GCell graph. They get a Steiner
 tree on their real pin positions, with L shapes that share wire, on the lowest
-routing layer of each direction, and take no tracks from the graph.
+routing layer of each direction. By default they take no tracks from the graph.
+With `gr.user.local_net_tracks = true` (or `global_route local_net_tracks=1`)
+they do: the wire of all such nets in a GCell, divided by the GCell's side, is
+the number of tracks that other nets lose at its borders. An incremental route
+updates these capacities, but its repair only fixes overflow that comes from the
+nets it rerouted.
+
+**GCell size.** The automatic grid makes square GCells of `gr.user.gcell_rows`
+row heights (default 6). `gr.user.gcell_tracks = 15:M2` (console:
+`global_route gcell_tracks=15:M2`) sizes them by tracks instead: 15 pitches of M2
+wide and high, or a little more so that they fill the die. Use it where rows of
+different heights are mixed. The layer is a name from the design, `M2` for its
+`metal2` or `Metal2`, or a number from 1 at the bottom. If both are set, the
+tracks win, with a warning; `grid_x`/`grid_y` and the grid of a route file win
+over both. The placer's congestion map uses the same GCells.
 
 **Pin connections.** For longer nets the graph's route only says which GCells a
 wire runs through. The real wires follow from it: each straight wire goes where

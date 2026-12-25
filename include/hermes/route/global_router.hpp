@@ -35,8 +35,9 @@
 //
 // Nets with all pins in one GCell have no edge in that graph. They get a
 // Steiner tree on their real pin positions, with L shapes that share wire, on
-// the lowest routing layer of each direction. They take no tracks from the
-// graph's edges.
+// the lowest routing layer of each direction. With local_net_tracks, they
+// take tracks from the graph's edges: all wire of such nets in a GCell, over
+// the GCell's side, is the tracks the other nets lose at its borders.
 //
 // Real wires. The graph's routes run from GCell to GCell. The real wires of a
 // net follow from its route: each straight wire goes where it makes the net
@@ -85,6 +86,13 @@ struct GlobalRouterOptions {
   int grid_x = 0;
   int grid_y = 0;
   double gcell_rows = 6.0;
+  /// > 0: the automatic GCell side is this many tracks of `gcell_layer`
+  /// (a layer name of the design, M2 for its second layer, or a number from
+  /// 1 = bottom) instead of gcell_rows. GCells get at least this many tracks.
+  double gcell_tracks = 0.0;
+  std::string gcell_layer;
+  /// Wires of nets inside one GCell take tracks away from the other nets.
+  bool local_net_tracks = false;
   int max_grid = 1024;              ///< Auto grid cap per side.
   /// > 0: the placer's 2-D map (make_map) uses this uniform capacity per
   /// GCell in DBU of wire and `macro_blockage` (the old model). 0: the map
@@ -233,6 +241,7 @@ class GlobalRouter {
   void set_options(const GlobalRouterOptions& o) { opts_ = o; }
 
   /// The GCell grid this router uses for a design.
+  /// Throws std::runtime_error if gcell_layer is not a layer of the design.
   BinGrid gcell_grid(const Design& design) const;
 
   // --- Placer-side estimate ---------------------------------------------------

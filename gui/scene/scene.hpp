@@ -63,6 +63,15 @@ inline constexpr bool is_ndr(std::uint32_t s) { return (s & kNdr) != 0; }
 inline constexpr int layer_of(std::uint32_t s) { return static_cast<int>(s & kLayerMask); }
 }  // namespace style
 
+/// Evenly spaced tracks of one layer, in DBU. As TrackGrid, but the assumed
+/// layers of a design without layer data can have a fractional pitch.
+struct TrackLines {
+  std::int32_t layer = 0;
+  LayerDir dir = LayerDir::Horizontal;
+  double start = 0, step = 0;
+  std::int64_t count = 0;
+};
+
 /// Static technology data the viewer needs, taken from the Design once at
 /// load (it does not change while engines run).
 struct TechInfo {
@@ -71,7 +80,7 @@ struct TechInfo {
   /// Per stack layer, what the input gives (0, or negative for offset and RC,
   /// where it gives nothing; see layer_info.hpp).
   std::vector<RoutingLayer> rules;
-  std::vector<TrackGrid> tracks;     ///< Preferred-direction tracks; `layer` indexes the stack.
+  std::vector<TrackLines> tracks;     ///< Preferred-direction tracks; `layer` indexes the stack.
   std::vector<bool> tracks_derived;  ///< Per layer: from the pitch, not from the input.
   Rect die;
   std::shared_ptr<const PgNetwork> pg;  ///< Power/ground metal; layers index the stack. Null if none.

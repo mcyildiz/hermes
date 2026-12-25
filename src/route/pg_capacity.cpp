@@ -60,7 +60,7 @@ std::vector<float> pg_blocked_share(const Design& d, const PgNetwork& pg, const 
   const bool horiz = li.dir == LayerDir::Horizontal;
   const auto lz = static_cast<std::size_t>(layer);
   const RoutingLayer& rl = d.routing_layers()[lz];
-  const Dbu spacing = rl.spacing > 0 ? rl.spacing : std::max<Dbu>(0, li.pitch - li.width);
+  const Dbu spacing = rl.spacing > 0 ? rl.spacing : std::max<Dbu>(0, static_cast<Dbu>(li.pitch) - li.width);
   const Dbu eol = rl.eol_spacing > 0 ? rl.eol_spacing : spacing;
   const Dbu min_len = static_cast<Dbu>(std::ceil(mar_factor * static_cast<double>(rl.min_wire_length(li.width)) - 1e-6));
   const Dbu half = (li.width + 1) / 2;

@@ -86,6 +86,14 @@ class RouteGraph {
   std::vector<float>& hist_vec() { return hist_; }
   std::vector<std::int32_t>& layer_use_vec(int l) { return luse_[static_cast<std::size_t>(l)]; }
   void clear_usage();
+  /// Sets the tracks of layer l in GCell n that wires inside it take from the
+  /// edges. refresh_capacity() then updates the capacity of one edge.
+  void set_taken(int l, int n, float tracks) {
+    auto& t = taken_[static_cast<std::size_t>(l)];
+    if (t.empty()) t.assign(num_nodes(), 0.0f);
+    t[static_cast<std::size_t>(n)] = tracks;
+  }
+  void refresh_capacity(std::uint32_t e);
 
  private:
   BinGrid grid_;
@@ -96,6 +104,7 @@ class RouteGraph {
   std::vector<float> cap_, hist_;
   std::vector<std::int32_t> use_;
   std::vector<std::vector<float>> lcap_;
+  std::vector<std::vector<float>> lcap0_, taken_;  // before / tracks taken off by local wires (empty: none)
   std::vector<std::vector<std::int32_t>> luse_;
   std::vector<std::vector<float>> gcap_;
 };

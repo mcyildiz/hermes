@@ -495,7 +495,7 @@ CommandRegistry::CommandRegistry() {
          return ok("legalization started in the background" + in_region(region, s));
        }});
 
-  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
+  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R gcell_tracks=N:LAYER local_net_tracks=0|1 rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns; or 'region set'): reroute only there. "
        "One step alone: steiner makes Steiner trees for the next pattern step (a plain global_route always uses spanning "
@@ -513,7 +513,7 @@ CommandRegistry::CommandRegistry() {
            if (!stage) return fail("no step '" + a[1] + "' (steiner, pattern, ripup_reroute, layer_assign)");
            a.erase(a.begin() + 1);
          }
-         if (!parse_step(c, a, {"grid", "gcell_rows", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor"}, {"gr", "db.model"},
+         if (!parse_step(c, a, {"grid", "gcell_rows", "gcell_tracks", "local_net_tracks", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor"}, {"gr", "db.model"},
                          {"mode", "region"}, st, &why))
            return fail(why);
          RouteMode mode = RouteMode::Auto;

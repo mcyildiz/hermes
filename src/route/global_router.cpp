@@ -229,6 +229,12 @@ int length_tier(int n) {
   return t;
 }
 
+/// The wires of a net inside one GCell: where, and how long (DBU).
+struct LocalWires {
+  int node = -1;
+  std::uint32_t h = 0, v = 0;
+  bool operator==(const LocalWires&) const = default;
+};
 struct Saved {
   Id net;
   std::vector<std::uint32_t> edges;
@@ -237,6 +243,7 @@ struct Saved {
   GBox box;
   std::uint32_t vias;
   std::uint64_t place, length;
+  LocalWires local;
 };
 
 }  // namespace
@@ -266,6 +273,10 @@ struct GlobalRouter::State {
   std::vector<std::uint32_t> vias;
   std::vector<std::uint64_t> place;   // place_key() of the pins `vias` and `length` are for
   std::vector<std::uint64_t> length;  // real wire (real_route()), DBU
+  // With local_net_tracks (else empty): per net, its wires if inside one
+  // GCell; per GCell, their sum as the graph's capacities have it.
+  std::vector<LocalWires> local;
+  std::vector<std::int64_t> local_h, local_v;
   std::uint64_t macro_key = 0;
   float penalty = 4.0f;  // where the last full route's negotiation ended
   std::vector<std::uint8_t> oflag;  // scratch: overflowed edge in the current window
@@ -302,7 +313,7 @@ struct GlobalRouter::State {
 
   State() { listener.s = this; }
   State(const State& o)
-      : g(o.g), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length),
+      : g(o.g), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v),
         macro_key(o.macro_key), penalty(o.penalty), layered(o.layered), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
@@ -333,6 +344,7 @@ struct GlobalRouter::State {
     vias.resize(n, 0);
     place.resize(n, 0);
     length.resize(n, 0);
+    if (!local_h.empty()) local.resize(n);
   }
   void recompute_box(Id net, std::span<const int> pins) {
     GBox b;
@@ -348,11 +360,11 @@ struct GlobalRouter::State {
     const std::size_t i = static_cast<std::size_t>(net);
     if (trial && !trial_set.test(net)) {
       trial_set.mark(net);
-      saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i]});
+      saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i], local.empty() ? LocalWires{} : local[i]});
     }
     if (undo_on && !undo_set.test(net)) {
       undo_set.mark(net);
-      undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i]});
+      undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i], local.empty() ? LocalWires{} : local[i]});
     }
   }
 };
@@ -1063,8 +1075,52 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   return r;
 }
 
+/// Sets what a net inside one GCell takes from the capacities there.
+void add_local(GlobalRouter::State& s, const LocalWires& w, int sign) {
+  if (w.node < 0) return;
+  s.local_h[static_cast<std::size_t>(w.node)] += sign * static_cast<std::int64_t>(w.h);
+  s.local_v[static_cast<std::size_t>(w.node)] += sign * static_cast<std::int64_t>(w.v);
+}
+void take_local(GlobalRouter::State& s, int node) {
+  const RouteGraph& g = s.g;
+  const auto n = static_cast<std::size_t>(node);
+  if (!g.h_layers().empty()) s.g.set_taken(g.h_layers().front(), node, static_cast<float>(static_cast<double>(s.local_h[n]) / static_cast<double>(g.grid().bin_width())));
+  if (!g.v_layers().empty()) s.g.set_taken(g.v_layers().front(), node, static_cast<float>(static_cast<double>(s.local_v[n]) / static_cast<double>(g.grid().bin_height())));
+}
+void set_local(GlobalRouter::State& s, Id net, const LocalWires& w) {
+  if (s.local_h.empty()) return;
+  LocalWires& old = s.local[static_cast<std::size_t>(net)];
+  if (old == w) return;
+  add_local(s, old, -1);
+  add_local(s, w, 1);
+  RouteGraph& g = s.g;
+  for (int n : {old.node, w.node}) {
+    if (n < 0) continue;
+    take_local(s, n);
+    const int x = g.node_x(n), y = g.node_y(n);
+    if (x > 0) g.refresh_capacity(g.h_edge(x - 1, y));
+    if (x + 1 < g.nx()) g.refresh_capacity(g.h_edge(x, y));
+    if (y > 0) g.refresh_capacity(g.v_edge(x, y - 1));
+    if (y + 1 < g.ny()) g.refresh_capacity(g.v_edge(x, y));
+  }
+  old = w;
+}
+
+/// The wires of a net inside one GCell, from its real_route().
+LocalWires local_wires(const GlobalRouter::State& s, const LocalRoute& r, Id net) {
+  LocalWires w;
+  if (!s.edges[static_cast<std::size_t>(net)].empty() || r.wires.empty()) return w;
+  const auto [x, y] = s.g.grid().bin_of(r.wires.front().a);
+  w.node = s.g.node(x, y);
+  for (const WireSegment& q : r.wires) {
+    w.h += static_cast<std::uint32_t>(q.b.x - q.a.x);
+    w.v += static_cast<std::uint32_t>(q.b.y - q.a.y);
+  }
+  return w;
+}
+
 /// Wirelength and vias of nets as they are now (no vias without layers).
-void measure_net(GlobalRouter::State& s, const Design& d, Id net) {
+LocalWires measure_net(GlobalRouter::State& s, const Design& d, Id net) {
   const std::size_t i = static_cast<std::size_t>(net);
   const LocalRoute& r = real_route(d, s, net);
   s.length[i] = static_cast<std::uint64_t>(r.length());
@@ -1074,13 +1130,39 @@ void measure_net(GlobalRouter::State& s, const Design& d, Id net) {
   // must still see that.
   thread_local std::vector<int> nodes;
   s.place[i] = 0;
-  if (!net_live(d, net)) return;
+  const LocalWires w = s.local_h.empty() ? LocalWires{} : local_wires(s, r, net);
+  if (!net_live(d, net)) return w;
   pin_nodes(d, s.g, net, nodes);
   if (pin_key(nodes) == s.key[i]) s.place[i] = place_key(d, net);
+  return w;
 }
 void measure_nets(GlobalRouter::State& s, const Design& d, std::span<const Id> nets) {
+  std::vector<LocalWires> local(s.local_h.empty() ? 0 : nets.size());
   par::parallel_for(0, nets.size(), 64, [&](std::size_t lo, std::size_t hi) {
-    for (std::size_t k = lo; k < hi; ++k) measure_net(s, d, nets[k]);
+    for (std::size_t k = lo; k < hi; ++k) {
+      const LocalWires w = measure_net(s, d, nets[k]);
+      if (!local.empty()) local[k] = w;
+    }
+  });
+  for (std::size_t k = 0; k < local.size(); ++k) set_local(s, nets[k], local[k]);
+}
+/// Takes the tracks of all nets inside one GCell off the capacities.
+void take_all_local(GlobalRouter::State& s, const Design& d) {
+  s.local.assign(s.edges.size(), {});
+  s.local_h.assign(s.g.num_nodes(), 0);
+  s.local_v.assign(s.g.num_nodes(), 0);
+  par::parallel_for(0, std::min(s.edges.size(), d.num_nets()), 256, [&](std::size_t lo, std::size_t hi) {
+    std::vector<int> pins;
+    for (std::size_t n = lo; n < hi; ++n) {
+      if (!net_live(d, static_cast<Id>(n))) continue;
+      pin_nodes(d, s.g, static_cast<Id>(n), pins);
+      if (pins.size() == 1) s.local[n] = local_wires(s, real_route(d, s, static_cast<Id>(n)), static_cast<Id>(n));
+    }
+  });
+  for (const LocalWires& w : s.local) add_local(s, w, 1);
+  for (std::size_t n = 0; n < s.g.num_nodes(); ++n) take_local(s, static_cast<int>(n));
+  par::parallel_for(0, s.g.num_edges(), 1 << 14, [&](std::size_t lo, std::size_t hi) {
+    for (std::size_t e = lo; e < hi; ++e) s.g.refresh_capacity(static_cast<std::uint32_t>(e));
   });
 }
 void measure_all(GlobalRouter::State& s, const Design& d) {
@@ -1102,6 +1184,7 @@ void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
     s.vias[i] = it->vias;
     s.place[i] = it->place;
     s.length[i] = it->length;
+    set_local(s, it->net, it->local);
   }
 }
 
@@ -1124,24 +1207,6 @@ GlobalRouter& GlobalRouter::operator=(const GlobalRouter& o) {
 GlobalRouter::GlobalRouter(GlobalRouter&&) noexcept = default;
 GlobalRouter& GlobalRouter::operator=(GlobalRouter&&) noexcept = default;
 
-BinGrid GlobalRouter::gcell_grid(const Design& design) const {
-  if (!design.route_grid().empty()) return route_gcell_grid(design, {});
-  const Rect& die = design.die();
-  if (opts_.grid_x > 0 && opts_.grid_y > 0) return BinGrid(die, opts_.grid_x, opts_.grid_y);
-  const double w = static_cast<double>(std::max<Dbu>(1, die.width()));
-  const double h = static_cast<double>(std::max<Dbu>(1, die.height()));
-  double side = design.row_height() > 0 ? opts_.gcell_rows * static_cast<double>(design.row_height())
-                                        : std::max(w, h) / 64.0;
-  side = std::max(side, 1.0);
-  // At least 16 GCells per side on small dies (but none below one row).
-  const double row = design.row_height() > 0 ? static_cast<double>(design.row_height()) : 1.0;
-  auto n = [&](double len) {
-    const double lo = std::min(16.0, std::max(1.0, std::floor(len / row)));
-    return static_cast<int>(std::clamp<double>(std::round(len / side), lo, std::max(1, opts_.max_grid)));
-  };
-  return BinGrid(die, opts_.grid_x > 0 ? opts_.grid_x : n(w), opts_.grid_y > 0 ? opts_.grid_y : n(h));
-}
-
 namespace {
 RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) {
   RouteUsageOptions u;
@@ -1153,6 +1218,77 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   u.pg_mar_factor = o.pg_mar_factor;
   return u;
 }
+
+/// Index of a layer by name, else by the number at the end of the name (M2
+/// for metal2), else by position from 1; -1 if there is none.
+int find_layer(const LayerStack& st, const std::string& name) {
+  auto lower = [](std::string t) {
+    for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return t;
+  };
+  const std::string q = lower(name);
+  for (int l = 0; l < st.num_layers(); ++l)
+    if (lower(st.layers[static_cast<std::size_t>(l)].name) == q) return l;
+  const std::size_t d = q.find_last_not_of("0123456789");
+  const std::string head = d == std::string::npos ? "" : q.substr(0, d + 1), number = q.substr(head.size());
+  if (number.empty() || number.size() > 3) return -1;
+  if (head == "m" || head == "metal")
+    for (int l = 0; l < st.num_layers(); ++l) {
+      const std::string n = lower(st.layers[static_cast<std::size_t>(l)].name);
+      if (n == "m" + number || n == "metal" + number || n == "met" + number) return l;
+    }
+  const int at = std::stoi(number);
+  return head.empty() && at >= 1 && at <= st.num_layers() ? at - 1 : -1;
+}
+
+/// Says which setting makes the GCell grid if several are given.
+void warn_grid_options(const Design& d, const GlobalRouterOptions& o, const BinGrid& g) {
+  if (o.gcell_tracks <= 0.0) return;
+  const bool both = o.grid_x > 0 && o.grid_y > 0;
+  if (!d.route_grid().empty())
+    HLOG_WARN(log_grt, "gr.user.gcell_tracks is ignored: the design's route file has its own GCell grid");
+  else if (o.grid_x > 0 || o.grid_y > 0)
+    HLOG_WARN(log_grt, "gr.user.gcell_tracks is ignored{}: gr.user.grid_x and grid_y set the GCell grid", both ? "" : " in one direction");
+  else if (o.gcell_rows != GlobalRouterOptions{}.gcell_rows)
+    HLOG_WARN(log_grt, "both gr.user.gcell_tracks and gr.user.gcell_rows are set: the GCells are {:.6g} tracks of {}, gcell_rows is ignored",
+              o.gcell_tracks, o.gcell_layer);
+  if (d.route_grid().empty() && !both && std::max(g.nx(), g.ny()) >= o.max_grid)
+    HLOG_WARN(log_grt, "the GCells are larger than {:.6g} tracks of {}: gr.debug.max_grid allows {} per side", o.gcell_tracks, o.gcell_layer, o.max_grid);
+}
+}  // namespace
+
+BinGrid GlobalRouter::gcell_grid(const Design& design) const {
+  if (!design.route_grid().empty()) return route_gcell_grid(design, {});
+  const Rect& die = design.die();
+  if (opts_.grid_x > 0 && opts_.grid_y > 0) return BinGrid(die, opts_.grid_x, opts_.grid_y);
+  const double w = static_cast<double>(std::max<Dbu>(1, die.width()));
+  const double h = static_cast<double>(std::max<Dbu>(1, die.height()));
+  double side = design.row_height() > 0 ? opts_.gcell_rows * static_cast<double>(design.row_height())
+                                        : std::max(w, h) / 64.0;
+  if (opts_.gcell_tracks > 0.0) {
+    // Rounded up, and as many GCells as fit: none has fewer tracks.
+    const LayerStack st = layer_stack_for(design, usage_options(opts_, {}));
+    const int l = find_layer(st, opts_.gcell_layer);
+    if (l < 0) {
+      std::string names;
+      for (const LayerInfo& i : st.layers) names += (names.empty() ? "" : ", ") + i.name;
+      throw std::runtime_error("gr.user.gcell_tracks: no routing layer '" + opts_.gcell_layer + "' in this design (" + names + ")");
+    }
+    side = std::max(1.0, std::ceil(opts_.gcell_tracks * st.layers[static_cast<std::size_t>(l)].pitch - 1e-6));
+    auto fit = [&](double len) { return static_cast<int>(std::clamp<double>(std::floor(len / side), 1, std::max(1, opts_.max_grid))); };
+    return BinGrid(die, opts_.grid_x > 0 ? opts_.grid_x : fit(w), opts_.grid_y > 0 ? opts_.grid_y : fit(h));
+  }
+  side = std::max(side, 1.0);
+  // At least 16 GCells per side on small dies (but none below one row).
+  const double row = design.row_height() > 0 ? static_cast<double>(design.row_height()) : 1.0;
+  auto n = [&](double len) {
+    const double lo = std::min(16.0, std::max(1.0, std::floor(len / row)));
+    return static_cast<int>(std::clamp<double>(std::round(len / side), lo, std::max(1, opts_.max_grid)));
+  };
+  return BinGrid(die, opts_.grid_x > 0 ? opts_.grid_x : n(w), opts_.grid_y > 0 ? opts_.grid_y : n(h));
+}
+
+namespace {
 std::uint64_t macro_key(const Design& d) {
   std::uint64_t h = 0x6d61;
   for (const Cell& c : d.cells())
@@ -1612,6 +1748,7 @@ namespace {
 /// Empty routes on a new graph for the design as it is now.
 void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRouterOptions& o, const BinGrid& grid) {
   const auto t0 = Clock::now();
+  warn_grid_options(design, o, grid);
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   const std::size_t nn = design.num_nets();
   s.edges.assign(nn, {});
@@ -1621,6 +1758,9 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.vias.assign(nn, 0);
   s.place.assign(nn, 0);
   s.length.assign(nn, 0);
+  s.local.clear();
+  s.local_h.clear();
+  s.local_v.clear();
   s.macro_key = macro_key(design);
   s.trial = false;
   s.saved.clear();
@@ -1655,6 +1795,7 @@ std::vector<Id> net_order(GlobalRouter::State& s, const Design& design, bool ini
       hp[n] = pins.size() < 2 ? 0 : static_cast<std::uint32_t>(b.x1 - b.x0 + b.y1 - b.y0);
     }
   });
+  if (init && s.made_with.local_net_tracks) take_all_local(s, design);
   std::vector<Id> order;
   order.reserve(nn);
   for (std::size_t n = 0; n < nn; ++n)
@@ -1945,7 +2086,7 @@ bool GlobalRouter::routes_current(const Design& design) const {
   if (!s.routed || s.edges.size() != design.num_nets() || macro_key(design) != s.macro_key) return false;
   const GlobalRouterOptions& m = s.made_with;
   if (m.first_routing_layer != opts_.first_routing_layer || m.macro_blocked_layers != opts_.macro_blocked_layers ||
-      m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor)
+      m.local_net_tracks != opts_.local_net_tracks || m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor)
     return false;
   const BinGrid g = gcell_grid(design);
   if (g.nx() != s.g.nx() || g.ny() != s.g.ny() || g.region() != s.g.grid().region()) return false;
@@ -2019,6 +2160,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
         s.key[static_cast<std::size_t>(n)] = 0;
         s.vias[static_cast<std::size_t>(n)] = 0;
         s.place[static_cast<std::size_t>(n)] = s.length[static_cast<std::size_t>(n)] = 0;
+        set_local(s, n, {});
         continue;
       }
       nets.push_back(n);
@@ -2069,6 +2211,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
   const float pen = opts_.incremental_penalty > 0 ? static_cast<float>(opts_.incremental_penalty) : s.penalty;
   const Region Fr(F, nullptr, s.g.nx());
   std::vector<std::uint8_t> rerouted(nets.size(), 0);
+  std::vector<Id> done_nets;
   bool ok = !run_speculative(
                  s, design, opts_, pen, nets, F, false, opts_.layer_assignment, false, ctl,
                  [&](std::uint32_t) { return Fr; },
@@ -2085,9 +2228,11 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
       if (!rerouted[k]) continue;
       pin_nodes(design, s.g, nets[k], pins);
       s.key[static_cast<std::size_t>(nets[k])] = pin_key(pins);
-      measure_net(s, design, nets[k]);
     }
   });
+  for (std::size_t k = 0; k < nets.size(); ++k)
+    if (rerouted[k]) done_nets.push_back(nets[k]);
+  measure_nets(s, design, done_nets);
   res.nets_rerouted = nets.size() - skipped;
   res.nets_skipped = skipped;
   const double t_reroute = since(t0);
@@ -2212,14 +2357,15 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
   const std::size_t checked = all ? nn : s.dirty.size();
   s.dirty.clear();
   s.dirty_all = false;
+  // First these: with local_net_tracks they change the capacities.
+  for (Id n : inside) s.save(n);
+  measure_nets(s, design, inside);
   RerouteResult res;
   if (!cand.empty()) {
     RerouteRequest req;
     req.nets = std::move(cand);
     res = reroute(design, req, ctl);
   }
-  for (Id n : inside) s.save(n);
-  measure_nets(s, design, inside);
   res.nets_local = inside.size();
   res.seconds = since(t0);
   HLOG_DEBUG_ID(log_inc, "GRT-0023", "update: checked {} nets, {} changed GCells, {:.4f} s", checked,
@@ -2477,7 +2623,13 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
           if (y > 0) d += use_l(l, g.v_edge(x, y - 1));
           if (y + 1 < ny) d += use_l(l, g.v_edge(x, y));
         }
-        dem[g.node(x, y)] = static_cast<float>(0.5 * d);
+        d *= 0.5;
+        if (!s.local_h.empty()) {
+          const auto n = static_cast<std::size_t>(g.node(x, y));
+          if (in_h && l == g.h_layers().front()) d += static_cast<double>(s.local_h[n]) / static_cast<double>(g.grid().bin_width());
+          if (in_v && l == g.v_layers().front()) d += static_cast<double>(s.local_v[n]) / static_cast<double>(g.grid().bin_height());
+        }
+        dem[g.node(x, y)] = static_cast<float>(d);
       }
   });
   // Vias per cut and GCell.
@@ -2517,11 +2669,41 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
 // --- Options -------------------------------------------------------------------
 
 namespace {
+/// "15:M2", "15 M2" or "15 tracks of M2"; "0" for none.
+void parse_gcell_tracks(const std::string& text, GlobalRouterOptions& r) {
+  std::vector<std::string> w(1);
+  for (char c : text) {
+    if (c == ':' || c == ' ' || c == '\t') {
+      if (!w.back().empty()) w.emplace_back();
+    } else {
+      w.back() += c;
+    }
+  }
+  if (w.back().empty()) w.pop_back();
+  if (w.size() == 4 && w[1] == "tracks" && w[2] == "of") w.erase(w.begin() + 1, w.begin() + 3);
+  if (w.size() == 1 && OptionValue::number(w[0]) == 0.0) {
+    r.gcell_tracks = 0.0;
+    r.gcell_layer.clear();
+    return;
+  }
+  if (w.size() != 2) throw ConfigError("expected tracks and a layer, such as 15:M2, got '" + text + "'");
+  const double n = OptionValue::number(w[0]);
+  at_least(1).check(n, w[0]);
+  r.gcell_tracks = n;
+  r.gcell_layer = w[1];
+}
+
 const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, [](auto& o) {
   using R = GlobalRouterOptions;
   o.user("grid_x", &R::grid_x, "GCells across; 0 = automatic", at_least(0)).shorts({"grid"});
   o.user("grid_y", &R::grid_y, "GCells up; 0 = automatic", at_least(0)).shorts({"grid"});
   o.user("gcell_rows", &R::gcell_rows, "Automatic grid: GCell side in row heights", above(0)).shorts({"gcell_rows"});
+  o.custom(OptionLevel::User, "gcell_tracks", "TRACKS:LAYER",
+           [](R& r, const OptionValue& v) { parse_gcell_tracks(v.as_text(), r); },
+           [](const R& r) { return r.gcell_tracks > 0 ? std::format("{:.6g}:{}", r.gcell_tracks, r.gcell_layer) : std::string("0"); },
+           "Automatic grid: GCell side in tracks of a layer, such as 15:M2, instead of gcell_rows; 0 = off")
+      .shorts({"gcell_tracks"});
+  o.user("local_net_tracks", &R::local_net_tracks, "Nets inside one GCell use up tracks").shorts({"local_net_tracks"});
   o.user("first_routing_layer", &R::first_routing_layer, "Lowest layer used for routing; 0 = the bottom one", at_least(0));
   o.user("max_iterations", &R::max_iterations, "Most rip-up and reroute iterations of a full route", at_least(0)).shorts({"rrr_iters"});
   o.user("stall_iterations", &R::stall_iterations, "Stop when this many iterations gain too little; 0 = never", at_least(0));

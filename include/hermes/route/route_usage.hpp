@@ -34,7 +34,7 @@ namespace hermes {
 struct LayerInfo {
   std::string name;
   LayerDir dir = LayerDir::Horizontal;
-  Dbu pitch = 0;          ///< Track pitch used for capacity (DBU).
+  double pitch = 0;       ///< Track pitch used for capacity (DBU; whole unless assumed).
   bool routable = true;   ///< false: pin access only (no global-route demand).
   Dbu width = 0;          ///< Default wire width (> 0; half the pitch when the input gives none).
 };

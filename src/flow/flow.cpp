@@ -130,6 +130,10 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("grid_x", o.router.grid_x).kv("grid_y", o.router.grid_y).kv("capacity_per_gcell", o.router.capacity_per_gcell);
   j.kv("macro_blockage", o.router.macro_blockage).kv("first_routing_layer", o.router.first_routing_layer);
   j.kv("macro_blocked_layers", o.router.macro_blocked_layers);
+  j.key("pg_reserve").begin_array();
+  for (double r : o.router.pg_reserve) j.value(r);
+  j.end_array();
+  j.kv("pg_mar_factor", o.router.pg_mar_factor);
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);
   j.kv("stall_min_gain", o.router.stall_min_gain).kv("chunk_nets", o.router.chunk_nets);
   j.end_object();

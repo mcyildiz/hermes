@@ -74,6 +74,7 @@ struct TechInfo {
   std::vector<TrackGrid> tracks;     ///< Preferred-direction tracks; `layer` indexes the stack.
   std::vector<bool> tracks_derived;  ///< Per layer: from the pitch, not from the input.
   Rect die;
+  std::shared_ptr<const PgNetwork> pg;  ///< Power/ground metal; layers index the stack. Null if none.
 };
 
 /// A float image over a world rectangle (row-major, y up).
@@ -146,6 +147,8 @@ struct DetailOptions {
   std::uint32_t layer_mask = 0xffffffffu;
   /// The router's routes; without them there are no wires or vias.
   std::shared_ptr<const RouteShapes> routes;
+  /// Power/ground metal to include (layers of layer_mask only); null = none.
+  std::shared_ptr<const PgNetwork> pg;
   std::size_t max_segments = 4000000;  ///< Budget (wires; vias too); Detail::truncated if exceeded.
 };
 
@@ -160,6 +163,8 @@ struct Detail {
   /// wires of display layer L are [layer_begin[L], layer_begin[L + 1]).
   std::vector<std::uint32_t> layer_begin;
   std::vector<Instance> vias;     ///< Markers (Vias layer).
+  std::vector<Instance> pg;       ///< PG rectangles as read (vias: their pads), sorted by display layer.
+  std::vector<std::uint32_t> pg_begin;  ///< As layer_begin, for pg.
   std::size_t nets = 0;           ///< Nets with a wire or via here.
   std::size_t ndr_wires = 0;      ///< Wires with style::kNdr.
   bool truncated = false;

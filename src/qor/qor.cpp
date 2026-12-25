@@ -391,6 +391,8 @@ QorReport compute_qor(const Design& d, const QorOptions& o, const RouteUsage3D* 
     RouteUsageOptions uo;
     uo.grid_x = gx;
     uo.grid_y = gy;
+    uo.pg_reserve = o.pg_reserve;
+    uo.pg_mar_factor = o.pg_mar_factor;
     built = build_route_usage(d, uo);
     u = &built;
     q.seconds.emplace_back("route usage", since(t0));

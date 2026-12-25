@@ -230,6 +230,26 @@ void parse_layer_rc_blob(const std::uint8_t* p, std::size_t n, std::vector<Routi
   }
 }
 
+// End-of-line spacing and minimum area of each layer.
+std::vector<std::uint8_t> layer_rules_blob(std::span<const RoutingLayer> layers) {
+  BlobWriter w;
+  w.put<std::uint64_t>(layers.size());
+  for (const RoutingLayer& l : layers) {
+    w.put(l.eol_spacing);
+    w.put(l.min_area);
+  }
+  return std::move(w.b);
+}
+
+void parse_layer_rules_blob(const std::uint8_t* p, std::size_t n, std::vector<RoutingLayer>& layers) {
+  BlobReader r{p, n};
+  if (r.get<std::uint64_t>() != layers.size()) throw ParseError("design file: bad route.layer_rules section");
+  for (RoutingLayer& l : layers) {
+    l.eol_spacing = r.get<Dbu>();
+    l.min_area = r.get<double>();
+  }
+}
+
 // Tracks: count, then per grid: layer, direction, start, step, count.
 std::vector<std::uint8_t> tracks_blob(std::span<const TrackGrid> tracks) {
   BlobWriter w;
@@ -320,6 +340,76 @@ CellEdgeRules parse_edge_rules_blob(const std::uint8_t* p, std::size_t n) {
   r.vec(e.left);
   r.vec(e.right);
   return e;
+}
+
+// Power/ground: nets, via types and spacing tables in one blob; the shapes
+// themselves are the column sections pg.wire.* and pg.via.*.
+std::vector<std::uint8_t> pg_blob(const PgNetwork& pg) {
+  BlobWriter w;
+  const auto text = [&](const std::string& s) { w.vec(std::vector<char>(s.begin(), s.end())); };
+  w.put<std::uint64_t>(pg.nets.size());
+  for (const auto& n : pg.nets) {
+    w.put(static_cast<std::uint8_t>(n.use));
+    text(n.name);
+  }
+  w.put<std::uint64_t>(pg.via_defs.size());
+  for (const auto& v : pg.via_defs) {
+    text(v.name);
+    w.put<std::uint64_t>(v.pads.size());
+    for (const auto& p : v.pads) {
+      w.put(p.layer);
+      w.put(p.box.xlo);
+      w.put(p.box.ylo);
+      w.put(p.box.xhi);
+      w.put(p.box.yhi);
+    }
+  }
+  w.put<std::uint64_t>(pg.spacing.size());
+  for (const auto& t : pg.spacing) {
+    w.vec(t.widths);
+    w.vec(t.lengths);
+    w.vec(t.spacing);
+  }
+  return std::move(w.b);
+}
+
+PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n) {
+  BlobReader r{p, n};
+  PgNetwork pg;
+  const auto count = [&] {
+    const std::uint64_t k = r.get<std::uint64_t>();
+    if (k > n) throw ParseError("design file: bad pg.info section");
+    return static_cast<std::size_t>(k);
+  };
+  const auto text = [&](std::string& s) {
+    std::vector<char> v;
+    r.vec(v);
+    s.assign(v.begin(), v.end());
+  };
+  pg.nets.resize(count());
+  for (auto& u : pg.nets) {
+    u.use = static_cast<PgNetwork::Use>(std::min<int>(r.get<std::uint8_t>(), 2));
+    text(u.name);
+  }
+  pg.via_defs.resize(count());
+  for (auto& v : pg.via_defs) {
+    text(v.name);
+    v.pads.resize(count());
+    for (auto& q : v.pads) {
+      q.layer = r.get<std::int32_t>();
+      q.box.xlo = r.get<Dbu>();
+      q.box.ylo = r.get<Dbu>();
+      q.box.xhi = r.get<Dbu>();
+      q.box.yhi = r.get<Dbu>();
+    }
+  }
+  pg.spacing.resize(count());
+  for (auto& t : pg.spacing) {
+    r.vec(t.widths);
+    r.vec(t.lengths);
+    r.vec(t.spacing);
+  }
+  return pg;
 }
 
 RouteGrid parse_route_blob(const std::uint8_t* p, std::size_t n) {
@@ -474,9 +564,25 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
   if (!d.routing_layers().empty()) {
     s.push_back(out_blob("route.layers", layers_blob(d.routing_layers())));
     s.push_back(out_blob("route.layer_rc", layer_rc_blob(d.routing_layers())));
+    s.push_back(out_blob("route.layer_rules", layer_rules_blob(d.routing_layers())));
   }
   if (!d.tracks().empty()) s.push_back(out_blob("route.tracks", tracks_blob(d.tracks())));
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
+  if (const PgNetwork* pg = d.pg().get()) {
+    s.push_back(out_blob("pg.info", pg_blob(*pg)));
+    const std::span<const PgNetwork::Wire> w = pg->wires;
+    s.push_back(out_col<Dbu>("pg.wire.xlo", w.size(), kDelta | kShuffle, [w](std::size_t i) { return w[i].box.xlo; }));
+    s.push_back(out_col<Dbu>("pg.wire.ylo", w.size(), kDelta | kShuffle, [w](std::size_t i) { return w[i].box.ylo; }));
+    s.push_back(out_col<Dbu>("pg.wire.w", w.size(), kShuffle, [w](std::size_t i) { return w[i].box.width(); }));
+    s.push_back(out_col<Dbu>("pg.wire.h", w.size(), kShuffle, [w](std::size_t i) { return w[i].box.height(); }));
+    s.push_back(out_col<std::int32_t>("pg.wire.net", w.size(), kShuffle, [w](std::size_t i) { return w[i].net; }));
+    s.push_back(out_col<std::int32_t>("pg.wire.layer", w.size(), kShuffle, [w](std::size_t i) { return w[i].layer; }));
+    const std::span<const PgNetwork::Via> v = pg->vias;
+    s.push_back(out_col<Dbu>("pg.via.x", v.size(), kDelta | kShuffle, [v](std::size_t i) { return v[i].at.x; }));
+    s.push_back(out_col<Dbu>("pg.via.y", v.size(), kDelta | kShuffle, [v](std::size_t i) { return v[i].at.y; }));
+    s.push_back(out_col<std::int32_t>("pg.via.def", v.size(), kShuffle, [v](std::size_t i) { return v[i].def; }));
+    s.push_back(out_col<std::int32_t>("pg.via.net", v.size(), kShuffle, [v](std::size_t i) { return v[i].net; }));
+  }
   // Only designs with non-default rules carry these two.
   if (!d.route_rules().empty()) {
     s.push_back(out_blob("route.rules", rules_blob(d.route_rules())));
@@ -959,6 +1065,26 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   sinks["row.num_sites"] = vec_sink(row_n, false);
   sinks["row.orient"] = vec_sink(row_o, false);
   sinks["row.site"] = vec_sink(row_site, false);
+  PgNetwork pg;
+  if (layout.count("pg.info")) {
+    const auto rows_of = [&](const char* tag) { return layout.count(tag) ? static_cast<std::size_t>(layout.at(tag).e->count) : 0; };
+    const std::size_t nw = rows_of("pg.wire.xlo"), nv = rows_of("pg.via.x");
+    pg.wires.resize(nw);
+    pg.vias.resize(nv);
+    using W = PgNetwork::Wire;
+    using V = PgNetwork::Via;
+    sinks["pg.wire.xlo"] = field_sink<Dbu>(pg.wires, nw, "pg.wire.xlo", [](W& w, Dbu v) { w.box.xlo = v; });
+    sinks["pg.wire.ylo"] = field_sink<Dbu>(pg.wires, nw, "pg.wire.ylo", [](W& w, Dbu v) { w.box.ylo = v; });
+    // Sizes for now: the corners follow once all columns are in.
+    sinks["pg.wire.w"] = field_sink<Dbu>(pg.wires, nw, "pg.wire.w", [](W& w, Dbu v) { w.box.xhi = v; });
+    sinks["pg.wire.h"] = field_sink<Dbu>(pg.wires, nw, "pg.wire.h", [](W& w, Dbu v) { w.box.yhi = v; });
+    sinks["pg.wire.net"] = field_sink<std::int32_t>(pg.wires, nw, "pg.wire.net", [](W& w, std::int32_t v) { w.net = v; });
+    sinks["pg.wire.layer"] = field_sink<std::int32_t>(pg.wires, nw, "pg.wire.layer", [](W& w, std::int32_t v) { w.layer = v; });
+    sinks["pg.via.x"] = field_sink<Dbu>(pg.vias, nv, "pg.via.x", [](V& u, Dbu v) { u.at.x = v; });
+    sinks["pg.via.y"] = field_sink<Dbu>(pg.vias, nv, "pg.via.y", [](V& u, Dbu v) { u.at.y = v; });
+    sinks["pg.via.def"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.def", [](V& u, std::int32_t v) { u.def = v; });
+    sinks["pg.via.net"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.net", [](V& u, std::int32_t v) { u.net = v; });
+  }
 
   // Match sections to sinks; collect the chunk jobs.
   struct Job {
@@ -983,7 +1109,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   par::parallel_for_each(0, prepares.size(), [&](std::size_t i) { prepares[i](); });
   for (const auto& [tag, L] : layout) {
     if (!sinks.count(tag) && tag != "meta" && tag != "route.grid" && tag != "route.layers" && tag != "route.rules" &&
-        tag.rfind("x.", 0) != 0) {
+        tag != "pg.info" && tag.rfind("x.", 0) != 0) {
       HLOG_VERBOSE(lg_hdb, "{}: skipping unknown section '{}' (written by a newer hermes?)", path, tag);
     }
   }
@@ -1071,7 +1197,26 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
         const auto rc = read_whole("route.layer_rc");
         parse_layer_rc_blob(rc.data(), rc.size(), layers);
       }
+      if (layout.count("route.layer_rules")) {
+        const auto b2 = read_whole("route.layer_rules");
+        parse_layer_rules_blob(b2.data(), b2.size(), layers);
+      }
       d.set_routing_layers(std::move(layers));
+    }
+    if (layout.count("pg.info")) {
+      const auto b = read_whole("pg.info");
+      PgNetwork info = parse_pg_blob(b.data(), b.size());
+      for (PgNetwork::Wire& w : pg.wires) {
+        w.box.xhi += w.box.xlo;
+        w.box.yhi += w.box.ylo;
+      }
+      info.wires = std::move(pg.wires);
+      info.vias = std::move(pg.vias);
+      try {
+        d.set_pg(std::make_shared<const PgNetwork>(std::move(info)));
+      } catch (const std::invalid_argument& e) {
+        throw ParseError(path + ": " + e.what());
+      }
     }
     if (layout.count("route.tracks")) {
       const auto b = read_whole("route.tracks");

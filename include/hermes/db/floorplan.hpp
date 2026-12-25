@@ -45,6 +45,16 @@ struct RoutingLayer {
   double res_sq = -1.0;    ///< Sheet resistance, ohm/square (RESISTANCE RPERSQ).
   double cap_area = -1.0;  ///< Area capacitance, pF/um^2 (CAPACITANCE CPERSQDIST).
   double cap_edge = -1.0;  ///< Fringe capacitance per edge, pF/um (EDGECAPACITANCE).
+  Dbu eol_spacing = 0;     ///< Spacing at the end of a default-width wire (SPACING ... ENDOFLINE; 0 = not given).
+  double min_area = 0.0;   ///< Minimum area of a shape, DBU^2 (AREA; 0 = not given).
+
+  /// Shortest default-width wire that can be made: its minimum area over its
+  /// width, and no less than its width.
+  Dbu min_wire_length(Dbu wire_width) const {
+    if (wire_width <= 0) return 0;
+    const Dbu l = static_cast<Dbu>(min_area / static_cast<double>(wire_width) + 0.999999);
+    return l > wire_width ? l : wire_width;
+  }
 };
 
 /// Routing tracks of one layer (DEF TRACKS): `count` parallel lines at
@@ -65,6 +75,75 @@ struct RouteRule {
   std::string name;
   std::vector<Dbu> width, spacing;
   bool from_lef = false;   ///< Defined by the technology LEF (a DEF writer need not repeat it).
+};
+
+/// Power/ground (and other special-net) metal of the input: DEF SPECIALNETS
+/// rails, straps and vias. Input data that never changes while engines run,
+/// so a Design holds it by shared pointer: copies of the design and the GUI
+/// share one instance. Layers index Design::routing_layers(). Shapes may
+/// overlap each other (a via's enclosure lies on its strap, stacked vias
+/// repeat a pad); who uses them must count merged metal once.
+struct PgNetwork {
+  enum class Use : std::uint8_t { Other, Power, Ground };
+  struct Net {
+    std::string name;
+    Use use = Use::Other;
+  };
+  /// A rail, strap or other rectangle.
+  struct Wire {
+    Rect box;
+    std::int32_t net = 0;
+    std::int32_t layer = 0;
+  };
+  /// The metal of a via type around its origin: the cut array plus the
+  /// enclosure, one entry per rectangle and layer. Orientation is applied.
+  struct ViaDef {
+    struct Pad {
+      std::int32_t layer = 0;
+      Rect box;
+    };
+    std::string name;
+    std::vector<Pad> pads;
+  };
+  struct Via {
+    Point at;
+    std::int32_t def = 0;
+    std::int32_t net = 0;
+  };
+  /// Spacing to a wide shape of one layer (LEF SPACINGTABLE
+  /// PARALLELRUNLENGTH): a shape wider than widths[i] and longer than
+  /// lengths[j] needs spacing[i * lengths.size() + j]. Empty = the layer's
+  /// default spacing.
+  struct SpacingTable {
+    std::vector<Dbu> widths, lengths, spacing;
+    /// Spacing next to `box`; `base` without a table entry.
+    Dbu at(const Rect& box, Dbu base) const {
+      return at(box, box.width() < box.height() ? box.height() : box.width(), base);
+    }
+    /// The same for a wire that runs along `box` for `len` only.
+    Dbu at(const Rect& box, Dbu len, Dbu base) const {
+      const Dbu w = box.width() < box.height() ? box.width() : box.height();
+      std::size_t i = widths.size(), j = 0;
+      for (std::size_t k = 0; k < widths.size(); ++k)
+        if (w > widths[k]) i = k;
+      if (i == widths.size() || lengths.empty()) return base;
+      for (std::size_t k = 0; k < lengths.size(); ++k)
+        if (len > lengths[k]) j = k;
+      const Dbu s = spacing[i * lengths.size() + j];
+      return s > base ? s : base;
+    }
+  };
+
+  std::vector<Net> nets;
+  std::vector<Wire> wires;
+  std::vector<ViaDef> via_defs;
+  std::vector<Via> vias;
+  std::vector<SpacingTable> spacing;  ///< Per routing layer (may be empty).
+
+  bool empty() const { return wires.empty() && vias.empty(); }
+  std::size_t memory_bytes() const {
+    return wires.capacity() * sizeof(Wire) + vias.capacity() * sizeof(Via);
+  }
 };
 
 /// Minimum gaps between the facing left/right edges of two cells in a row,

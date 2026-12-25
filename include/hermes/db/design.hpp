@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -159,6 +160,13 @@ class Design {
   /// (Net::rule).
   void set_route_rules(std::vector<RouteRule> rules);
   std::span<const RouteRule> route_rules() const { return route_rules_; }
+
+  /// Power/ground metal of the input (DEF SPECIALNETS); null if it has none.
+  /// Shared, not copied, between copies of the design. Throws
+  /// std::invalid_argument for shapes on unknown layers, nets or via types
+  /// (set the routing layers first).
+  void set_pg(std::shared_ptr<const PgNetwork> pg);
+  const std::shared_ptr<const PgNetwork>& pg() const { return pg_; }
 
   /// Cell edge spacing rules of the library (empty() if it has none).
   void set_cell_edge_rules(CellEdgeRules rules);
@@ -388,6 +396,7 @@ class Design {
   std::vector<TrackGrid> tracks_;
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
+  std::shared_ptr<const PgNetwork> pg_;
   NameTable master_names_;
   std::vector<Id> cell_master_;     ///< cell id -> master_names_ id (may be short)
 

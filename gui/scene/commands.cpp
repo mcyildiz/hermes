@@ -66,6 +66,23 @@ bool parse_numbers(std::string t, std::vector<double>& v) {
   return true;
 }
 
+/// pg_reserve=20 or 0,0,10,10,20,20: percent of each layer's tracks kept free
+/// for power/ground, bottom to top (one number: all layers).
+bool parse_pg_reserve(const std::string& t, std::vector<double>& out, std::string* why) {
+  std::vector<double> v;
+  bool good = parse_numbers(t, v) && !v.empty();
+  for (double& x : v) {
+    good = good && x >= 0 && x <= 100;
+    x /= 100.0;
+  }
+  if (!good) {
+    *why = "pg_reserve must be a percentage (0 to 100) for all layers, or one per layer, bottom to top, with commas";
+    return false;
+  }
+  out = std::move(v);
+  return true;
+}
+
 /// density_regions=x0,y0,x1,y1,limit[,x0,y0,x1,y1,limit ...], microns.
 bool parse_density_regions(const std::string& t, double dbu_per_um, std::vector<DensityRegion>& out, std::string* why) {
   std::vector<double> v;
@@ -90,6 +107,7 @@ bool apply_flow_opt(FlowOptions& f, const std::string& kv, double dbu_per_um, st
   }
   const std::string k = kv.substr(0, eq);
   if (k == "density_regions") return parse_density_regions(kv.substr(eq + 1), dbu_per_um, f.placer.density_regions, why);
+  if (k == "pg_reserve") return parse_pg_reserve(kv.substr(eq + 1), f.router.pg_reserve, why);
   double v = 0;
   if (!parse_double(kv.substr(eq + 1), v)) {
     *why = "bad number in '" + kv + "'";
@@ -106,13 +124,14 @@ bool apply_flow_opt(FlowOptions& f, const std::string& kv, double dbu_per_um, st
   else if (k == "keep_placed") f.placer.keep_placed = v != 0;
   else if (k == "timing") f.placer.timing_interval = static_cast<int>(v);
   else if (k == "routability") f.placer.routability_interval = static_cast<int>(v);
+  else if (k == "pg_mar_factor" && v >= 0) f.router.pg_mar_factor = v;
   else if (k == "grid") f.router.grid_x = f.router.grid_y = static_cast<int>(v);
   else if (k == "qor") f.report_qor = v != 0;
   else if (k == "clock") f.clock_period_ps = v;
   else if (k == "refine") f.placer.refine_iterations = static_cast<int>(v);
   else {
     *why = "unknown flow option '" + k +
-           "' (density density_regions padding iters overflow route dr dp legalize refine keep_placed timing routability grid clock qor)";
+           "' (density density_regions padding iters overflow route dr dp legalize refine keep_placed timing routability grid pg_reserve pg_mar_factor clock qor)";
     return false;
   }
   return true;
@@ -204,11 +223,22 @@ bool placer_kv(const Kv& kv, double dbu_per_um, PlacerOptions& p, std::string* w
 
 /// Router option keys; true in *changed if any was given.
 bool router_kv(const Kv& kv, GlobalRouterOptions& o, bool* changed, std::string* why) {
-  *changed = kv.has("grid") || kv.has("gcell_rows") || kv.has("rrr_iters") || kv.has("layer_assignment");
+  *changed = kv.has("grid") || kv.has("gcell_rows") || kv.has("rrr_iters") || kv.has("layer_assignment") ||
+             kv.has("pg_reserve") || kv.has("pg_mar_factor");
+  if (auto it = kv.m.find("pg_reserve"); it != kv.m.end() && !parse_pg_reserve(it->second, o.pg_reserve, why)) return false;
   if (kv.has("grid")) {
     double g = 0;
     if (!kv_num(kv, "grid", g, why)) return false;
     o.grid_x = o.grid_y = static_cast<int>(g);
+  }
+  if (kv.has("pg_mar_factor")) {
+    double f = 0;
+    if (!kv_num(kv, "pg_mar_factor", f, why)) return false;
+    if (f < 0) {
+      *why = "pg_mar_factor must be 0 or more";
+      return false;
+    }
+    o.pg_mar_factor = f;
   }
   return kv_set(kv, "gcell_rows", o.gcell_rows, why) && kv_set(kv, "rrr_iters", o.max_iterations, why) &&
          kv_set(kv, "layer_assignment", o.layer_assignment, why);
@@ -394,15 +424,17 @@ CommandRegistry::CommandRegistry() {
          return ok("legalization started in the background");
        }});
 
-  add({"global_route", "[mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N]",
+  add({"global_route", "[mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns): reroute only there. "
-       "Router options force a full route",
+       "Router options force a full route. pg_reserve: percent of each layer's tracks kept free for power/ground on "
+       "a design without PG shapes, one number or one per layer from the bottom. pg_mar_factor (default 2): a gap between PG shapes along a track is used only from 2 x end-of-line "
+       "spacing + K x the shortest legal wire (minimum area / width). Both stay set until the next load",
        false, [](CommandContext& c, const std::vector<std::string>& a) {
          Kv kv;
          std::string why;
          if (!parse_kv(a, 1, kv, &why) ||
-             !only_keys(kv, {"mode", "region", "grid", "gcell_rows", "rrr_iters", "layer_assignment"}, &why))
+             !only_keys(kv, {"mode", "region", "grid", "gcell_rows", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor"}, &why))
            return fail(why);
          RouteMode mode = RouteMode::Auto;
          if (auto it = kv.m.find("mode"); it != kv.m.end()) {

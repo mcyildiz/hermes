@@ -10,7 +10,8 @@
 //
 //   capacity(layer, g) = tracks crossing GCell g in the layer's direction
 //                        (GCell height / pitch for a horizontal layer),
-//                        reduced under blockages
+//                        reduced under blockages and by the tracks that
+//                        power/ground metal takes (src/route/pg_capacity.hpp)
 //   demand(layer, g)   = wire length on the layer inside g / GCell length
 //                        along the direction (1.0 = one full track used)
 //
@@ -69,6 +70,16 @@ struct RouteUsageOptions {
   /// Macros block layers [0, macro_blocked_layers) (clamped so the top two
   /// layers stay open). Ignored with a route file that lists blockages.
   int macro_blocked_layers = 4;
+  /// Share of each layer's tracks kept free for power/ground on designs that
+  /// have no PG shapes (Design::pg() is null, e.g. Bookshelf): 0 .. 1 per
+  /// layer, bottom to top. One value counts for all layers, missing ones
+  /// are 0. Ignored, with a warning, when the design has PG shapes.
+  std::vector<double> pg_reserve;
+  /// Pessimism when closing the gaps that PG shapes leave along a track: a
+  /// gap counts as free only if a wire this many times the shortest legal
+  /// one (minimum area / width) fits between its two end-of-line spacings.
+  /// Shorter ones are legal but too hard for a router to hit.
+  double pg_mar_factor = 2.0;
 };
 
 /// The layer stack for a design: LEF routing layers, else the route file's
@@ -101,7 +112,8 @@ BinGrid route_gcell_grid(const Design& d, const RouteUsageOptions& o = {});
 
 /// Capacity in tracks per [layer][gcell] on `grid`: tracks of the layer's
 /// direction crossing the GCell, reduced by blockages (route-file blockages,
-/// else macros on the lowest layers). GCells blocked to within 1e-4 of fully
+/// else macros on the lowest layers) and by power/ground: the PG shapes of
+/// the design, or RouteUsageOptions::pg_reserve. GCells blocked to within 1e-4 of fully
 /// get exactly 0 (no near-zero capacities that blow up utilization). The
 /// global router and build_route_usage() share it, so routed and estimated
 /// usage have the same capacities.

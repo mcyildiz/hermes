@@ -31,7 +31,7 @@ struct ViewXform {
   double world_per_px() const { return 1.0 / scale; }
 };
 
-enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Tracks, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Count };
+enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Tracks, Pg, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Count };
 enum class ImageId : int { Density, Heatmap, Count };
 
 struct DrawStyle {

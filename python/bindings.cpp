@@ -952,6 +952,8 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("res_sq", &RoutingLayer::res_sq, "Sheet resistance, ohm/square (< 0 = not given).")
       .def_readwrite("cap_area", &RoutingLayer::cap_area, "Area capacitance, pF/um^2 (< 0 = not given).")
       .def_readwrite("cap_edge", &RoutingLayer::cap_edge, "Edge capacitance, pF/um (< 0 = not given).")
+      .def_readwrite("eol_spacing", &RoutingLayer::eol_spacing, "End-of-line spacing, DBU (0 = not given).")
+      .def_readwrite("min_area", &RoutingLayer::min_area, "Minimum area, DBU^2 (0 = not given).")
       .def("__repr__", [](const RoutingLayer& l) {
         return "<RoutingLayer " + l.name + (l.dir == LayerDir::Horizontal ? " H" : " V") + " pitch " +
                std::to_string(l.pitch) + ">";
@@ -1179,6 +1181,12 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("macro_blockage", &GlobalRouterOptions::macro_blockage)
       .def_readwrite("first_routing_layer", &GlobalRouterOptions::first_routing_layer)
       .def_readwrite("macro_blocked_layers", &GlobalRouterOptions::macro_blocked_layers)
+      .def_readwrite("pg_reserve", &GlobalRouterOptions::pg_reserve,
+                     "Share of tracks (0..1) kept free for power/ground per layer, bottom to top (one value: all "
+                     "layers); for designs without PG shapes.")
+      .def_readwrite("pg_mar_factor", &GlobalRouterOptions::pg_mar_factor,
+                     "A gap between PG shapes along a track is usable from 2 x end-of-line spacing + this many times "
+                     "the shortest legal wire (minimum area / width).")
       .def_readwrite("max_iterations", &GlobalRouterOptions::max_iterations)
       .def_readwrite("stall_iterations", &GlobalRouterOptions::stall_iterations)
       .def_readwrite("stall_min_gain", &GlobalRouterOptions::stall_min_gain)

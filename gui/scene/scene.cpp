@@ -1,6 +1,7 @@
 #include "gui/scene/scene.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -415,6 +416,50 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
       const auto nv = static_cast<std::ptrdiff_t>(std::min(o.max_segments - d.vias.size(), p.vias.size()));
       d.vias.insert(d.vias.end(), p.vias.begin(), p.vias.begin() + nv);
     }
+  }
+  // Power/ground rectangles that meet the window: a count per block and
+  // layer, then each block writes its own part, by layer.
+  if (o.pg) {
+    constexpr int L = LayerSet::kMaxLayers;
+    const PgNetwork& P = *o.pg;
+    const std::size_t nw = P.wires.size(), n = nw + P.vias.size();
+    constexpr std::size_t kBlock = std::size_t{1} << 14;
+    const std::size_t nb = (n + kBlock - 1) / kBlock;
+    const auto each = [&](std::size_t b, auto&& f) {
+      const auto rect = [&](std::int32_t layer, const Rect& r) {
+        const int dl = metal_display_layer(layer);
+        if (dl >= L || !((o.layer_mask >> dl) & 1u) || !r.overlaps(w)) return;
+        f(dl, r);
+      };
+      for (std::size_t i = b * kBlock, e = std::min(n, i + kBlock); i < e; ++i) {
+        if (i < nw) {
+          rect(P.wires[i].layer, P.wires[i].box);
+          continue;
+        }
+        const auto& v = P.vias[i - nw];
+        for (const auto& p : P.via_defs[static_cast<std::size_t>(v.def)].pads)
+          rect(p.layer, {v.at.x + p.box.xlo, v.at.y + p.box.ylo, v.at.x + p.box.xhi, v.at.y + p.box.yhi});
+      }
+    };
+    std::vector<std::array<std::size_t, L>> pos(nb);
+    par::parallel_for_each(0, nb, [&](std::size_t b) {
+      pos[b].fill(0);
+      each(b, [&](int l, const Rect&) { ++pos[b][static_cast<std::size_t>(l)]; });
+    });
+    std::size_t total = 0;
+    d.pg_begin.assign(L + 1, 0);
+    for (std::size_t l = 0; l < L; ++l) {
+      for (auto& p : pos) total += std::exchange(p[l], total);
+      d.pg_begin[l + 1] = static_cast<std::uint32_t>(std::min(total, o.max_segments));
+    }
+    d.truncated = d.truncated || total > o.max_segments;
+    d.pg.resize(std::min(total, o.max_segments));
+    par::parallel_for_each(0, nb, [&](std::size_t b) {
+      each(b, [&](int l, const Rect& r) {
+        const std::size_t k = pos[b][static_cast<std::size_t>(l)]++;
+        if (k < d.pg.size()) d.pg[k] = {sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(l, style::kFixed)};
+      });
+    });
   }
   // Stable counting sort of the wires by layer, so lower metals draw first.
   {

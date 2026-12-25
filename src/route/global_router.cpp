@@ -827,6 +827,8 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   u.grid_y = g.ny();
   u.first_routing_layer = o.first_routing_layer;
   u.macro_blocked_layers = o.macro_blocked_layers;
+  u.pg_reserve = o.pg_reserve;
+  u.pg_mar_factor = o.pg_mar_factor;
   return u;
 }
 std::uint64_t macro_key(const Design& d) {

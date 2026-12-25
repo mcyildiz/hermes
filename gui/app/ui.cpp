@@ -320,6 +320,8 @@ void layers_panel(App& app, float x, float y, float h) {
         return det && app.detail_wanted() ? count_str(det->pins.size()) : "";
       case LayerKind::Vias:
         return det && app.detail_wanted() ? count_str(det->vias.size()) : "";
+      case LayerKind::Pg:
+        return tech && tech->pg ? count_str(tech->pg->wires.size() + tech->pg->vias.size()) : "";
       case LayerKind::Metal:
         // Of the whole design, also while hidden: tells which layers have wires.
         if (routes && i - LayerSet::kFirstMetal < routes->stack().num_layers())
@@ -355,7 +357,7 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::PushID(i);
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
-      if (l.kind == LayerKind::Tracks || l.kind == LayerKind::Wires) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
+      if (l.kind == LayerKind::Tracks || l.kind == LayerKind::Wires || l.kind == LayerKind::Pg) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
       else color_swatch("##c", l.color);
       if (l.kind == LayerKind::Metal && tech && l.metal < tech->stack.num_layers())
         direction_mark(l.color, tech->stack.layers[static_cast<std::size_t>(l.metal)].dir == LayerDir::Horizontal);
@@ -374,6 +376,7 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::Checkbox("##v", &l.visible);
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip(l.kind == LayerKind::Tracks  ? "Show the routing tracks of the layers that are on"
+                          : l.kind == LayerKind::Pg     ? "Show the power/ground rails, straps and via enclosures of the layers that are on"
                           : l.kind == LayerKind::Wires ? "Show the wires and vias of the layers that are on (key: W).\n"
                                                          "Off: the layers stay on for the overflow view and the tracks."
                                                        : "Show %s",
@@ -404,6 +407,14 @@ void layers_panel(App& app, float x, float y, float h) {
       for (int i = 0; tech && i < L.num_metals(); ++i)
         derived |= L.visible(L.metal_layer(i)) && tech->tracks_derived[static_cast<std::size_t>(i)];
       if (!why && derived) why = "Tracks: derived from the pitch, the design has none.";
+      ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+      if (why) ImGui::TextWrapped("%s", why);
+      ImGui::PopStyleColor();
+    }
+    if (L.visible(LayerSet::kPg)) {
+      const char* why = !tech || !tech->pg         ? "PG: this design has no power/ground shapes."
+                        : !L.any_metal_visible() ? "PG: turn on the layers to see it for."
+                                                 : nullptr;
       ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
       if (why) ImGui::TextWrapped("%s", why);
       ImGui::PopStyleColor();

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string_view>
@@ -191,6 +192,109 @@ void test_capacity_snaps_blocked_gcells() {
   for (int l = 0; l < 4; ++l) CHECK(cap[static_cast<std::size_t>(l)][0] == 0.0f);
   CHECK(cap[4][0] > 0.0f);
   CHECK(cap[1][4] > 0.0f);
+}
+
+/// 10 GCells of 1000 along M2, each with 10 tracks (50, 150, ... 950). M2:
+/// width 50, spacing 50, end-of-line spacing 60, shortest wire 200.
+Design pg_design(std::vector<Rect> m2, bool with_tracks = true) {
+  Design d("pg");
+  d.set_die({0, 0, 10000, 1000});
+  d.set_row_height(100);
+  RoutingLayer m;
+  m.name = "M1";
+  m.dir = LayerDir::Vertical;
+  m.pitch = 100;
+  m.width = m.spacing = 50;
+  m.eol_spacing = 60;
+  m.min_area = 50 * 200;
+  std::vector<RoutingLayer> layers{m, m};
+  layers[1].name = "M2";
+  layers[1].dir = LayerDir::Horizontal;
+  d.set_routing_layers(layers);
+  if (with_tracks) {
+    TrackGrid t;
+    t.layer = 1;
+    t.dir = LayerDir::Horizontal;
+    t.start = 50;
+    t.step = 100;
+    t.count = 10;
+    d.set_tracks({t});
+  }
+  auto pg = std::make_shared<PgNetwork>();
+  pg->nets.push_back({"VDD", PgNetwork::Use::Power});
+  for (const Rect& r : m2) pg->wires.push_back({r, 0, 1});
+  d.set_pg(pg);
+  return d;
+}
+std::vector<float> m2_capacity(const Design& d, RouteUsageOptions o = {}) {
+  o.grid_x = 10;
+  o.grid_y = 1;
+  return layer_capacity(d, layer_stack_for(d, o), BinGrid(d.die(), 10, 1), o)[1];
+}
+bool near(double a, double b) { return std::abs(a - b) < 1e-3; }
+
+void test_pg_blocks_tracks() {
+  // A rail between tracks 450 and 550 blocks both; metal inside it is free.
+  const Rect rail{0, 475, 10000, 525};
+  CHECK(near(m2_capacity(pg_design({rail}))[1], 8));
+  CHECK(near(m2_capacity(pg_design({rail, rail, {1200, 480, 1400, 520}}))[1], 8));
+  // An enclosure sticking out blocks 350 and 650 as well, over its length
+  // plus the end-of-line spacing on both sides.
+  CHECK(near(m2_capacity(pg_design({rail, {1200, 400, 1300, 600}}))[1], 8 - 2 * 0.22));
+  // Exactly minimum spacing to a track is legal: 50 / 2 + 50 = 75.
+  CHECK(near(m2_capacity(pg_design({{0, 525, 10000, 575}}))[1], 9));
+  CHECK(near(m2_capacity(pg_design({{0, 524, 10000, 576}}))[1], 7));
+  CHECK(near(m2_capacity(pg_design({{0, 525, 10000, 576}}))[1], 8));
+  CHECK(near(m2_capacity(pg_design({{0, 525, 10000, 625}}))[1], 8));
+  // Two rails with one track between them, legal for a wire: it stays.
+  CHECK(near(m2_capacity(pg_design({{0, 425, 10000, 475}, {0, 625, 10000, 675}}))[1], 8));
+  // Without DEF TRACKS: length over pitch. [474, 526] +- 75 is 201 positions.
+  CHECK(near(m2_capacity(pg_design({{0, 475, 10000, 525}}, false))[1], 10 - 1.99));
+}
+
+void test_pg_gaps_along_tracks() {
+  // Two via enclosures on the track at 550.
+  const auto two = [](Dbu gap) { return pg_design({{1000, 540, 1100, 560}, {1100 + gap, 540, 1200 + gap, 560}}); };
+  RouteUsageOptions o;
+  CHECK(o.pg_mar_factor == 2.0 && GlobalRouterOptions{}.pg_mar_factor == 2.0);
+  // Default: closed below 2 * 60 + 2 * 200 = 520.
+  CHECK(near(m2_capacity(two(519), o)[1], 10 - 0.779));
+  CHECK(near(m2_capacity(two(520), o)[1], 10 - 0.380));
+  CHECK(near(m2_capacity(two(520), o)[0], 10 - 0.060));
+  // The factor scales the wire length only: 2 * 60 + 1 * 200 = 320.
+  o.pg_mar_factor = 1.0;
+  CHECK(near(m2_capacity(two(319), o)[1], 10 - 0.579));
+  CHECK(near(m2_capacity(two(320), o)[1], 10 - 0.380));
+  // Across a GCell border too.
+  const Design b = pg_design({{1700, 540, 1800, 560}, {2200, 540, 2300, 560}});
+  o.pg_mar_factor = 2.0;
+  CHECK(near(m2_capacity(b, o)[1], 10 - 0.360) && near(m2_capacity(b, o)[2], 10 - 0.360));
+  // PG metal over a macro that blocks the layer is not counted twice.
+  Design m = pg_design({{0, 475, 10000, 525}});
+  const Id c = m.add_cell("ram", 3000, 1000, true);
+  m.move_cell(c, {0, 0});
+  m.flush();
+  o.macro_blocked_layers = 4;
+  const auto cap = m2_capacity(m, o);
+  const auto plain = m2_capacity(pg_design({{0, 475, 10000, 525}}), o);
+  CHECK(cap[5] == plain[5] && cap[1] >= 0.0f);
+}
+
+void test_pg_reserve() {
+  Design d = make(500);
+  RouteUsageOptions o;
+  const LayerStack st = layer_stack_for(d, o);
+  const BinGrid g(d.die(), 4, 4);
+  const auto base = layer_capacity(d, st, g, o);
+  o.pg_reserve = {0.2};
+  const auto all = layer_capacity(d, st, g, o);
+  o.pg_reserve = {0, 0, 0.5};
+  const auto one = layer_capacity(d, st, g, o);
+  CHECK(near(all[1][5], 0.8 * base[1][5]) && near(all[3][5], 0.8 * base[3][5]));
+  CHECK(one[1][5] == base[1][5] && near(one[2][5], 0.5 * base[2][5]) && one[3][5] == base[3][5]);
+  // Ignored where the design has its own PG shapes.
+  const Design p = pg_design({{0, 475, 10000, 525}});
+  CHECK(m2_capacity(p, o) == m2_capacity(p));
 }
 
 void test_full_route_connects_and_is_consistent() {
@@ -641,6 +745,9 @@ int main(int argc, char** argv) {
   } tests[] = {
       {"capacity_snaps_blocked_gcells", test_capacity_snaps_blocked_gcells},
       {"full_route_connects_and_is_consistent", test_full_route_connects_and_is_consistent},
+      {"pg_blocks_tracks", test_pg_blocks_tracks},
+      {"pg_gaps_along_tracks", test_pg_gaps_along_tracks},
+      {"pg_reserve", test_pg_reserve},
       {"deterministic_across_threads", test_deterministic_across_threads},
       {"congested_reroute_deterministic", test_congested_reroute_deterministic},
       {"rip_up_and_reroute_reduces_overflow", test_rip_up_and_reroute_reduces_overflow},

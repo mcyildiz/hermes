@@ -77,6 +77,13 @@ struct GlobalRouterOptions {
   /// RouteUsageOptions).
   int first_routing_layer = 1;
   int macro_blocked_layers = 4;
+  /// Tracks kept free for power/ground where the design has no PG shapes
+  /// (see RouteUsageOptions::pg_reserve).
+  std::vector<double> pg_reserve;
+  /// A gap between PG shapes along a track is usable if it is at least
+  /// 2 * end-of-line spacing + pg_mar_factor * shortest legal wire (see
+  /// RouteUsageOptions::pg_mar_factor).
+  double pg_mar_factor = 2.0;
 
   // --- Routing --------------------------------------------------------------
   int initial_rounds = 8;           ///< Pattern-route rounds (each reads the usage of the previous ones).

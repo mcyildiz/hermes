@@ -607,7 +607,15 @@ net already has costs nothing. `gr.debug.pattern_overlap = false` goes back to
 choosing connection by connection; `gr.private.pattern_congestion` gives
 congestion a weight in the shared choice.
 
-**Steiner trees** are made on request only, for a pattern step run by hand:
+**Nets inside one GCell** have no edge in the GCell graph. They get a Steiner
+tree on their real pin positions, with L shapes that share wire, on the lowest
+routing layer of each direction. Their wires and vias count in the wirelength,
+the via count and the QoR report, and the GUI draws them, but they take no
+tracks from the graph. The pieces from a longer net's pins to its GCell centers
+are not wires of the route. Route files for the ISPD 2008 script leave these
+nets out: its format has only tile-to-tile routes, for every router.
+
+**Steiner trees** for longer nets are made on request only, for a pattern step run by hand:
 
 ```
 global_route steiner         # trees, with their length against the MST
@@ -869,7 +877,7 @@ After an edit the old wires stay, with a note to route again; a new placement
 drops them. A global route goes from GCell center to GCell center and has no
 track, so the GUI shifts each net as a whole by less than half a GCell: nets stay
 in their GCells and can be told apart and clicked. A net whose pins are all in
-one GCell has no global route and no wire.
+one GCell is routed on its real pin positions, and its wires are drawn there.
 
 Every wire has a width (`WireSegment::width`, database units) and is drawn at
 that width, but never thinner than a visible line. The width comes from the

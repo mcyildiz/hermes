@@ -8,6 +8,8 @@
 // Global routes run from GCell center to GCell center; they have a layer but
 // no track inside the GCell. Coordinates are therefore stored as GCell
 // indices (10 bytes per wire, 6 per via).
+// Nets with all pins in one GCell are routed on their real pin positions:
+// their wires and vias are LocalWire and LocalVia, in DBU.
 
 #include <cstdint>
 #include <span>
@@ -44,22 +46,37 @@ class RouteShapes {
     std::uint8_t lo, hi;
   };
   static_assert(sizeof(Wire) == 10 && sizeof(Via) == 6);
+  /// A wire and a via stack inside one GCell, in DBU from the lower left
+  /// corner of grid().region().
+  struct LocalWire {
+    std::int32_t x0, y0, x1, y1;
+    std::int32_t layer;
+  };
+  struct LocalVia {
+    std::int32_t x, y;
+    std::int32_t lo, hi;
+  };
 
   const LayerStack& stack() const { return stack_; }
   const BinGrid& grid() const { return grid_; }
   std::size_t num_nets() const { return wire_begin_.empty() ? 0 : wire_begin_.size() - 1; }
-  std::size_t num_wires() const { return wires_.size(); }
-  std::size_t num_vias() const { return vias_.size(); }
+  std::size_t num_wires() const { return wires_.size() + local_wires_.size(); }
+  std::size_t num_vias() const { return vias_.size() + local_vias_.size(); }
   /// Wires of the whole design on one layer.
   std::size_t wires_on(int layer) const { return per_layer_[static_cast<std::size_t>(layer)]; }
 
   /// Empty for a net the router does not know, or one inside a single GCell.
   std::span<const Wire> wires(Id net) const { return slice(wires_, wire_begin_, net); }
   std::span<const Via> vias(Id net) const { return slice(vias_, via_begin_, net); }
+  /// Only for a net inside a single GCell.
+  std::span<const LocalWire> local_wires(Id net) const { return slice(local_wires_, local_wire_begin_, net); }
+  std::span<const LocalVia> local_vias(Id net) const { return slice(local_vias_, local_via_begin_, net); }
 
   std::size_t memory_bytes() const {
     return wires_.capacity() * sizeof(Wire) + vias_.capacity() * sizeof(Via) +
-           (wire_begin_.capacity() + via_begin_.capacity()) * sizeof(std::uint32_t);
+           local_wires_.capacity() * sizeof(LocalWire) + local_vias_.capacity() * sizeof(LocalVia) +
+           (wire_begin_.capacity() + via_begin_.capacity() + local_wire_begin_.capacity() + local_via_begin_.capacity()) *
+               sizeof(std::uint32_t);
   }
 
  private:
@@ -76,6 +93,9 @@ class RouteShapes {
   std::vector<std::uint32_t> wire_begin_, via_begin_;  // num nets + 1
   std::vector<Wire> wires_;
   std::vector<Via> vias_;
+  std::vector<std::uint32_t> local_wire_begin_, local_via_begin_;  // num nets + 1
+  std::vector<LocalWire> local_wires_;
+  std::vector<LocalVia> local_vias_;
   std::vector<std::size_t> per_layer_;
 };
 

@@ -653,7 +653,20 @@ void test_shapes_match_routes() {
       r.net_shapes(d, net, w, &v);
       const auto sw = sh->wires(net);
       const auto sv = sh->vias(net);
-      CHECK(sw.size() == w.size() && sv.size() == v.size());
+      const auto lw = sh->local_wires(net);
+      const auto lv = sh->local_vias(net);
+      CHECK(sw.size() + lw.size() == w.size() && sv.size() + lv.size() == v.size());
+      CHECK(sw.empty() || lw.empty());
+      const Point o{g.region().xlo, g.region().ylo};
+      for (std::size_t k = 0; k < std::min(w.size(), lw.size()); ++k) {
+        const auto& q = lw[k];
+        const Point a{o.x + q.x0, o.y + q.y0}, b{o.x + q.x1, o.y + q.y1};
+        differ += a != w[k].a || b != w[k].b || q.layer != w[k].layer || g.bin_of(a) != g.bin_of(b);
+        wrong_dir += (sh->stack().layers[static_cast<std::size_t>(q.layer)].dir == LayerDir::Horizontal) != (q.y0 == q.y1);
+        wl[static_cast<std::size_t>(q.layer)] += static_cast<double>(q.x1 - q.x0 + q.y1 - q.y0);
+        ++count[static_cast<std::size_t>(q.layer)];
+      }
+      for (const auto& q : lv) vias += static_cast<std::uint64_t>(q.hi - q.lo);
       for (std::size_t k = 0; k < std::min(w.size(), sw.size()); ++k) {
         const auto& q = sw[k];
         differ += g.bin_rect(q.x0, q.y0).center() != w[k].a || g.bin_rect(q.x1, q.y1).center() != w[k].b ||
@@ -680,6 +693,124 @@ void test_shapes_match_routes() {
   d.flush();
   r.update(d);
   check();
+}
+
+/// Joins what the wires and vias of a net connect; true if all its pins
+/// (on layer 0) are in one piece and no two wires overlap.
+bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v) {
+  std::vector<std::size_t> up(w.size() + v.size());
+  std::iota(up.begin(), up.end(), std::size_t{0});
+  auto find = [&](std::size_t a) {
+    while (up[a] != a) a = up[a] = up[up[a]];
+    return a;
+  };
+  auto on = [](const WireSegment& s, Point p) {
+    return p.x >= s.a.x && p.x <= s.b.x && p.y >= s.a.y && p.y <= s.b.y;
+  };
+  for (std::size_t i = 0; i < v.size(); ++i)
+    for (std::size_t k = 0; k < w.size(); ++k)
+      if (w[k].layer >= v[i].from && w[k].layer <= v[i].to && on(w[k], v[i].at)) up[find(w.size() + i)] = find(k);
+  for (std::size_t i = 0; i < w.size(); ++i)
+    for (std::size_t k = i + 1; k < w.size(); ++k)
+      if (w[i].layer == w[k].layer && std::max(w[i].a.x, w[k].a.x) <= std::min(w[i].b.x, w[k].b.x) &&
+          std::max(w[i].a.y, w[k].a.y) <= std::min(w[i].b.y, w[k].b.y))
+        return false;
+  std::size_t root = up.size();
+  for (Id p : d.net_pins(net)) {
+    std::size_t at = up.size();
+    for (std::size_t i = 0; i < v.size(); ++i)
+      if (v[i].from == 0 && v[i].at == pin_location(d, p)) at = find(w.size() + i);
+    if (at == up.size() || (root != up.size() && at != root)) return false;
+    root = at;
+  }
+  return true;
+}
+
+// Nets inside one GCell: connected on the real pin positions, no longer than
+// a spanning tree and no shorter than the half-perimeter, in the totals, and
+// kept up to date by update(), trials and full routes alike.
+void test_nets_inside_one_gcell() {
+  Design d = make(8000);
+  GlobalRouter r(opts());
+  const GlobalRouteResult res = r.route(d);
+  auto check = [&](const GlobalRouter& gr) {
+    const RouteGraph& g = *gr.graph();
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    std::size_t nets = 0, bad = 0, multi = 0;
+    double wl = 0.0;
+    std::uint64_t vias = 0;
+    for (std::size_t n = 0; n < d.num_nets(); ++n) {
+      const Id net = static_cast<Id>(n);
+      if (d.net(net).removed || d.net_pins(net).size() < 2 || pin_nodes(d, g, net).size() != 1) continue;
+      w.clear();
+      v.clear();
+      gr.net_shapes(d, net, w, &v);
+      double len = 0.0;
+      for (const auto& s : w) len += static_cast<double>(s.b.x - s.a.x + s.b.y - s.a.y);
+      for (const auto& s : v) vias += static_cast<std::uint64_t>(s.to - s.from);
+      const auto pins = d.net_pins(net);
+      const bool apart = std::any_of(pins.begin(), pins.end(), [&](Id p) { return pin_location(d, p) != pin_location(d, pins[0]); });
+      double star = 0.0;
+      for (Id p : pins) {
+        const Point a = pin_location(d, p), b = pin_location(d, pins[0]);
+        star += static_cast<double>(std::abs(a.x - b.x) + std::abs(a.y - b.y));
+      }
+      bad += len < static_cast<double>(net_hpwl(d, net)) || len > star || (apart && !local_net_ok(d, net, w, v)) || !gr.net_edges(net).empty();
+      multi += pins.size() > 2;
+      wl += len;
+      ++nets;
+    }
+    const GlobalRouteResult t = gr.stats();
+    CHECK(nets > 100 && multi > 10 && bad == 0);
+    CHECK(t.local_nets == nets && t.local_wirelength == wl && t.local_vias == vias);
+    CHECK(t.wirelength > wl && t.vias > vias && t.nets_routed > nets);
+    return t;
+  };
+  const GlobalRouteResult t0 = check(r);
+  CHECK(res.local_nets == t0.local_nets && res.wirelength == t0.wirelength && res.vias == t0.vias);
+
+  // A cell that moves inside its GCell: only the nets that live there change.
+  const RouteGraph& g = *r.graph();
+  Id cell = kInvalidId;
+  for (Id c = 0; c < static_cast<Id>(d.num_cells()) && cell == kInvalidId; ++c) {
+    if (!d.cell(c).movable() || d.cell(c).is_macro) continue;
+    bool stays = true, local = false;
+    for (Id p : d.cell_pins(c)) {
+      const Id n = d.pin(p).net;
+      if (n == kInvalidId) continue;
+      local |= d.net_pins(n).size() > 1 && pin_nodes(d, g, n).size() == 1;
+      stays &= g.grid().bin_of(pin_location(d, p)) == g.grid().bin_of(pin_location(d, p) + Point{1, 0});
+    }
+    if (stays && local) cell = c;
+  }
+  CHECK(cell != kInvalidId);
+  if (cell == kInvalidId) return;
+  const Point home = d.cell(cell).loc;
+  const auto before = routes(d, r);
+  r.begin_trial();
+  d.move_cell(cell, home + Point{1, 0});
+  d.flush();
+  CHECK(r.routes_current(d));
+  const RerouteResult u = r.update(d);
+  CHECK(u.nets_local > 0 && u.nets_rerouted == 0 && before == routes(d, r));
+  check(r);
+  CHECK(r.update(d).nets_local == 0);
+  d.move_cell(cell, home);
+  d.flush();
+  r.rollback_trial();
+  CHECK(r.update(d).nets_local == 0);
+  const GlobalRouteResult t1 = check(r);
+  CHECK(t1.wirelength == t0.wirelength && t1.vias == t0.vias);
+  // Cells that leave their GCell and come back; then the same as a new router.
+  for (Id c = 0; c < 60; ++c) d.move_cell(c, d.cell(c + 1000).loc);
+  d.flush();
+  r.update(d);
+  const GlobalRouteResult t2 = check(r);
+  GlobalRouter fresh(opts());
+  fresh.route(d);
+  const GlobalRouteResult t3 = check(fresh);
+  CHECK(t2.local_nets == t3.local_nets && t2.local_wirelength == t3.local_wirelength && t2.local_vias == t3.local_vias);
 }
 
 // Every wire has a width: the layer's default, or that of the net's rule.
@@ -998,6 +1129,7 @@ int main(int argc, char** argv) {
       {"route_usage_matches_stats", test_route_usage_matches_stats},
       {"wire_widths", test_wire_widths},
       {"shapes_match_routes", test_shapes_match_routes},
+      {"nets_inside_one_gcell", test_nets_inside_one_gcell},
       {"placer_map_in_tracks", test_placer_map_in_tracks},
       {"routability_feedback_on_track_map", test_routability_feedback_on_track_map},
   };

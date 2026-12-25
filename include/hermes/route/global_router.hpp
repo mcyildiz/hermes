@@ -33,6 +33,12 @@
 // chunks, so the result does not depend on the thread count. Finally each straight run of a net is put on the layer of
 // its direction with the least overflow, then the least utilization.
 //
+// Nets with all pins in one GCell have no edge in that graph. They get a
+// Steiner tree on their real pin positions, with L shapes that share wire, on
+// the lowest routing layer of each direction. Their wires and vias count in
+// the totals and the shapes, but take no tracks from the graph's edges. (The
+// pieces from a longer net's pins to its GCell centers are not counted.)
+//
 // Locality. Every reroute takes a fence (default: the whole grid). Only
 // route edges with both ends inside the fence are ripped up; the rest of a
 // net's route is kept and its cut ends become terminals, so a region reroute
@@ -142,7 +148,11 @@ struct GlobalRouterOptions {
 struct GlobalRouteResult {
   double total_overflow = 0.0;      ///< 2-D edge overflow, tracks.
   double max_utilization = 0.0;     ///< 2-D edges with capacity.
-  double wirelength = 0.0;          ///< In DBU (GCell-center to GCell-center).
+  /// In DBU: GCell center to GCell center, plus local_wirelength.
+  double wirelength = 0.0;
+  std::size_t local_nets = 0;       ///< Nets with all pins in one GCell (included in nets_routed).
+  double local_wirelength = 0.0;    ///< Their wire, DBU (included in wirelength).
+  std::uint64_t local_vias = 0;     ///< Their vias (included in vias).
   std::size_t overflow_edges = 0;
   std::uint64_t vias = 0;
   double layer_overflow = 0.0;      ///< 3-D (per layer) edge overflow after layer assignment.
@@ -185,6 +195,7 @@ struct RerouteRequest {
 struct RerouteResult {
   std::size_t nets_rerouted = 0;
   std::size_t nets_repaired = 0;    ///< Rip-ups of other nets during repair (a net can count per iteration).
+  std::size_t nets_local = 0;       ///< update(): nets rerouted inside their only GCell (nothing else changes).
   std::size_t nets_skipped = 0;     ///< Could not be connected inside the fence (kept as they were).
   int iterations = 0;
   // With RerouteRequest::report:
@@ -249,7 +260,8 @@ class GlobalRouter {
                                RunControl* ctl = nullptr, bool report = false);
   /// Brings the routes up to date with the design: routes new nets, drops
   /// removed ones and reroutes nets whose pin GCells changed (pins that moved
-  /// within their GCell cost nothing). Attached (attach()), only the nets the
+  /// within their GCell cost nothing, unless all of the net's pins are in it:
+  /// then its short route is made again). Attached (attach()), only the nets the
   /// design reported dirty are checked; otherwise every net is (cheap: one
   /// hash per net). A changed floorplan or grid triggers a full route().
   RerouteResult update(const Design& design, RunControl* ctl = nullptr);
@@ -280,7 +292,8 @@ class GlobalRouter {
   /// Total 2-D overflow inside a DBU rectangle (edges with both ends in it).
   double overflow_in(const Rect& area) const;
   /// Wires (GCell center to center, merged runs, on their layers) and vias
-  /// of one net, for viewers.
+  /// of one net, for viewers. A net inside one GCell (no net_edges()): its
+  /// wires between the pins where they are now.
   void net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
                   std::vector<ViaShape>* vias = nullptr) const;
   /// An immutable copy of all routes with their layers, safe to read from

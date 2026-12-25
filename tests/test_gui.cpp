@@ -207,6 +207,9 @@ void test_detail_window() {
     const auto a = R.grid().bin_of({die.xlo + static_cast<Dbu>(w.x0), die.ylo + static_cast<Dbu>(w.y0)});
     const auto b = R.grid().bin_of({die.xlo + static_cast<Dbu>(w.x1), die.ylo + static_cast<Dbu>(w.y1)});
     bool found = false;
+    for (const auto& r : R.local_wires(all->wire_nets[i]))
+      found |= std::abs(static_cast<double>(r.x0) - w.x0) < 1 && std::abs(static_cast<double>(r.y0) - w.y0) < 1 &&
+               std::abs(static_cast<double>(r.x1) - w.x1) < 1 && std::abs(static_cast<double>(r.y1) - w.y1) < 1 && r.layer == metal;
     for (const auto& r : R.wires(all->wire_nets[i]))
       found |= r.x0 == a.first && r.y0 == a.second && r.x1 == b.first && r.y1 == b.second && r.layer == metal;
     off_cell += !found;

@@ -1,5 +1,6 @@
 #include "hermes/route/global_router.hpp"
 
+#include "local_route.hpp"
 #include "net_tree.hpp"
 
 #include <algorithm>
@@ -31,6 +32,7 @@ using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
 constexpr std::uint8_t kNoLayer = 0xff;
+constexpr std::uint32_t kNotLocal = 0xffffffff;
 /// How far (GCells) a Steiner point may move off a blocked or full GCell.
 constexpr int kSteinerRadius = 6;
 
@@ -209,6 +211,29 @@ std::uint64_t pin_key(std::span<const int> nodes) {
   return h;
 }
 
+/// Key of the pins a route was made for. `nodes` are the net's pin GCells;
+/// inside a single one, the pin positions count.
+std::uint64_t net_key(const Design& d, Id net, std::span<const int> nodes) {
+  if (nodes.size() != 1) return pin_key(nodes);
+  std::uint64_t h = mix(0x6c6f63ULL, static_cast<std::uint64_t>(nodes[0]));
+  for (Id p : d.net_pins(net)) {
+    const Point q = pin_location(d, p);
+    h = mix(mix(h, static_cast<std::uint64_t>(q.x)), static_cast<std::uint64_t>(q.y));
+  }
+  return h;
+}
+
+/// The route of a net inside one GCell. The reference is valid until the
+/// thread's next call.
+const LocalRoute& local_route(const Design& d, const RouteGraph& g, Id net) {
+  thread_local LocalRoute r;
+  thread_local std::vector<Point> pts;
+  pts.clear();
+  for (Id p : d.net_pins(net)) pts.push_back(pin_location(d, p));
+  route_local(pts, g.h_layers().empty() ? 0 : g.h_layers().front(), g.v_layers().empty() ? 0 : g.v_layers().front(), r);
+  return r;
+}
+
 bool net_live(const Design& d, Id n) { return static_cast<std::size_t>(n) < d.num_nets() && !d.net(n).removed; }
 
 /// Tiers of run length (in GCells) for preferring layers: < 3 lowest, ...
@@ -224,7 +249,7 @@ struct Saved {
   std::vector<std::uint8_t> layers;
   std::uint64_t key;
   GBox box;
-  std::uint32_t vias;
+  std::uint32_t vias, local_len;
 };
 
 }  // namespace
@@ -252,6 +277,8 @@ struct GlobalRouter::State {
   std::vector<std::uint64_t> key;
   std::vector<GBox> box;
   std::vector<std::uint32_t> vias;
+  /// Nets inside one GCell: wirelength in DBU; kNotLocal for the others.
+  std::vector<std::uint32_t> local_len;
   std::uint64_t macro_key = 0;
   float penalty = 4.0f;  // where the last full route's negotiation ended
   std::vector<std::uint8_t> oflag;  // scratch: overflowed edge in the current window
@@ -288,7 +315,7 @@ struct GlobalRouter::State {
 
   State() { listener.s = this; }
   State(const State& o)
-      : g(o.g), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias),
+      : g(o.g), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), local_len(o.local_len),
         macro_key(o.macro_key), penalty(o.penalty), layered(o.layered), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
@@ -317,6 +344,7 @@ struct GlobalRouter::State {
     key.resize(n, 0);
     box.resize(n);
     vias.resize(n, 0);
+    local_len.resize(n, kNotLocal);
   }
   void recompute_box(Id net, std::span<const int> pins) {
     GBox b;
@@ -332,11 +360,11 @@ struct GlobalRouter::State {
     const std::size_t i = static_cast<std::size_t>(net);
     if (trial && !trial_set.test(net)) {
       trial_set.mark(net);
-      saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i]});
+      saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], local_len[i]});
     }
     if (undo_on && !undo_set.test(net)) {
       undo_set.mark(net);
-      undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i]});
+      undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], local_len[i]});
     }
   }
 };
@@ -959,6 +987,18 @@ void add(GlobalRouter::State& s, Id net, std::span<const std::uint32_t> added, c
   if (la && !add_layers) assign_layers(s.g, E, Lv);
 }
 
+/// Brings a net's key and, if all its pins are in one GCell (and it has no
+/// other wire), its local route's totals up to date. `pins`: its pin GCells.
+void refresh_net(GlobalRouter::State& s, const Design& d, Id net, std::span<const int> pins) {
+  const std::size_t i = static_cast<std::size_t>(net);
+  s.key[i] = net_key(d, net, pins);
+  s.local_len[i] = kNotLocal;
+  if (pins.size() != 1 || d.net_pins(net).size() < 2 || !s.edges[i].empty()) return;
+  const LocalRoute& r = local_route(d, s.g, net);
+  s.local_len[i] = static_cast<std::uint32_t>(std::min<long long>(r.length(), kNotLocal - 1));
+  s.vias[i] = r.via_count();
+}
+
 /// Puts saved routes back.
 void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
   std::vector<std::uint32_t> rem;
@@ -970,6 +1010,7 @@ void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
     s.key[i] = it->key;
     s.box[i] = it->box;
     s.vias[i] = it->vias;
+    s.local_len[i] = it->local_len;
   }
 }
 
@@ -1252,7 +1293,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         return;
       }
       pin_nodes(d, g, net, pins);
-      w.valid = !only_overflowed && s.key[static_cast<std::size_t>(net)] == pin_key(pins);
+      w.valid = !only_overflowed && s.key[static_cast<std::size_t>(net)] == net_key(d, net, pins);
       Scratch& sc = scratch(g);
       sc.next_net();
       for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
@@ -1491,6 +1532,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.key.assign(nn, 0);
   s.box.assign(nn, {});
   s.vias.assign(nn, 0);
+  s.local_len.assign(nn, kNotLocal);
   s.macro_key = macro_key(design);
   s.trial = false;
   s.saved.clear();
@@ -1507,7 +1549,8 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
 }
 
 /// Nets with pins in more than one GCell, by pin box half-perimeter. With
-/// `init`, also sets every net's pin key and box.
+/// `init`, also sets every net's pin key and box. Routes the nets inside one
+/// GCell.
 std::vector<Id> net_order(GlobalRouter::State& s, const Design& design, bool init) {
   const std::size_t nn = design.num_nets();
   std::vector<std::uint32_t> hp(nn, 0);
@@ -1516,10 +1559,8 @@ std::vector<Id> net_order(GlobalRouter::State& s, const Design& design, bool ini
     for (std::size_t n = lo; n < hi; ++n) {
       if (design.net(static_cast<Id>(n)).removed) continue;
       pin_nodes(design, s.g, static_cast<Id>(n), pins);
-      if (init) {
-        s.key[n] = pin_key(pins);
-        s.recompute_box(static_cast<Id>(n), pins);
-      }
+      if (init) s.recompute_box(static_cast<Id>(n), pins);
+      if (init || pins.size() == 1) refresh_net(s, design, static_cast<Id>(n), pins);
       GBox b;
       for (int p : pins) b.add(s.g.node_x(p), s.g.node_y(p));
       hp[n] = pins.size() < 2 ? 0 : static_cast<std::uint32_t>(b.x1 - b.x0 + b.y1 - b.y0);
@@ -1631,6 +1672,10 @@ void set_totals(GlobalRouteResult& res, const GlobalRouteResult& t) {
   res.overflow_edges = t.overflow_edges;
   res.vias = t.vias;
   res.layer_overflow = t.layer_overflow;
+  res.nets_routed = t.nets_routed;
+  res.local_nets = t.local_nets;
+  res.local_wirelength = t.local_wirelength;
+  res.local_vias = t.local_vias;
 }
 
 }  // namespace
@@ -1828,7 +1873,9 @@ bool GlobalRouter::routes_current(const Design& design) const {
         continue;
       }
       pin_nodes(design, s.g, static_cast<Id>(n), pins);
-      if (pin_key(pins) != s.key[n]) same = false;
+      if (net_key(design, static_cast<Id>(n), pins) == s.key[n]) continue;
+      // Pins that moved inside the net's only GCell do not matter here.
+      if (pins.size() != 1 || !s.edges[n].empty() || !s.box[n].contains(s.g.node_x(pins[0]), s.g.node_y(pins[0]))) same = false;
     }
   });
   return same;
@@ -1888,6 +1935,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
         s.box[static_cast<std::size_t>(n)] = {};
         s.key[static_cast<std::size_t>(n)] = 0;
         s.vias[static_cast<std::size_t>(n)] = 0;
+        s.local_len[static_cast<std::size_t>(n)] = kNotLocal;
         continue;
       }
       nets.push_back(n);
@@ -1952,7 +2000,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
     for (std::size_t k = lo; k < hi; ++k) {
       if (!rerouted[k]) continue;
       pin_nodes(design, s.g, nets[k], pins);
-      s.key[static_cast<std::size_t>(nets[k])] = pin_key(pins);
+      refresh_net(s, design, nets[k], pins);
     }
   });
   res.nets_rerouted = nets.size() - skipped;
@@ -2014,7 +2062,7 @@ RerouteResult GlobalRouter::reroute_region(const Design& design, const Rect& are
         }
       if (!hit) {
         pin_nodes(design, s.g, static_cast<Id>(n), pins);
-        if (pins.size() >= 2)
+        if (pins.size() >= 2 || net_key(design, static_cast<Id>(n), pins) != s.key[n])
           for (int p : pins) hit = hit || F.contains(s.g.node_x(p), s.g.node_y(p));
       }
       pick[n] = hit;
@@ -2052,23 +2100,29 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
   const std::size_t nn = s.edges.size();
   const bool all = !s.attached || s.dirty_all;
   std::vector<std::uint8_t> changed(all ? nn : 0, 0);
-  auto check = [&](Id n, std::vector<int>& pins) {
+  // 0: up to date. 1: reroute. 2: was and is inside one GCell, only its pins
+  // moved there: nothing outside the net changes.
+  auto check = [&](Id n, std::vector<int>& pins) -> std::uint8_t {
     const std::size_t i = static_cast<std::size_t>(n);
-    if (!net_live(design, n)) return !s.edges[i].empty();
+    if (!net_live(design, n)) return !s.edges[i].empty() || s.local_len[i] != kNotLocal;
     pin_nodes(design, s.g, n, pins);
-    return pin_key(pins) != s.key[i];
+    if (net_key(design, n, pins) == s.key[i]) return 0;
+    const bool same = pins.size() == 1 && s.edges[i].empty() && s.local_len[i] != kNotLocal &&
+                      s.box[i].contains(s.g.node_x(pins[0]), s.g.node_y(pins[0]));
+    return same ? 2 : 1;
   };
+  std::vector<Id> inside;
   if (all) {
     par::parallel_for(0, nn, 2048, [&](std::size_t lo, std::size_t hi) {
       std::vector<int> pins;
       for (std::size_t n = lo; n < hi; ++n) changed[n] = check(static_cast<Id>(n), pins);
     });
     for (std::size_t n = 0; n < nn; ++n)
-      if (changed[n]) cand.push_back(static_cast<Id>(n));
+      if (changed[n]) (changed[n] == 1 ? cand : inside).push_back(static_cast<Id>(n));
   } else {
     std::vector<int> pins;
     for (Id n : s.dirty.ids())
-      if (static_cast<std::size_t>(n) < nn && check(n, pins)) cand.push_back(n);
+      if (const std::uint8_t c = static_cast<std::size_t>(n) < nn ? check(n, pins) : 0) (c == 1 ? cand : inside).push_back(n);
     std::sort(cand.begin(), cand.end());
   }
   const std::size_t checked = all ? nn : s.dirty.size();
@@ -2080,6 +2134,15 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
     req.nets = std::move(cand);
     res = reroute(design, req, ctl);
   }
+  for (Id n : inside) s.save(n);
+  par::parallel_for(0, inside.size(), 256, [&](std::size_t lo, std::size_t hi) {
+    std::vector<int> pins;
+    for (std::size_t k = lo; k < hi; ++k) {
+      pin_nodes(design, s.g, inside[k], pins);
+      refresh_net(s, design, inside[k], pins);
+    }
+  });
+  res.nets_local = inside.size();
   res.seconds = since(t0);
   HLOG_DEBUG_ID(log_inc, "GRT-0023", "update: checked {} nets, {} changed GCells, {:.4f} s", checked,
                 res.nets_rerouted + res.nets_skipped, res.seconds);
@@ -2179,8 +2242,16 @@ GlobalRouteResult GlobalRouter::stats() const {
   r.wirelength = a.wl;
   r.max_utilization = a.mu;
   r.layer_overflow = a.lof;
-  for (std::uint32_t v : s.vias) r.vias += v;
-  for (const auto& e : s.edges) r.nets_routed += !e.empty();
+  for (std::size_t n = 0; n < s.edges.size(); ++n) {
+    r.vias += s.vias[n];
+    r.nets_routed += !s.edges[n].empty();
+    if (s.local_len[n] == kNotLocal) continue;
+    ++r.local_nets;
+    r.local_wirelength += s.local_len[n];
+    r.local_vias += s.vias[n];
+  }
+  r.nets_routed += r.local_nets;
+  r.wirelength += r.local_wirelength;
   return r;
 }
 
@@ -2224,6 +2295,18 @@ void for_each_run(const RouteGraph& g, const std::vector<std::uint32_t>& E, cons
 }
 }  // namespace
 
+namespace {
+/// A net routed inside one GCell still has all its pins there.
+bool inside_gcell(const Design& d, const GlobalRouter::State& s, Id net) {
+  const GBox& b = s.box[static_cast<std::size_t>(net)];
+  for (Id p : d.net_pins(net)) {
+    const auto [x, y] = s.g.grid().bin_of(pin_location(d, p));
+    if (!b.contains(x, y)) return false;
+  }
+  return true;
+}
+}  // namespace
+
 void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
                               std::vector<ViaShape>* vias) const {
   const State& s = *st_;
@@ -2232,6 +2315,16 @@ void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegm
   const RouteGraph& g = s.g;
   auto center = [&](int n) { return g.grid().bin_rect(g.node_x(n), g.node_y(n)).center(); };
   const Id rule = design.net(net).rule;
+  if (s.edges[i].empty()) {
+    if (s.local_len[i] == kNotLocal || !net_live(design, net) || !inside_gcell(design, s, net)) return;
+    const LocalRoute& r = local_route(design, g, net);
+    for (WireSegment w : r.wires) {
+      w.width = static_cast<std::int32_t>(g.stack().wire_width(w.layer, rule));
+      wires.push_back(w);
+    }
+    if (vias) vias->insert(vias->end(), r.vias.begin(), r.vias.end());
+    return;
+  }
   std::vector<std::size_t> hs, vs;
   for_each_run(g, s.edges[i], s.layers[i], hs, vs, [&](int a, int b, int l) {
     wires.push_back({center(a), center(b), l, static_cast<std::int32_t>(g.stack().wire_width(l, rule))});
@@ -2256,6 +2349,8 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
   struct Part {
     std::vector<RouteShapes::Wire> wires;
     std::vector<RouteShapes::Via> vias;
+    std::vector<RouteShapes::LocalWire> local_wires;
+    std::vector<RouteShapes::LocalVia> local_vias;
     std::vector<std::size_t> per_layer;
     bool unassigned = false;
   };
@@ -2266,6 +2361,9 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
   out->grid_ = g.grid();
   out->wire_begin_.assign(nn + 1, 0);
   out->via_begin_.assign(nn + 1, 0);
+  out->local_wire_begin_.assign(nn + 1, 0);
+  out->local_via_begin_.assign(nn + 1, 0);
+  const Point origin{g.grid().region().xlo, g.grid().region().ylo};
   par::parallel_for_each(0, nb, [&](std::size_t b) {
     Part& p = parts[b];
     p.per_layer.assign(static_cast<std::size_t>(g.num_layers()), 0);
@@ -2289,6 +2387,19 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
                             static_cast<std::uint8_t>(lo), static_cast<std::uint8_t>(hi)});
         });
       }
+      const std::size_t lw0 = p.local_wires.size(), lv0 = p.local_vias.size();
+      if (E.empty() && s.local_len[n] != kNotLocal && net_live(design, static_cast<Id>(n)) &&
+          inside_gcell(design, s, static_cast<Id>(n))) {
+        const LocalRoute& r = local_route(design, g, static_cast<Id>(n));
+        auto at = [&](Dbu v, Dbu o) { return static_cast<std::int32_t>(v - o); };
+        for (const WireSegment& w : r.wires) {
+          p.local_wires.push_back({at(w.a.x, origin.x), at(w.a.y, origin.y), at(w.b.x, origin.x), at(w.b.y, origin.y), w.layer});
+          ++p.per_layer[static_cast<std::size_t>(w.layer)];
+        }
+        for (const ViaShape& v : r.vias) p.local_vias.push_back({at(v.at.x, origin.x), at(v.at.y, origin.y), v.from, v.to});
+      }
+      out->local_wire_begin_[n + 1] = static_cast<std::uint32_t>(p.local_wires.size() - lw0);
+      out->local_via_begin_[n + 1] = static_cast<std::uint32_t>(p.local_vias.size() - lv0);
       out->wire_begin_[n + 1] = static_cast<std::uint32_t>(p.wires.size() - w0);
       out->via_begin_[n + 1] = static_cast<std::uint32_t>(p.vias.size() - v0);
     }
@@ -2301,12 +2412,18 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
   for (std::size_t n = 0; n < nn; ++n) {
     out->wire_begin_[n + 1] += out->wire_begin_[n];
     out->via_begin_[n + 1] += out->via_begin_[n];
+    out->local_wire_begin_[n + 1] += out->local_wire_begin_[n];
+    out->local_via_begin_[n + 1] += out->local_via_begin_[n];
   }
   out->wires_.resize(out->wire_begin_[nn]);
   out->vias_.resize(out->via_begin_[nn]);
+  out->local_wires_.resize(out->local_wire_begin_[nn]);
+  out->local_vias_.resize(out->local_via_begin_[nn]);
   par::parallel_for_each(0, nb, [&](std::size_t b) {
     std::copy(parts[b].wires.begin(), parts[b].wires.end(), out->wires_.begin() + out->wire_begin_[b * kBlock]);
     std::copy(parts[b].vias.begin(), parts[b].vias.end(), out->vias_.begin() + out->via_begin_[b * kBlock]);
+    std::copy(parts[b].local_wires.begin(), parts[b].local_wires.end(), out->local_wires_.begin() + out->local_wire_begin_[b * kBlock]);
+    std::copy(parts[b].local_vias.begin(), parts[b].local_vias.end(), out->local_vias_.begin() + out->local_via_begin_[b * kBlock]);
   });
   return out;
 }
@@ -2380,14 +2497,28 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
   const int ncut = std::max(0, L - 1);
   u.vias.assign(static_cast<std::size_t>(ncut), std::vector<std::uint32_t>(ng, 0));
   std::vector<std::uint64_t> vc(static_cast<std::size_t>(ncut), 0);
+  std::vector<long long> local_wl(static_cast<std::size_t>(L), 0);
   std::atomic<std::size_t> nedges{0};
   par::parallel_for(0, s.edges.size(), 1024, [&](std::size_t lo, std::size_t hi) {
     Scratch& sc = scratch(g);
     std::vector<int> pins;
     std::vector<std::uint64_t> lvc(static_cast<std::size_t>(ncut), 0);
+    std::vector<long long> lwl(static_cast<std::size_t>(L), 0);
     std::size_t ne = 0;
     for (std::size_t n = lo; n < hi; ++n) {
-      if (s.edges[n].empty() || !net_live(design, static_cast<Id>(n))) continue;
+      if (!net_live(design, static_cast<Id>(n))) continue;
+      if (s.edges[n].empty()) {
+        if (s.local_len[n] == kNotLocal || !inside_gcell(design, s, static_cast<Id>(n))) continue;
+        const LocalRoute& r = local_route(design, g, static_cast<Id>(n));
+        for (const WireSegment& w : r.wires) lwl[static_cast<std::size_t>(w.layer)] += (w.b.x - w.a.x) + (w.b.y - w.a.y);
+        const auto node = static_cast<std::size_t>(g.node(s.box[n].x0, s.box[n].y0));
+        for (const ViaShape& v : r.vias)
+          for (int c = v.from; c < v.to && c < ncut; ++c) {
+            atomic_add(u.vias[static_cast<std::size_t>(c)][node], 1u);
+            ++lvc[static_cast<std::size_t>(c)];
+          }
+        continue;
+      }
       ne += s.edges[n].size();
       pin_nodes(design, g, static_cast<Id>(n), pins);
       net_vias(g, sc, pins, s.edges[n], s.layers[n], [&](int node, int a, int b) {
@@ -2398,8 +2529,10 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
       });
     }
     for (int c = 0; c < ncut; ++c) atomic_add(vc[static_cast<std::size_t>(c)], lvc[static_cast<std::size_t>(c)]);
+    for (std::size_t l = 0; l < lwl.size(); ++l) atomic_add(local_wl[l], lwl[l]);
     nedges.fetch_add(ne, std::memory_order_relaxed);
   });
+  for (std::size_t l = 0; l < local_wl.size(); ++l) u.wirelength[l] += static_cast<double>(local_wl[l]);
   u.via_count = std::move(vc);
   u.num_segments = nedges.load();
   u.source = "hermes global router (pattern + negotiated A* rip-up and reroute, greedy layer assignment)";

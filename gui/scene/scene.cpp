@@ -308,6 +308,13 @@ inline Instance wire_instance(const RouteShapes& r, const GcellCenters& c, const
           static_cast<float>(c.y[w.y1] + dy),
           style::make_wire(metal_display_layer(w.layer), width, width != r.stack().wire_width(w.layer))};
 }
+/// A wire inside one GCell: drawn where it is.
+inline Instance wire_instance(const RouteShapes& r, const Scene& sc, const RouteShapes::LocalWire& w, Id rule) {
+  const Point o{r.grid().region().xlo, r.grid().region().ylo};
+  const Dbu width = r.stack().wire_width(w.layer, rule);
+  return {sc.fx(o.x + w.x0), sc.fy(o.y + w.y0), sc.fx(o.x + w.x1), sc.fy(o.y + w.y1),
+          style::make_wire(metal_display_layer(w.layer), width, width != r.stack().wire_width(w.layer))};
+}
 }  // namespace
 
 void net_shift(const BinGrid& g, Id net, double& dx, double& dy) {
@@ -376,7 +383,8 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
       for (std::size_t i = b * bs; i < e; ++i) {
         const Id net = static_cast<Id>(i);
         const auto ws = R.wires(net);
-        if (ws.empty() || s.net(net).removed) continue;
+        const auto ls = R.local_wires(net);
+        if ((ws.empty() && ls.empty()) || s.net(net).removed) continue;
         const Id rule = s.net(net).rule;
         if (o.only_ndr && rule == kInvalidId) continue;
         double dx, dy;
@@ -389,6 +397,20 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
             if (q.x1 < wx0 || q.x0 > wx1 || q.y1 < wy0 || q.y0 > wy1) continue;
             p.wires.push_back(q);
             p.nets.push_back(net);
+          }
+        if (o.wires)
+          for (const RouteShapes::LocalWire& r : ls) {
+            if (!((o.layer_mask >> metal_display_layer(r.layer)) & 1u)) continue;
+            const Instance q = wire_instance(R, sc, r, rule);
+            if (q.x1 < wx0 || q.x0 > wx1 || q.y1 < wy0 || q.y0 > wy1) continue;
+            p.wires.push_back(q);
+            p.nets.push_back(net);
+          }
+        if (o.vias)
+          for (const RouteShapes::LocalVia& v : R.local_vias(net)) {
+            const float x = sc.fx(R.grid().region().xlo + v.x), y = sc.fy(R.grid().region().ylo + v.y);
+            if (x < wx0 || x > wx1 || y < wy0 || y > wy1) continue;
+            p.vias.push_back({x, y, 2.0f, static_cast<float>(v.hi), style::make(LayerSet::kVias, style::kMarker)});
           }
         if (o.vias)
           for (const RouteShapes::Via& v : R.vias(net)) {
@@ -489,6 +511,7 @@ void net_wires(const RouteShapes& R, Id net, const Scene& sc, std::vector<Instan
   double dx, dy;
   net_shift(R.grid(), net, dx, dy);
   for (const RouteShapes::Wire& w : R.wires(net)) wires.push_back(wire_instance(R, ctr, w, dx, dy, rule));
+  for (const RouteShapes::LocalWire& w : R.local_wires(net)) wires.push_back(wire_instance(R, sc, w, rule));
 }
 
 void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Instance>& lines) {
@@ -499,6 +522,7 @@ void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Insta
   auto line = [&](Point p, double x, double y) {
     lines.push_back({sc.fx(p.x), sc.fy(p.y), static_cast<float>(x), static_cast<float>(y), st});
   };
+  if (R && !R->local_wires(net).empty()) return;  // those reach the pins
   const auto ws = R ? R->wires(net) : std::span<const RouteShapes::Wire>{};
   if (ws.empty()) {
     for (std::size_t k = 1; k < pins.size(); ++k) {

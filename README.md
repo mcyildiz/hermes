@@ -42,7 +42,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
 | `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
-| `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted |
+| `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted (see Congestion) |
 | `timing [clock=PS]` | STA on the current placement: WNS / TNS |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
 | `flow` | `place` + `global_route` + `timing` + `qor` in one job |
@@ -445,12 +445,26 @@ Every run ends with a quality report, printed and written to
   target density and above 100%.
 * **Congestion (3-D)**: one model for everything, the GCell *track* model of
   `route/route_usage.hpp`. Per metal layer and GCell, capacity is the number
-  of tracks crossing it (extent / pitch, reduced under blockages) and demand
+  of tracks crossing it (extent / pitch, reduced under blockages and
+  power/ground metal, see below) and demand
   is the wire length on that layer inside it divided by the GCell length.
   Per layer: capacity, demand, overflow, average and max utilization,
   overflowed GCells; totals per direction, ACE(0.5/1/2/5%) and RC (DAC 2012
   style, on GCells), the 10 worst GCells, and the RUDY estimate the placer
   uses on the same GCells and capacities, so the two can be compared.
+* **Power/ground metal** (DEF SPECIALNETS: rails, straps, rectangles, vias with
+  the enclosures of the LEF/DEF via types) takes tracks from the capacity. Each
+  track is tested by itself: metal closer to it than half a wire plus the
+  spacing blocks it, plus the end-of-line (EOL) spacing at both ends.
+  Overlapping metal counts once. A gap left along a track is closed when it is
+  below `2 x EOL + pg_mar_factor x (minimum area / width)`; the factor
+  (default 2) is there because a gap that just fits the shortest legal wire is
+  hard to hit. Without EOL or AREA in the LEF, the default spacing and one wire
+  width are used, with a warning. The shapes stay as read (GUI layer `PG`, off
+  by default; `.hdb` keeps them, the DEF writer does not write them). DEF
+  BLOCKAGES are not read. Designs without PG shapes (Bookshelf) can keep a
+  share of the tracks free: `global_route pg_reserve=20`, or one percentage per
+  layer from the bottom, `pg_reserve=0,0,10,10,20,20`.
 * **Wirelength (3-D)**: HPWL (and weighted), routed length per layer, vias
   per cut layer.
 * **Maps** for heatmaps (GUI, dashboard): `density.util`,

@@ -499,6 +499,10 @@ writes a LEF/DEF pair of any size from 1000 to 500M instances (50M: 13 s, 6.1
 GB, 1.6 GB of memory). The netlist is legal (one driver per input, no
 combinational loops, buffered clocks, macros, ports) and the same for the same
 `--seed`. The DEF is placed; `place keep_placed=0` places it from scratch.
+`--hdb` also writes `design.hdb`, the same design without going through the DEF
+reader (50M: 2.4 GB file, 2.1 GB of memory to write); `--hdb-only` leaves an existing DEF
+alone. Open that file for the big sizes: it takes about 325 bytes per instance
+at its peak (30M: 10 GB, 40M: 13 GB), the DEF 570.
 
 `hermes_io_bench` on a synthetic design with 1M cells, 1M nets and 4M pins,
 on a 4-core cloud machine (times in seconds):

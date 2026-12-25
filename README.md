@@ -607,6 +607,17 @@ net already has costs nothing. `gr.debug.pattern_overlap = false` goes back to
 choosing connection by connection; `gr.private.pattern_congestion` gives
 congestion a weight in the shared choice.
 
+**Overflow.** Rip-up and reroute takes up only the connections that overflow,
+that is the wire of a net between two pins or branches, and joins the parts of
+the net again with A* from any point of one part to any point of another. It
+searches a window around the connection that grows each time the net is tried,
+so that a net can leave a large full area while most find a way nearby. Nets
+tried often are tried less often, because one net that leaves an edge can be
+enough. The cost of an edge rises smoothly as it fills and grows with every
+iteration in which it overflows. Routing stops at zero overflow, after
+`gr.user.max_iterations` (100), or when `gr.user.stall_iterations` iterations
+gain less than `gr.user.stall_min_gain`.
+
 **Nets inside one GCell** have no edge in the GCell graph. They get a Steiner
 tree on their real pin positions, with L shapes that share wire, on the lowest
 routing layer of each direction. By default they take no tracks from the graph.

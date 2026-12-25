@@ -422,6 +422,42 @@ void test_rip_up_and_reroute_reduces_overflow() {
   CHECK(usage_consistent(d, nego));
 }
 
+// Rerouting single connections keeps every route a tree whose ends are pins,
+// and gets lower than rerouting whole nets.
+void test_reroute_connections() {
+  Design d = make(20000, 1500);
+  GlobalRouterOptions o = opts();
+  o.max_iterations = 30;
+  GlobalRouter r(o);
+  const double of = r.route(d).total_overflow;
+  const RouteGraph& g = *r.graph();
+  std::size_t loops = 0, loose = 0;
+  std::vector<int> deg(g.num_nodes(), 0);
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    const auto E = r.net_edges(n);
+    if (E.empty()) continue;
+    std::vector<int> nodes;
+    for (std::uint32_t e : E) {
+      const auto [x, y] = g.ends(e);
+      for (int k : {x, y})
+        if (deg[static_cast<std::size_t>(k)]++ == 0) nodes.push_back(k);
+    }
+    loops += nodes.size() != E.size() + 1;
+    const auto pins = pin_nodes(d, g, n);
+    for (int k : nodes) {
+      loose += deg[static_cast<std::size_t>(k)] == 1 && !std::binary_search(pins.begin(), pins.end(), k);
+      deg[static_cast<std::size_t>(k)] = 0;
+    }
+  }
+  CHECK(loops == 0 && loose == 0);
+  o.local_rrr = false;
+  GlobalRouter whole(o);
+  const double whole_of = whole.route(d).total_overflow;
+  std::fprintf(stderr, "  overflow %.1f, whole nets %.1f\n", of, whole_of);
+  CHECK(of < whole_of);
+  CHECK(all_connected(d, whole) && usage_consistent(d, whole));
+}
+
 void test_reroute_nets_changes_only_scope() {
   Design d = make(8000);
   GlobalRouter r(opts());
@@ -1262,6 +1298,7 @@ int main(int argc, char** argv) {
       {"congested_reroute_deterministic", test_congested_reroute_deterministic},
       {"region_reroute_never_adds_overflow", test_region_reroute_never_adds_overflow},
       {"rip_up_and_reroute_reduces_overflow", test_rip_up_and_reroute_reduces_overflow},
+      {"reroute_connections", test_reroute_connections},
       {"reroute_nets_changes_only_scope", test_reroute_nets_changes_only_scope},
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},
       {"update_follows_design_changes", test_update_follows_design_changes},

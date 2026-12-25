@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <span>
 #include <string>
 
@@ -56,6 +57,9 @@ struct CellLegalizerOptions {
   /// one is given). Every other live cell, including movable std cells not
   /// in the list, is an obstacle and does not move.
   std::span<const Id> cells;
+  /// With `cells`: the other cells in and beside the fence (region::Scope::
+  /// obstacles), so that the legalizer need not look through the whole design.
+  std::optional<std::span<const Id>> obstacles;
   /// Non-empty: work only inside this rectangle. Rows that are not fully
   /// inside it are not used, and nothing outside it moves. Without a fence,
   /// a cell list is legalized in a window around the cells (see below).
@@ -115,5 +119,13 @@ Dbu padding_width(const Design& design, int sites);
 /// else on the grid die.ylo + k * row_height; and row neighbors keep the cell
 /// edge spacing. On failure `why` (if given) names the first violation.
 bool check_legal(const Design& design, Dbu row_height, std::string* why = nullptr);
+/// The same for `cells` (ascending ids) only: each legal, inside `area`, and
+/// clear of the others and of `around` (region::Scope::obstacles).
+bool check_legal(const Design& design, Dbu row_height, std::span<const Id> cells, std::span<const Id> around,
+                 const Rect& area, std::string* why = nullptr);
+
+/// How far beside a region a cell can still need a gap to one inside it
+/// (padding, cell edge spacing): region::ScopeOptions::reach.
+Dbu legalizer_reach(const Design& design, int padding_sites);
 
 }  // namespace hermes

@@ -261,7 +261,10 @@ print(report.placement.hpwl, report.global_route.total_overflow)
 ## Whitespace control
 
 * **Target density** (`density=`, default 0.85): how full global placement
-  lets each part of the die get.
+  lets each part of the die get. Only area on placement rows counts, less
+  fixed cells; the rest of the die stays empty. If the cells fill more of the
+  rows than the target, global placement warns (PLC-0006) and uses what they
+  need plus 2 points.
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
 * **Cell padding** (`padding=`, default 1 site): free sites between

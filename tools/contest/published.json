@@ -208,6 +208,45 @@
       "FFTPL": 805.9
      }
     }
+   },
+   {
+    "name": "2018 paper",
+    "note": "RePlAce (2018) and the best results before it (ePlace, Nonsmooth), HPWL / 1e6",
+    "source": "https://vlsicad.ucsd.edu/Publications/Journals/j126.pdf",
+    "cases": {
+     "adaptec1": {
+      "best before RePlAce": 74.2,
+      "RePlAce": 73.01
+     },
+     "adaptec2": {
+      "best before RePlAce": 84.84,
+      "RePlAce": 81.45
+     },
+     "adaptec3": {
+      "best before RePlAce": 194.07,
+      "RePlAce": 190.45
+     },
+     "adaptec4": {
+      "best before RePlAce": 174.11,
+      "RePlAce": 172.22
+     },
+     "bigblue1": {
+      "best before RePlAce": 90.98,
+      "RePlAce": 89.05
+     },
+     "bigblue2": {
+      "best before RePlAce": 141.83,
+      "RePlAce": 136.67
+     },
+     "bigblue3": {
+      "best before RePlAce": 306.94,
+      "RePlAce": 298.61
+     },
+     "bigblue4": {
+      "best before RePlAce": 742.45,
+      "RePlAce": 740.57
+     }
+    }
    }
   ]
  },
@@ -306,6 +345,45 @@
       "NTUPlace3": 1099.66,
       "DPlace": 1215.32,
       "Kraftwerk": 1162.12
+     }
+    }
+   },
+   {
+    "name": "2018 paper",
+    "note": "RePlAce (2018) and the best results before it (ePlace, Nonsmooth), HPWL x (1 + density penalty) / 1e6",
+    "source": "https://vlsicad.ucsd.edu/Publications/Journals/j126.pdf",
+    "cases": {
+     "adaptec5": {
+      "best before RePlAce": 391.02,
+      "RePlAce": 391.24
+     },
+     "newblue1": {
+      "best before RePlAce": 59.26,
+      "RePlAce": 57.44
+     },
+     "newblue2": {
+      "best before RePlAce": 182.42,
+      "RePlAce": 177.82
+     },
+     "newblue3": {
+      "best before RePlAce": 264.48,
+      "RePlAce": 255.07
+     },
+     "newblue4": {
+      "best before RePlAce": 269.58,
+      "RePlAce": 267.71
+     },
+     "newblue5": {
+      "best before RePlAce": 492.62,
+      "RePlAce": 486.37
+     },
+     "newblue6": {
+      "best before RePlAce": 464.36,
+      "RePlAce": 460.24
+     },
+     "newblue7": {
+      "best before RePlAce": 978.07,
+      "RePlAce": 950.27
      }
     }
    }

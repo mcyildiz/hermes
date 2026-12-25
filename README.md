@@ -568,7 +568,9 @@ repository; `--archives DIR` uses archives you already have. Runs never open a w
   of that time and are shown only for reference.
 * The contest's legality script can miss overlaps, so the tool also does its own
   exact check. "legal" means that check found nothing.
-* Published numbers and their sources are in `tools/contest/published.json`.
+* "vs best" is against the best published result listed, from the contests to
+  RePlAce (2018). Published numbers and their sources are in `tools/contest/published.json`.
+
 ## Net trees
 
 A net is split into two-pin connections by a rectilinear minimum spanning tree

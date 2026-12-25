@@ -22,9 +22,12 @@
 // repeats, while edges overflow: raise history cost on overflowed edges,
 // rip up the nets that use them and reroute them with A* in their box plus a
 // margin, under PathFinder costs (1 + history) * (1 + penalty * overflow).
-// Nets are rerouted in parallel batches whose search windows do not share a
-// tile, so a batch sees no races and the result does not depend on the
-// thread count. Finally each straight run of a net is put on the layer of
+// Nets are rerouted in fixed-size chunks: all nets of a chunk in parallel
+// against the same frozen congestion, even where their search windows
+// overlap, then committed one by one in a fixed order. A route that would
+// overflow an edge on which the chunk's earlier commits took tracks is
+// dropped and the net retried in the next chunk. Costs are updated between
+// chunks, so the result does not depend on the thread count. Finally each straight run of a net is put on the layer of
 // its direction with the least overflow, then the least utilization.
 //
 // Locality. Every reroute takes a fence (default: the whole grid). Only
@@ -38,7 +41,7 @@
 // State. Routes, usage and history live in the router (indexed by net id),
 // never in Design. The router reads Design only; it is not thread safe (run
 // it from one thread, e.g. a job) but uses the par:: pool inside. With a
-// RunControl it reports progress and stops at batch boundaries when
+// RunControl it reports progress and stops at chunk boundaries when
 // cancelled, leaving every net with either its old or its new route.
 
 #include <cstdint>
@@ -77,11 +80,11 @@ struct GlobalRouterOptions {
 
   // --- Routing --------------------------------------------------------------
   int initial_rounds = 8;           ///< Pattern-route rounds (each reads the usage of the previous ones).
-  int max_iterations = 40;          ///< Rip-up and reroute iterations (full route).
+  int max_iterations = 60;          ///< Rip-up and reroute iterations (full route).
   int maze_margin = 8;              ///< GCells added around a connection's box for the A* search.
   /// Rip-up and reroute only the part of a net around its overflowed edges
-  /// (their box plus rrr_margin), not the whole net: less work and smaller,
-  /// more parallel batches for big nets. Falls back to the whole net when
+  /// (their box plus rrr_margin), not the whole net: less work,
+  /// and fewer conflicts between nets rerouted together. Falls back to the whole net when
   /// the part cannot be reconnected locally.
   bool local_rrr = true;
   int rrr_margin = 6;
@@ -89,9 +92,16 @@ struct GlobalRouterOptions {
   double overflow_penalty = 4.0;    ///< Initial penalty per overflowed track.
   double penalty_growth = 1.5;      ///< Penalty factor per iteration.
   double max_penalty = 1000.0;
-  /// Stop rip-up and reroute after this many iterations without lowering
-  /// the overflow by at least 1% of the best so far (0 = never).
-  int stall_iterations = 4;
+  /// Rip-up and reroute stops when the last stall_iterations iterations
+  /// together lowered the best overflow by less than stall_min_gain (0 =
+  /// never; short repairs use at most half their iterations).
+  int stall_iterations = 10;
+  double stall_min_gain = 0.03;
+  /// Nets rerouted at once against the same frozen congestion. The result
+  /// depends on it, but not on the thread count. Larger chunks go stale:
+  /// more nets pick the same free tracks and must retry.
+  int chunk_nets = 64;
+  int max_retries = 8;              ///< Conflicts after which a net's route is taken anyway.
   double bend_cost = 0.5;           ///< Pattern route: cost per bend (fewer vias).
   int big_net_pins = 64;            ///< Larger nets search from the connection's pin only, not the tree.
   bool layer_assignment = true;

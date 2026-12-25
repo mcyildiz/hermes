@@ -1178,7 +1178,11 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("capacity_per_gcell", &GlobalRouterOptions::capacity_per_gcell)
       .def_readwrite("macro_blockage", &GlobalRouterOptions::macro_blockage)
       .def_readwrite("first_routing_layer", &GlobalRouterOptions::first_routing_layer)
-      .def_readwrite("macro_blocked_layers", &GlobalRouterOptions::macro_blocked_layers);
+      .def_readwrite("macro_blocked_layers", &GlobalRouterOptions::macro_blocked_layers)
+      .def_readwrite("max_iterations", &GlobalRouterOptions::max_iterations)
+      .def_readwrite("stall_iterations", &GlobalRouterOptions::stall_iterations)
+      .def_readwrite("stall_min_gain", &GlobalRouterOptions::stall_min_gain)
+      .def_readwrite("chunk_nets", &GlobalRouterOptions::chunk_nets);
 
   bind_qor(m);
 

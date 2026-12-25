@@ -436,6 +436,7 @@ int App::box_button() const {
 void App::set_ndr_only(bool on) {
   ndr_only = on;
   // The filter is for seeing those wires: with every layer off, show all.
+  if (on) layers[LayerSet::kWires].visible = true;
   if (on && !layers.any_metal_visible()) layers.show_metals(true);
   view_changed_ = true;
 }
@@ -784,8 +785,8 @@ void App::request_detail_if_needed() {
   const bool pins = !density_mode_ && layers.visible(LayerSet::kPins) && cell_h_px >= 10.0 &&
                     fstats.visible_cells <= 300000;
   const auto routes = session.routes();
-  const bool wires = routes && layers.any_metal_visible();
-  const bool vias = routes && layers.visible(LayerSet::kVias);
+  const bool wires = routes && layers.wires_on() && layers.any_metal_visible();
+  const bool vias = routes && layers.wires_on() && layers.visible(LayerSet::kVias);
   if (!pins && !wires && !vias) return;
   detail_wanted_ = true;
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
@@ -1115,12 +1116,12 @@ void App::render() {
       s.line_px = static_cast<float>(std::clamp(row_px / 40.0, 1.0, 2.5) * std::max(1.0f, ui_scale * 0.75f));
       s.alpha = overflow_on() ? 0.2f : 0.85f;  // Faint, or they would tint the overflow colors.
       const auto& lb = detail_->layer_begin;
-      for (std::size_t l = 0; l + 1 < lb.size(); ++l)
+      for (std::size_t l = 0; layers.wires_on() && l + 1 < lb.size(); ++l)
         if (lb[l + 1] > lb[l] && layers.visible(static_cast<int>(l)))
           r.draw_segments(BufferId::Wires, lb[l], lb[l + 1] - lb[l], s);
       DrawStyle m = st;
       m.alpha = 0.9f;
-      r.draw_rects(BufferId::Vias, 0, r.size(BufferId::Vias), m);
+      if (layers.wires_on()) r.draw_rects(BufferId::Vias, 0, r.size(BufferId::Vias), m);
       if (row_px >= 10) r.draw_rects(BufferId::Pins, 0, r.size(BufferId::Pins), m);
     }
     // The overflow view needs its layers on, so it goes over their wires.
@@ -1397,6 +1398,13 @@ void App::on_key(int key, int mods) {
     case ImGuiKey_L:
       show_layers = !show_layers;
       break;
+    case ImGuiKey_W: {
+      bool& on = layers[LayerSet::kWires].visible;
+      on = !on;
+      view_changed_ = true;
+      toast(on ? "Wires shown" : "Wires hidden (W shows them)");
+      break;
+    }
     case ImGuiKey_I:
       show_inspector = !show_inspector;
       break;

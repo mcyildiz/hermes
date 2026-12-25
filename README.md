@@ -319,7 +319,7 @@ efficiency cores, count as busy too. Python: `print(report.runtime[0])`.
 | Poisson solve (DCT/DST) | Excellent | Batched 1-D FFTs (cuFFT / MPSGraph / vDSP). Grid sizes are powers of two already. |
 | Density gradient, Nesterov updates, HPWL | Excellent | Embarrassingly parallel per cell / per net; memory-bound vector ops. |
 | RUDY / pin-density congestion maps | Excellent | Per-net rectangles into a grid (same scatter as density). |
-| Global routing (pattern routes, maze with negotiated costs) | Good | Batches of non-overlapping nets in parallel (GAMER, FastGR-style); rip-up loop stays on CPU. |
+| Global routing (pattern routes, maze with negotiated costs) | Good | On the CPU: chunks of nets are rerouted in parallel against frozen congestion, then committed in a fixed order; conflicting nets retry. |
 | STA (graph propagation) | Good | Level-by-level arrival/required propagation over large designs (GPU OpenTimer/INSTA style); small designs are latency-bound, keep CPU. |
 | Detailed placement (ISM, global swap) | Partial | Independent sets of cells are matched in parallel (ABCDPlace); sequential parts stay on CPU. |
 | Legalization (std-cell rows, macro LG) | Poor | Sequential clustering per row; parallelize by regions/rows on the CPU instead. |
@@ -565,7 +565,14 @@ cmake -S . -B build && cmake --build build -j --target hermes_gui
 ./build/hermes_gui d.hdb --screenshot view.png      # render once, save a PNG, quit (add --hidden for no window)
 ```
 
-Zoom and pan (EDA-style; ignored while the mouse or keyboard is in a panel):
+The keyboard follows the mouse, no click needed: over the canvas the keys below
+work, over a panel the arrows and Page keys step through it, and over the console
+or the assistant you can type at once. The letter, `+` and `-` keys work over
+panels too. Unfinished text in a field keeps the keyboard until Enter, Esc or a
+click elsewhere. A console opened with `` ` `` keeps it as well, until the mouse moves
+onto the canvas from a panel.
+
+Zoom and pan (EDA-style; the mouse actions need the mouse on the canvas):
 
 | Action | Mouse / trackpad | Keys |
 |---|---|---|
@@ -581,7 +588,7 @@ once. "Previous view" steps back through fits, box zooms and each burst of
 wheel / key / drag moves. Console: `zoom fit | in|out [factor] | back | x0 y0 x1 y1`.
 
 Mouse: click selects, Ctrl/Cmd-drag moves the selected cell (Ctrl/Cmd-Z
-undoes). Keys: Esc closes the console, then clears the selection; `` ` `` console, L layers panel, I inspector,
+undoes). Keys: Esc closes the console, then clears the selection; `` ` `` console, L layers panel, I inspector, W wires,
 A assistant. Dropping a directory or file on the window opens it.
 
 Panels float over the full-window canvas: a top bar (open, run flow, place,
@@ -625,6 +632,10 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 capacitance, and tracks. They come from the technology LEF (or a Bookshelf
 `.route` file) and the DEF `TRACKS`; `*` marks a value hermes derived and `-` one
 the design does not give.
+
+**Wires** (key W, `layer wires off`) hides the wires and vias of all layers but
+leaves the layers on, to see only the overflow or the tracks. A selected net stays
+highlighted.
 
 **Tracks** (`layer tracks on`) draws the preferred-direction tracks of the
 visible routing layers once they are a few pixels apart. A design without

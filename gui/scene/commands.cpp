@@ -11,6 +11,7 @@
 
 #include "gui/scene/layer_info.hpp"
 #include "gui/scene/session.hpp"
+#include "hermes/io/ispd_gr.hpp"
 #include "hermes/log/log_options.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/placement_options.hpp"
@@ -748,6 +749,21 @@ CommandRegistry::CommandRegistry() {
          if (!parse_io(a, o, &why)) return fail(why);
          if (!c.session.save(a[1], &why, o)) return fail(why);
          return ok("saving " + a[1] + " ...");
+       },
+       true});
+  add({"save_routes", "<file>", "Write the global routes in the format of the ISPD 2007/2008 routing contests", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         if (a.size() != 2) return fail("usage: save_routes <file>");
+         std::string why;
+         if (!c.session.start_task(
+                 "save routes",
+                 [path = a[1]](Design& d, FlowEngines& eng, RunControl&, TaskOutput& out) {
+                   io::write_ispd_routes(d, eng.router, path);
+                   out.summary = "wrote routes " + path;
+                 },
+                 false, &why))
+           return fail(why);
+         return ok("saving routes ...");
        },
        true});
   add({"write", "<file> [key=value ...]", "Same as 'save'", false,

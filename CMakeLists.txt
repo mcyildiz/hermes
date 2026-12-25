@@ -77,6 +77,7 @@ add_library(hermes_core
   src/io/common.cpp
   src/io/lefdef.cpp
   src/io/bookshelf.cpp
+  src/io/ispd_gr.cpp
   src/io/codec.cpp
   src/io/design_file.cpp
   src/io/big_design.cpp

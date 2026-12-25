@@ -10,6 +10,7 @@
 #include "hermes/config/declare.hpp"
 #include "hermes/io/bookshelf.hpp"
 #include "hermes/io/design_file.hpp"
+#include "hermes/io/ispd_gr.hpp"
 #include "hermes/io/lefdef.hpp"
 #include "hermes/log/log.hpp"
 
@@ -246,6 +247,46 @@ class BookshelfReader final : public Reader {
   }
 };
 
+// --- ISPD 2007 / 2008 global-routing benchmarks -----------------------------
+
+class IspdGrReader final : public Reader {
+ public:
+  std::string_view name() const override { return "ispd_gr"; }
+  std::string_view description() const override { return "ISPD 2007/2008 global-routing benchmark (.gr)"; }
+  std::vector<std::string_view> roles() const override { return {"gr"}; }
+
+  std::vector<InputPlan> detect(const std::vector<fs::path>& files, std::string&) const override {
+    std::vector<InputPlan> plans;
+    for (const auto& f : with_ext(files, ".gr")) {
+      InputPlan p;
+      p.format = "ispd_gr";
+      p.items = {{"gr", f.string()}};
+      plans.push_back(std::move(p));
+    }
+    return plans;
+  }
+
+  bool accepts_file(const fs::path& file, InputPlan& plan) const override {
+    if (lower_ext(file) != ".gr") return false;
+    plan.format = "ispd_gr";
+    plan.items = {{"gr", file.string()}};
+    return true;
+  }
+
+  Design read(const InputPlan& plan, const Options& opts, LoadInfo& info) const override {
+    const auto v = plan.paths("gr");
+    if (v.size() != 1) throw InputError("ispd_gr: exactly one .gr file is needed");
+    GrReport rep;
+    Design d = read_ispd_gr(v[0], opts, &rep);
+    info.num_warnings = rep.num_warnings;
+    info.stats = {{"nets", std::to_string(rep.num_nets)},
+                  {"pins", std::to_string(rep.num_pins)},
+                  {"nets not routed", std::to_string(rep.num_big_nets)},
+                  {"capacity adjustments", std::to_string(rep.num_adjustments)}};
+    return d;
+  }
+};
+
 // --- hermes design file ----------------------------------------------------
 
 class HdbReader final : public Reader {
@@ -383,6 +424,7 @@ Registry& Registry::global() {
   std::call_once(once, [] {
     reg.add_reader(std::make_unique<LefDefReader>());
     reg.add_reader(std::make_unique<BookshelfReader>());
+    reg.add_reader(std::make_unique<IspdGrReader>());
     reg.add_reader(std::make_unique<HdbReader>());
     reg.add_writer(std::make_unique<HdbWriter>());
     reg.add_writer(std::make_unique<DefWriter>());
@@ -629,6 +671,7 @@ const OptionArea<Options> kIoOptions("io", "Reading and writing designs", 100, [
   io_option(o, "bookshelf.scale", Kind::Number, "1", "Bookshelf units to database units; writing divides by it", above(0));
   io_option(o, "bookshelf.pl_placed", Kind::Bool, "false",
             "Take .pl locations of movable cells as placed (default: only from a .pl hermes wrote)");
+  io_option(o, "gr.max_net_pins", Kind::Int, "1000", "ISPD .gr: nets with more pins are not routed; 0 = no limit", at_least(0));
   io_option(o, "hdb.verify", Kind::Bool, "true", "Check .hdb checksums when loading");
   io_option(o, "hdb.compress", Kind::Bool, "true", "Compress .hdb files");
   io_option(o, "hdb.note", Kind::Text, "", "Text stored in saved .hdb files");

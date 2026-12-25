@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "codec.hpp"
+#include "design_sections.hpp"
 #include "hermes/db/design_access.hpp"
 #include "hermes/io/common.hpp"
 #include "hermes/log/log.hpp"
@@ -23,7 +24,8 @@ namespace hermes::io {
 namespace {
 
 HERMES_LOG_CHANNEL(lg_hdb, "io.hdb");
-using DA = detail::DesignAccess;
+using DA = hermes::detail::DesignAccess;
+using namespace detail;
 
 constexpr char kMagic[8] = {'H', 'E', 'R', 'M', 'E', 'S', 'D', 'B'};
 constexpr std::size_t kHeaderBytes = 64;
@@ -31,7 +33,6 @@ constexpr std::size_t kTagBytes = 40;
 constexpr std::size_t kAlign = 64;
 constexpr std::uint64_t kRawChunk = std::uint64_t{1} << 63;  // chunk-table flag: stored unfiltered-uncompressed
 
-enum Filter : std::uint8_t { kNone = 0, kDelta = 1, kShuffle = 2 };
 enum Codec : std::uint8_t { kRaw = 0, kLz = 1 };
 
 #pragma pack(push, 1)
@@ -57,31 +58,6 @@ static_assert(sizeof(Header) == kHeaderBytes);
 static_assert(sizeof(TocEntry) == 96);
 
 // --- Sections on the save side ---------------------------------------------
-
-struct OutSection {
-  std::string tag;
-  std::uint32_t elem = 1;
-  std::uint8_t filter = kNone;
-  std::uint16_t version = 1;
-  std::uint64_t count = 0;
-  std::function<void(std::size_t lo, std::size_t hi, std::uint8_t* dst)> fill;
-};
-
-template <class T, class Get>
-OutSection out_col(std::string tag, std::size_t n, std::uint8_t filter, Get get) {
-  OutSection s;
-  s.tag = std::move(tag);
-  s.elem = sizeof(T);
-  s.filter = filter;
-  s.count = n;
-  s.fill = [get](std::size_t lo, std::size_t hi, std::uint8_t* dst) {
-    for (std::size_t i = lo; i < hi; ++i) {
-      const T v = get(i);
-      std::memcpy(dst + (i - lo) * sizeof(T), &v, sizeof(T));
-    }
-  };
-  return s;
-}
 
 template <class T>
 OutSection out_span(std::string tag, std::span<const T> v, std::uint8_t filter) {
@@ -109,7 +85,7 @@ OutSection out_blob(std::string tag, std::vector<std::uint8_t> bytes) {
 }
 
 void add_names(std::vector<OutSection>& out, const std::string& prefix, const NameTable& t) {
-  out.push_back(out_span<char>(prefix + ".chars", t.chars(), kNone));
+  out.push_back(out_span<char>(prefix + ".chars", t.chars(), kNoFilter));
   out.push_back(out_span<std::size_t>(prefix + ".offsets", t.offsets(), kDelta | kShuffle));
 }
 
@@ -438,12 +414,7 @@ RouteGrid parse_route_blob(const std::uint8_t* p, std::size_t n) {
   return g;
 }
 
-std::uint8_t cell_flags(const Cell& c) {
-  return static_cast<std::uint8_t>((static_cast<unsigned>(c.orient) & 7) | (c.is_macro << 3) |
-                                   (c.fixed << 4) | (c.removed << 5) | (c.placed << 6));
-}
-
-std::string meta_text(const Design& d, const SaveOptions& o) {
+std::string meta_text(const Design& d, const SaveOptions& o, const DesignCounts& n) {
   std::string m;
   auto kv = [&](std::string_view k, const std::string& v) {
     m += k;
@@ -454,9 +425,9 @@ std::string meta_text(const Design& d, const SaveOptions& o) {
   kv("writer", "hermes 0.1.0");
   kv("created", std::to_string(std::time(nullptr)));
   kv("name", d.name());
-  kv("num_cells", std::to_string(d.num_cells()));
-  kv("num_nets", std::to_string(d.num_nets()));
-  kv("num_pins", std::to_string(d.num_pins()));
+  kv("num_cells", std::to_string(n.cells));
+  kv("num_nets", std::to_string(n.nets));
+  kv("num_pins", std::to_string(n.pins));
   kv("num_rows", std::to_string(d.rows().size()));
   const Rect& r = d.die();
   kv("die", std::to_string(r.xlo) + " " + std::to_string(r.ylo) + " " + std::to_string(r.xhi) + " " +
@@ -482,22 +453,26 @@ std::map<std::string, std::string> parse_meta(std::string_view t) {
   return m;
 }
 
-std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
+}  // namespace
+
+std::vector<std::uint8_t> detail::meta_section(const Design& d, const SaveOptions& o, const DesignCounts& n) {
+  const std::string m = meta_text(d, o, n);
+  return {m.begin(), m.end()};
+}
+
+std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptions& o) {
   std::vector<OutSection> s;
-  {
-    const std::string m = meta_text(d, o);
-    s.push_back(out_blob("meta", std::vector<std::uint8_t>(m.begin(), m.end())));
-  }
+  s.push_back(out_blob("meta", meta_section(d, o, {d.num_cells(), d.num_nets(), d.num_pins()})));
   const std::span<const Cell> cells = d.cells();
   const std::size_t nc = cells.size();
   s.push_back(out_col<Dbu>("cell.x", nc, kShuffle, [cells](std::size_t i) { return cells[i].loc.x; }));
   s.push_back(out_col<Dbu>("cell.y", nc, kShuffle, [cells](std::size_t i) { return cells[i].loc.y; }));
   s.push_back(out_col<Dbu>("cell.w", nc, kShuffle, [cells](std::size_t i) { return cells[i].width; }));
   s.push_back(out_col<Dbu>("cell.h", nc, kShuffle, [cells](std::size_t i) { return cells[i].height; }));
-  s.push_back(out_col<std::uint8_t>("cell.flags", nc, kNone, [cells](std::size_t i) { return cell_flags(cells[i]); }));
+  s.push_back(out_col<std::uint8_t>("cell.flags", nc, kNoFilter, [cells](std::size_t i) { return cell_flags(cells[i]); }));
   const std::span<const Net> nets = d.nets();
   s.push_back(out_col<double>("net.weight", nets.size(), kShuffle, [nets](std::size_t i) { return nets[i].weight; }));
-  s.push_back(out_col<std::uint8_t>("net.flags", nets.size(), kNone,
+  s.push_back(out_col<std::uint8_t>("net.flags", nets.size(), kNoFilter,
                                     [nets](std::size_t i) { return static_cast<std::uint8_t>(nets[i].removed); }));
   const std::span<const Pin> pins = d.pins();
   const std::size_t np = pins.size();
@@ -505,7 +480,7 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
   s.push_back(out_col<Id>("pin.net", np, kDelta | kShuffle, [pins](std::size_t i) { return pins[i].net; }));
   s.push_back(out_col<Dbu>("pin.dx", np, kShuffle, [pins](std::size_t i) { return pins[i].offset.x; }));
   s.push_back(out_col<Dbu>("pin.dy", np, kShuffle, [pins](std::size_t i) { return pins[i].offset.y; }));
-  s.push_back(out_col<std::uint8_t>("pin.dir", np, kNone,
+  s.push_back(out_col<std::uint8_t>("pin.dir", np, kNoFilter,
                                     [pins](std::size_t i) { return static_cast<std::uint8_t>(pins[i].dir); }));
   s.push_back(out_span<Id>("pin.name", d.pin_name_ids(), kShuffle));
   // Connectivity pools: list sizes + items in list order (holes dropped).
@@ -557,7 +532,7 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
   s.push_back(out_col<Dbu>("row.site_h", nr, kShuffle, [rows](std::size_t i) { return rows[i].site_height; }));
   s.push_back(out_col<Dbu>("row.step", nr, kShuffle, [rows](std::size_t i) { return rows[i].site_step; }));
   s.push_back(out_col<std::int32_t>("row.num_sites", nr, kShuffle, [rows](std::size_t i) { return rows[i].num_sites; }));
-  s.push_back(out_col<std::uint8_t>("row.orient", nr, kNone,
+  s.push_back(out_col<std::uint8_t>("row.orient", nr, kNoFilter,
                                     [rows](std::size_t i) { return static_cast<std::uint8_t>(rows[i].orient); }));
   s.push_back(out_col<Id>("row.site", nr, kShuffle, [rows](std::size_t i) { return rows[i].site; }));
   if (!d.route_grid().empty()) s.push_back(out_blob("route.grid", route_blob(d.route_grid())));
@@ -595,6 +570,8 @@ std::vector<OutSection> design_sections(const Design& d, const SaveOptions& o) {
   return s;
 }
 
+namespace {
+
 class File {
  public:
   explicit File(const std::string& path) : path_(path), f_(std::fopen(path.c_str(), "wb")) {
@@ -612,8 +589,10 @@ class File {
     static const std::uint8_t zeros[kAlign] = {};
     while (pos_ < off) write(zeros, std::min(kAlign, off - pos_));
   }
-  void seek_start() {
-    if (std::fseek(f_, 0, SEEK_SET) != 0) throw std::runtime_error("error writing " + path_);
+  /// Overwrites bytes written before; pos() stays at the end.
+  void rewrite(std::size_t off, const void* p, std::size_t n) {
+    if (fseeko(f_, static_cast<off_t>(off), SEEK_SET) != 0 || (n && std::fwrite(p, 1, n, f_) != n))
+      throw std::runtime_error("error writing " + path_);
   }
   void close() {
     const int rc = std::fclose(f_);
@@ -676,14 +655,22 @@ std::string tag_of(const TocEntry& e) { return std::string(e.tag, strnlen(e.tag,
 
 SaveReport save_design(const Design& d, const std::string& path, const SaveOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
-  std::vector<OutSection> secs = design_sections(d, opts);
+  SaveReport rep = write_sections(design_sections(d, opts), path, opts);
+  rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  HLOG_INFO(lg_hdb, "saved {}: {} cells, {} nets, {} pins, {:.1f} MB ({:.1f} MB raw) in {:.3f} s", path,
+            d.num_cells(), d.num_nets(), d.num_pins(), rep.file_bytes / 1e6, rep.raw_bytes / 1e6, rep.seconds);
+  return rep;
+}
 
+SaveReport detail::write_sections(const std::vector<OutSection>& secs, const std::string& path,
+                                  const SaveOptions& opts) {
+  const auto t0 = std::chrono::steady_clock::now();
   struct Job {
     std::size_t sec, chunk;
   };
   std::vector<TocEntry> toc(secs.size());
-  std::vector<std::vector<Job>> sec_jobs(secs.size());
   std::vector<Job> jobs;
+  SaveReport rep;
   for (std::size_t i = 0; i < secs.size(); ++i) {
     const OutSection& s = secs[i];
     TocEntry& e = toc[i];
@@ -692,114 +679,112 @@ SaveReport save_design(const Design& d, const std::string& path, const SaveOptio
     std::memcpy(e.tag, s.tag.data(), s.tag.size());
     e.elem_size = s.elem;
     e.codec = opts.compress ? kLz : kRaw;
-    e.filter = opts.compress ? s.filter : static_cast<std::uint8_t>(kNone);
+    e.filter = opts.compress ? s.filter : static_cast<std::uint8_t>(kNoFilter);
     e.version = s.version;
     e.count = s.count;
     e.raw_bytes = s.count * s.elem;
     e.chunk_elems = static_cast<std::uint32_t>(std::max<std::size_t>(1, opts.chunk_bytes / s.elem));
     e.num_chunks = static_cast<std::uint32_t>((s.count + e.chunk_elems - 1) / e.chunk_elems);
     for (std::size_t c = 0; c < e.num_chunks; ++c) jobs.push_back({i, c});
+    rep.raw_bytes += e.raw_bytes;
   }
-
-  // Fill, filter, compress and hash every chunk in parallel.
-  std::vector<std::vector<std::uint8_t>> out(jobs.size());
-  std::vector<std::uint64_t> chunk_hash(jobs.size());
-  std::vector<std::uint8_t> chunk_raw(jobs.size(), 0);
-  par::parallel_for_each(0, jobs.size(), [&](std::size_t j) {
-    const OutSection& s = secs[jobs[j].sec];
-    const TocEntry& e = toc[jobs[j].sec];
-    const std::size_t lo = jobs[j].chunk * e.chunk_elems;
-    const std::size_t hi = std::min<std::size_t>(s.count, lo + e.chunk_elems);
-    const std::size_t n = (hi - lo) * s.elem;
-    std::vector<std::uint8_t> buf(n);
-    s.fill(lo, hi, buf.data());
-    if (e.codec == kRaw) {
-      out[j] = std::move(buf);
-    } else {
-      if (e.filter & kDelta) codec::delta_encode(buf.data(), hi - lo, s.elem);
-      if ((e.filter & kShuffle) && s.elem > 1) {
-        std::vector<std::uint8_t> sh(n);
-        codec::shuffle(buf.data(), sh.data(), hi - lo, s.elem);
-        buf.swap(sh);
-      }
-      codec::compress(buf.data(), n, out[j]);
-      if (out[j].size() >= n) {  // Incompressible: keep the filtered bytes.
-        out[j] = std::move(buf);
-        chunk_raw[j] = 1;
-      }
-    }
-    chunk_hash[j] = codec::hash64(out[j].data(), out[j].size());
-  });
-
-  // Layout.
-  std::size_t off = kHeaderBytes, j0 = 0, raw_total = 0;
-  for (std::size_t i = 0; i < secs.size(); ++i) {
-    TocEntry& e = toc[i];
-    off = align_up(off);
-    e.offset = off;
-    std::size_t bytes = e.codec == kRaw ? 0 : std::size_t{e.num_chunks} * 8;
-    std::vector<std::uint64_t> hs(e.num_chunks);
-    for (std::size_t c = 0; c < e.num_chunks; ++c) {
-      bytes += out[j0 + c].size();
-      hs[c] = chunk_hash[j0 + c];
-    }
-    e.stored_bytes = bytes;
-    e.hash = codec::hash64(reinterpret_cast<const std::uint8_t*>(hs.data()), hs.size() * 8, i);
-    off += bytes;
-    raw_total += e.raw_bytes;
-    j0 += e.num_chunks;
-  }
-  const std::size_t toc_off = align_up(off);
 
   namespace fs = std::filesystem;
   if (const fs::path parent = fs::path(path).parent_path(); !parent.empty()) fs::create_directories(parent);
   const std::string tmp = path + ".tmp";
-  {
-    File f(tmp);
-    Header h{};
-    f.write(&h, sizeof(h));  // Placeholder, rewritten at the end.
-    j0 = 0;
-    for (std::size_t i = 0; i < secs.size(); ++i) {
-      const TocEntry& e = toc[i];
-      f.pad_to(e.offset);
-      if (e.codec != kRaw) {
-        std::vector<std::uint64_t> table(e.num_chunks);
-        for (std::size_t c = 0; c < e.num_chunks; ++c) {
-          table[c] = out[j0 + c].size() | (chunk_raw[j0 + c] ? kRawChunk : 0);
-        }
-        f.write(table.data(), table.size() * 8);
-      }
-      for (std::size_t c = 0; c < e.num_chunks; ++c) {
-        f.write(out[j0 + c].data(), out[j0 + c].size());
-        std::vector<std::uint8_t>().swap(out[j0 + c]);
-      }
-      j0 += e.num_chunks;
+  File f(tmp);
+  Header h{};
+  f.write(&h, sizeof(h));  // Placeholder, rewritten at the end.
+
+  // Chunk tables and checksums, known once a section's chunks are written.
+  std::vector<std::vector<std::uint64_t>> table(secs.size()), hashes(secs.size());
+  std::size_t opened = 0;  // sections whose start is written
+  auto open_section = [&] {
+    TocEntry& e = toc[opened];
+    f.pad_to(align_up(f.pos()));
+    e.offset = f.pos();
+    if (e.codec != kRaw) {
+      table[opened].reserve(e.num_chunks);
+      const std::vector<std::uint64_t> blank(e.num_chunks);
+      f.write(blank.data(), blank.size() * 8);
     }
-    f.pad_to(toc_off);
-    f.write(toc.data(), toc.size() * sizeof(TocEntry));
-    std::memcpy(h.magic, kMagic, 8);
-    h.major = kDesignFileMajor;
-    h.minor = kDesignFileMinor;
-    h.header_bytes = kHeaderBytes;
-    h.toc_offset = toc_off;
-    h.toc_bytes = toc.size() * sizeof(TocEntry);
-    h.toc_hash = codec::hash64(reinterpret_cast<const std::uint8_t*>(toc.data()), h.toc_bytes);
-    h.file_bytes = f.pos();
-    h.num_sections = static_cast<std::uint32_t>(toc.size());
-    f.seek_start();
-    f.write(&h, sizeof(h));
-    f.close();
-    SaveReport rep;
-    rep.raw_bytes = raw_total;
-    rep.file_bytes = h.file_bytes;
-    rep.sections = secs.size();
-    rep.chunks = jobs.size();
-    fs::rename(tmp, path);
-    rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    HLOG_INFO(lg_hdb, "saved {}: {} cells, {} nets, {} pins, {:.1f} MB ({:.1f} MB raw) in {:.3f} s", path,
-              d.num_cells(), d.num_nets(), d.num_pins(), rep.file_bytes / 1e6, rep.raw_bytes / 1e6, rep.seconds);
-    return rep;
+    hashes[opened].reserve(e.num_chunks);
+    ++opened;
+  };
+
+  // Batches of chunks: filled, filtered, compressed and hashed in parallel,
+  // then written in order, so only one batch is in memory.
+  const std::size_t batch = std::max<std::size_t>(64, static_cast<std::size_t>(par::num_threads()) * 16);
+  std::vector<std::vector<std::uint8_t>> out(std::min(batch, jobs.size()));
+  std::vector<std::uint64_t> chunk_hash(out.size());
+  std::vector<std::uint8_t> chunk_raw(out.size());
+  for (std::size_t j0 = 0; j0 < jobs.size(); j0 += batch) {
+    const std::size_t nj = std::min(batch, jobs.size() - j0);
+    par::parallel_for_each(0, nj, [&](std::size_t j) {
+      const Job& job = jobs[j0 + j];
+      const OutSection& s = secs[job.sec];
+      const TocEntry& e = toc[job.sec];
+      const std::size_t lo = job.chunk * e.chunk_elems;
+      const std::size_t hi = std::min<std::size_t>(s.count, lo + e.chunk_elems);
+      const std::size_t n = (hi - lo) * s.elem;
+      std::vector<std::uint8_t> buf(n);
+      s.fill(lo, hi, buf.data());
+      chunk_raw[j] = 0;
+      if (e.codec == kRaw) {
+        out[j] = std::move(buf);
+      } else {
+        if (e.filter & kDelta) codec::delta_encode(buf.data(), hi - lo, s.elem);
+        if ((e.filter & kShuffle) && s.elem > 1) {
+          std::vector<std::uint8_t> sh(n);
+          codec::shuffle(buf.data(), sh.data(), hi - lo, s.elem);
+          buf.swap(sh);
+        }
+        out[j].clear();
+        codec::compress(buf.data(), n, out[j]);
+        if (out[j].size() >= n) {  // Incompressible: keep the filtered bytes.
+          out[j] = std::move(buf);
+          chunk_raw[j] = 1;
+        }
+      }
+      chunk_hash[j] = codec::hash64(out[j].data(), out[j].size());
+    });
+    for (std::size_t j = 0; j < nj; ++j) {
+      const std::size_t sec = jobs[j0 + j].sec;
+      while (opened <= sec) open_section();
+      f.write(out[j].data(), out[j].size());
+      if (toc[sec].codec != kRaw) table[sec].push_back(out[j].size() | (chunk_raw[j] ? kRawChunk : 0));
+      hashes[sec].push_back(chunk_hash[j]);
+      toc[sec].stored_bytes += out[j].size();
+      std::vector<std::uint8_t>().swap(out[j]);
+    }
   }
+  while (opened < secs.size()) open_section();
+  for (std::size_t i = 0; i < secs.size(); ++i) {
+    toc[i].stored_bytes += table[i].size() * 8;
+    toc[i].hash = codec::hash64(reinterpret_cast<const std::uint8_t*>(hashes[i].data()), hashes[i].size() * 8, i);
+  }
+
+  const std::size_t toc_off = align_up(f.pos());
+  f.pad_to(toc_off);
+  f.write(toc.data(), toc.size() * sizeof(TocEntry));
+  std::memcpy(h.magic, kMagic, 8);
+  h.major = kDesignFileMajor;
+  h.minor = kDesignFileMinor;
+  h.header_bytes = kHeaderBytes;
+  h.toc_offset = toc_off;
+  h.toc_bytes = toc.size() * sizeof(TocEntry);
+  h.toc_hash = codec::hash64(reinterpret_cast<const std::uint8_t*>(toc.data()), h.toc_bytes);
+  h.file_bytes = f.pos();
+  h.num_sections = static_cast<std::uint32_t>(toc.size());
+  for (std::size_t i = 0; i < secs.size(); ++i) f.rewrite(toc[i].offset, table[i].data(), table[i].size() * 8);
+  f.rewrite(0, &h, sizeof(h));
+  f.close();
+  fs::rename(tmp, path);
+  rep.file_bytes = h.file_bytes;
+  rep.sections = secs.size();
+  rep.chunks = jobs.size();
+  rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  return rep;
 }
 
 // ---------------------------------------------------------------------------

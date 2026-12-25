@@ -39,6 +39,8 @@ int main(int argc, char** argv) {
       if (a == "--seed") o.seed = std::stoull(value());
       else if (a == "--util") o.utilization = std::stod(value());
       else if (a == "--no-macros") o.macros = false;
+      else if (a == "--hdb") o.hdb = true;
+      else if (a == "--hdb-only") o.hdb = true, o.def = false;
       else if (a == "--name") o.name = value();
       else if (a == "--threads") hermes::par::set_num_threads(std::stoi(value()));
       else if (a[0] == '-' || n == 2) throw std::invalid_argument("unexpected argument " + a);
@@ -46,8 +48,10 @@ int main(int argc, char** argv) {
     }
     if (n != 2) {
       std::puts("usage: hermes_gen_design <instances> <output dir> [--seed N] [--util 0.70] [--no-macros]\n"
-                "                         [--name NAME] [--threads N]\n"
-                "  instances: e.g. 200000, 500k, 50M. Writes design.lef, design.def and hermes.inputs.");
+                "                         [--name NAME] [--threads N] [--hdb | --hdb-only]\n"
+                "  instances: e.g. 200000, 500k, 50M. Writes design.lef, design.def and hermes.inputs.\n"
+                "  --hdb       also write design.hdb, which loads faster and with less memory than the DEF\n"
+                "  --hdb-only  the same without (re)writing design.def");
       return 2;
     }
     o.instances = parse_count(pos[0]);
@@ -66,8 +70,8 @@ int main(int argc, char** argv) {
                 pct(s.fanout_2_4), pct(s.fanout_5_16), pct(s.fanout_over_16), static_cast<long long>(s.max_fanout));
     std::printf("  die          %.0f x %.0f um, %lld rows, utilization %.3f outside macros\n", s.die_w_um, s.die_h_um,
                 static_cast<long long>(s.rows), s.utilization);
-    std::printf("  files        LEF %.2f MB, DEF %.1f MB\n", static_cast<double>(s.lef_bytes) / 1e6,
-                static_cast<double>(s.def_bytes) / 1e6);
+    std::printf("  files        LEF %.2f MB, DEF %.1f MB, HDB %.1f MB\n", static_cast<double>(s.lef_bytes) / 1e6,
+                static_cast<double>(s.def_bytes) / 1e6, static_cast<double>(s.hdb_bytes) / 1e6);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "hermes_gen_design: %s\n", e.what());
     return 1;

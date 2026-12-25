@@ -37,6 +37,9 @@
 // repair phase after an incremental reroute only rips up nets that use
 // overflowed edges inside the window around the rerouted nets, and only
 // their part inside that window. Nets outside never change.
+// A rerouted net whose pins did not move keeps its old route when the new one
+// would add overflow, and the repair ends in the best state it went through:
+// rerouting without cell moves never raises the overflow.
 //
 // State. Routes, usage and history live in the router (indexed by net id),
 // never in Design. The router reads Design only; it is not thread safe (run

@@ -164,6 +164,7 @@ class App final : public ViewApi {
   ImFont* font_big = nullptr;
   float ui_scale = 1.0f;          ///< Framebuffer pixels per UI point.
   bool mouse_over_ui = false;
+  bool draw_region = false;       ///< The next left drag draws the region (R).
 
   std::shared_ptr<const Scene> scene() const { return scene_; }
   std::shared_ptr<const Detail> detail() const { return detail_; }
@@ -187,7 +188,7 @@ class App final : public ViewApi {
   /// animate: a short ease (mouse/keys); scripts and commands jump.
   void zoom_to_selection(bool animate = false);
   void fit_view(bool animate);
-  /// Rubber band being dragged: 0 = left (Shift), 1 = right, -1 = none.
+  /// Rubber band being dragged: 0 = left (Shift, or drawing the region), 1 = right, -1 = none.
   int box_button() const;
   std::string describe(const Selection& s) const;
   double now_ms() const;
@@ -270,7 +271,7 @@ class App final : public ViewApi {
   std::uint64_t sel_version_ = 0;
   std::shared_ptr<const RouteShapes> sel_routes_;
   // Interaction.
-  bool left_down_ = false, panning_ = false, box_zoom_ = false;
+  bool left_down_ = false, panning_ = false, box_zoom_ = false, region_box_ = false;
   bool right_down_ = false, right_box_ = false;
   double rdown_x_ = 0, rdown_y_ = 0;
   double down_x_ = 0, down_y_ = 0, last_x_ = 0, last_y_ = 0;

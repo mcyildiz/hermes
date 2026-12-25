@@ -26,6 +26,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
+#include "hermes/place/region_placer.hpp"
 #include "hermes/place/wirelength.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
@@ -67,13 +68,25 @@ RuntimeReport placement_runtime(const PlacementResult& r);
 PlacementResult global_place_design(Design& design, FlowEngines& eng, PlacerOptions opts,
                                     RunControl* ctl = nullptr);
 
+/// Global placement (and legalization, unless opts.legalize is off) inside
+/// `area` only; see place_region(). Timing and congestion of the whole design
+/// are looked at once, at the start (off with the intervals at 0). Keeps the
+/// router's routes: reroute the region, or run an incremental route, next.
+struct RegionPlaceStepResult {
+  RegionPlaceResult place;
+  double seconds = 0.0;
+  RuntimeReport runtime;
+};
+RegionPlaceStepResult place_region_design(Design& design, FlowEngines& eng, const PlacerOptions& opts, const Rect& area,
+                                          RunControl* ctl = nullptr);
+
 struct LegalizeStepOptions {
   bool macros = true;   ///< Legalize movable macros (whole design; then they are fixed).
   bool cells = true;    ///< Std cells, to the nearest legal locations.
   int padding_sites = 1;  ///< See CellLegalizerOptions::padding_sites.
   bool improve_wirelength = false;  ///< Then shorten wires (see improve_wirelength()).
-  /// Non-empty: only std cells inside this rectangle move (macros are not
-  /// touched). See CellLegalizerOptions::fence.
+  /// Non-empty: only std cells wholly inside this rectangle move, and only
+  /// they are checked and counted in the HPWL (see region::Scope).
   Rect fence{};
 };
 

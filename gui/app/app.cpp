@@ -29,6 +29,7 @@ constexpr Color kBackground{0.059f, 0.067f, 0.082f, 1.0f};  // #0f1115
 constexpr Color kSelect{1.0f, 0.82f, 0.30f, 1.0f};         // amber
 constexpr Color kNetHi{0.22f, 0.90f, 1.0f, 1.0f};          // cyan
 constexpr std::size_t kDensityMinCells = 100000;  // fewer cells in view are drawn one by one
+constexpr Color kRegion{0.55f, 1.0f, 0.25f, 1.0f};         // lime: no layer or selection has it
 constexpr Color kHover{1.0f, 1.0f, 1.0f, 0.55f};
 
 double pct(std::vector<double> v, double p) {
@@ -428,7 +429,7 @@ void App::step_anim() {
 }
 
 int App::box_button() const {
-  if (left_down_ && box_zoom_) return 0;
+  if (left_down_ && (box_zoom_ || region_box_)) return 0;
   if (right_down_ && right_box_) return 1;
   return -1;
 }
@@ -1153,6 +1154,20 @@ void App::render() {
       s.alpha = 0.8f;
       r.draw_segments(BufferId::Grid, 0, r.size(BufferId::Grid), s);
     }
+    // The region steps work in.
+    if (const auto& reg = session.region()) {
+      const Instance box[] = {{scene_->fx(reg->xlo), scene_->fy(reg->ylo), scene_->fx(reg->xhi), scene_->fy(reg->yhi),
+                               style::make(LayerSet::kStdCells)}};
+      r.upload(BufferId::Region, box);
+      DrawStyle s = st;
+      s.visible_mask = 0xffffffffu;
+      s.override_color = true;
+      s.color = kRegion;
+      s.outline_only = true;
+      s.border_px = 3.0f * std::max(1.0f, ui_scale * 0.75f);
+      s.min_px = 6.0f;
+      r.draw_rects(BufferId::Region, 0, 1, s);
+    }
     // Selection on top.
     if (!selection.empty()) {
       DrawStyle s = st;
@@ -1258,7 +1273,7 @@ bool App::animating() const {
 
 void App::on_mouse_move(double x, double y) {
   if (right_down_ && !right_box_ && std::hypot(x - rdown_x_, y - rdown_y_) > 6) right_box_ = true;
-  if (left_down_ && !box_zoom_ && drag_cell_ == kInvalidId) {
+  if (left_down_ && !box_zoom_ && !region_box_ && drag_cell_ == kInvalidId) {
     if (!panning_ && std::hypot(x - down_x_, y - down_y_) > 4) {
       panning_ = true;
       remember_view();
@@ -1295,9 +1310,11 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
   if (button == 0 && down) {
     left_down_ = true;
     panning_ = false;
-    box_zoom_ = shift;
+    region_box_ = draw_region;
+    box_zoom_ = shift && !region_box_;
     down_x_ = last_x_ = x;
     down_y_ = last_y_ = y;
+    if (region_box_) return;
     // Ctrl/Cmd + drag on the selected cell moves it (when no job runs).
     if (ctrl && selection.kind == PickResult::Kind::Cell && scene_) {
       auto snap = scene_->snap;
@@ -1317,6 +1334,22 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
     }
   } else if (button == 0 && !down && left_down_) {
     left_down_ = false;
+    if (region_box_) {
+      region_box_ = false;
+      if (std::hypot(x - down_x_, y - down_y_) <= 6) return;  // A click: keep waiting for the drag.
+      draw_region = false;
+      const Point a = screen_to_world(down_x_, down_y_), b = screen_to_world(x, y);
+      // Set here, not through run_command(): that would wait for a running job.
+      std::string why;
+      if (!session.set_region({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}, &why)) {
+        toast(why, 2);
+        return;
+      }
+      const double s = dbu_per_um();
+      say("region set " + region_text(*session.region(), s > 0 ? s : 1.0), 1);
+      toast("Region set: place, legalize and global_route work inside it");
+      return;
+    }
     if (drag_cell_ != kInvalidId) {
       Point at = screen_to_world(x, y) - drag_offset_;
       auto snap = scene_->snap;
@@ -1405,7 +1438,15 @@ void App::on_key(int key, int mods) {
         go_to(c, true, false);
       }
       break;
+    case ImGuiKey_R:
+      draw_region = !draw_region && session.has_design();
+      if (draw_region) toast("Drag a box to set the region (Esc: never mind)");
+      break;
     case ImGuiKey_Escape:
+      if (draw_region) {
+        draw_region = region_box_ = false;
+        break;
+      }
       clear_selection();
       break;
     case ImGuiKey_GraveAccent:

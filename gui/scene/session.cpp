@@ -122,6 +122,8 @@ void Session::install(std::unique_ptr<Loaded> l) {
   qor_.reset();
   placement_.reset();
   legalize_.reset();
+  region_place_.reset();
+  region_.reset();
   route_.reset();
   timing_.reset();
   routes_.reset();
@@ -362,6 +364,7 @@ void Session::poll() {
   if (out && st == JobState::Done) {
     if (out->placement) placement_ = std::make_shared<PlacementResult>(*out->placement);
     if (out->legalize) legalize_ = std::make_shared<LegalizeStepResult>(*out->legalize);
+    if (out->region_place) region_place_ = std::make_shared<RegionPlaceResult>(*out->region_place);
     if (out->route) route_ = std::make_shared<RouteStepResult>(*out->route);
     if (out->timing) timing_ = std::make_shared<TimingStepResult>(*out->timing);
     if (out->flow) flow_report_done_ = out->flow;
@@ -400,6 +403,21 @@ bool Session::move_cell(Id cell, Point loc, std::string* why) {
   design_->move_cell(cell, loc);
   design_->set_placed(cell, true);
   design_->flush();  // Publishes a snapshot (one chunk with tracking on).
+  return true;
+}
+
+bool Session::set_region(const Rect& r, std::string* why) {
+  if (!tech_) {
+    if (why) *why = "no design loaded";
+    return false;
+  }
+  const Rect& die = tech_->die;
+  const Rect c{std::max(r.xlo, die.xlo), std::max(r.ylo, die.ylo), std::min(r.xhi, die.xhi), std::min(r.yhi, die.yhi)};
+  if (c.xhi <= c.xlo || c.yhi <= c.ylo) {
+    if (why) *why = "the region is outside the die";
+    return false;
+  }
+  region_ = c;
   return true;
 }
 

@@ -17,6 +17,9 @@
 #include "hermes/place/analytic.hpp"
 #include "hermes/place/congestion.hpp"
 #include "hermes/place/legalizer.hpp"
+#include "hermes/place/region_placer.hpp"
+#include "hermes/flow/steps.hpp"
+#include "hermes/par/parallel.hpp"
 
 using namespace hermes;
 
@@ -925,6 +928,160 @@ void test_gp_density_region() {
   CHECK(area_in({{mid, 0.95}}) == open);  // above the target: no effect
 }
 
+/// A legal placement to work in: rows and sites, pads, a fixed and a movable macro.
+Design placed_design() {
+  Design d = random_design(4000, 20, 100, 4000, 40, 5);
+  std::vector<Row> rows;
+  for (int k = 0; k < 40; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, 400, Orient::N, kInvalidId});
+  d.set_rows(std::move(rows));
+  for (int m = 0; m < 2; ++m) {
+    const Id b = d.add_cell("macro" + std::to_string(m), 400, 400, true);
+    d.move_cell(b, m ? Point{2400, 1200} : Point{1400, 2200});
+    d.set_placed(b, true);
+    d.set_fixed(b, true);
+  }
+  PlacerOptions o = gp_only();
+  o.target_density = 0.7;
+  o.legalize = true;
+  MixedSizePlacer(o).run(d, nullptr, nullptr);
+  d.set_fixed(d.find_cell("macro1"), false);
+  return d;
+}
+
+bool inside(const Rect& b, const Rect& a) { return b.xlo >= a.xlo && b.ylo >= a.ylo && b.xhi <= a.xhi && b.yhi <= a.yhi; }
+
+std::vector<Point> locations(const Design& d) {
+  std::vector<Point> v;
+  for (const Cell& c : d.cells()) v.push_back(c.loc);
+  return v;
+}
+
+void test_region_scope() {
+  Design d = placed_design();
+  const Id gone = d.find_cell("u1"), nowhere = d.find_cell("u2");
+  d.remove_cell(gone);
+  d.set_placed(nowhere, false);
+  const Rect a{1015, 1050, 3005, 3050};  // cuts through cells and rows
+  region::ScopeOptions so;
+  so.reach = 10;
+  const region::Scope s = region::make_scope(d, a, so);
+  CHECK(!s.cells.empty() && s.across > 0 && s.macros == 1);
+  std::size_t across = 0;
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) {
+    const Cell& c = d.cell(i);
+    const bool moves = s.index_of(i) >= 0;
+    const bool blocks = std::binary_search(s.obstacles.begin(), s.obstacles.end(), i);
+    CHECK(!(moves && blocks));
+    if (i == gone || i == nowhere) {
+      CHECK(!moves && !blocks);
+      continue;
+    }
+    CHECK(moves == (inside(c.bbox(), a) && c.movable() && !c.is_macro));
+    if (c.bbox().overlaps(a)) CHECK(moves || blocks);
+    across += c.movable() && !c.is_macro && c.bbox().overlaps(a) && !inside(c.bbox(), a);
+  }
+  CHECK(across == s.across);
+  // Every net on a moving cell, no other.
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    bool on = false;
+    for (Id p : d.net_pins(n)) on = on || (d.pin(p).cell != kInvalidId && s.index_of(d.pin(p).cell) >= 0);
+    CHECK(on == std::binary_search(s.nets.begin(), s.nets.end(), n));
+  }
+  // Candidates from an index (any order, too many, repeated) give the same.
+  std::vector<Id> cand;
+  for (Id i = static_cast<Id>(d.num_cells()) - 1; i >= 0; --i)
+    if (d.cell(i).bbox().overlaps({900, 900, 3100, 3100})) cand.push_back(i);
+  cand.push_back(cand.front());
+  so.candidates = cand;
+  const region::Scope t = region::make_scope(d, a, so);
+  CHECK(t.cells == s.cells && t.obstacles == s.obstacles && t.nets == s.nets);
+  // A cell list: only those move, the others in the area are in the way.
+  const std::vector<Id> two{s.cells[7], s.cells[3]};
+  so.cells = two;
+  const region::Scope u = region::make_scope(d, a, so);
+  CHECK((u.cells == std::vector<Id>{s.cells[3], s.cells[7]}));
+  CHECK(u.obstacles.size() == s.obstacles.size() + s.cells.size() - 2);
+  CHECK(region::make_scope(d, {9000, 9000, 9900, 9900}).cells.empty());  // off the die
+}
+
+void test_place_region() {
+  const Design start = placed_design();
+  CHECK(legal(start, 100));
+  const Rect a{1015, 1050, 3005, 3050};
+  const auto run = [&](Design& d, int threads, PlacerOptions o, RunControl* ctl = nullptr) {
+    par::ThreadLimit limit(threads);
+    FlowEngines eng;
+    return place_region_design(d, eng, o, a, ctl).place;
+  };
+  for (bool keep : {true, false}) {
+    PlacerOptions o;  // with timing and congestion feedback, legalized
+    o.keep_placed = keep;
+    Design one = start, four = start;
+    const RegionPlaceResult r = run(one, 1, o), r4 = run(four, 4, o);
+    CHECK(r.restored.empty() && r.cells > 500 && r.across > 0 && r.macros == 1);
+    CHECK(r.density_overflow < o.stop_overflow);
+    CHECK(r.hpwl_after < 1.05 * r.hpwl_before);
+    CHECK(legal(one, 100));
+    CHECK(locations(one) == locations(four) && r.hpwl_after == r4.hpwl_after);
+    std::size_t moved = 0;
+    for (Id i = 0; i < static_cast<Id>(start.num_cells()); ++i) {
+      if (one.cell(i).loc == start.cell(i).loc) continue;
+      ++moved;
+      CHECK(inside(start.cell(i).bbox(), a) && inside(one.cell(i).bbox(), a) && !start.cell(i).is_macro);
+    }
+    CHECK(moved > r.cells / 2);
+    // The reported change is that of the whole design: other nets did not change.
+    CHECK(std::fabs((total_hpwl(one) - total_hpwl(start)) - (r.hpwl_after - r.hpwl_before)) < 1.0);
+  }
+  // Cancelled, or without room: everything back where it was.
+  Design d = start;
+  RunControl ctl;
+  ctl.request_cancel();
+  CHECK(run(d, 2, {}, &ctl).cancelled && locations(d) == locations(start));
+  Design full = start;
+  const region::Scope s = region::make_scope(full, a);
+  for (std::size_t k = 0; k < s.cells.size(); ++k) full.resize_cell(s.cells[k], 40, 100);
+  const auto before = locations(full);
+  const RegionPlaceResult r = run(full, 2, {});
+  CHECK(!r.restored.empty() && r.utilization > 1.0 && locations(full) == before);
+  // Fuller than the target density, but it fits: the region gets what it needs.
+  PlacerOptions sparse;
+  sparse.target_density = 0.4;
+  d = start;
+  const RegionPlaceResult q = run(d, 2, sparse);
+  CHECK(q.density > 0.4 && q.density < 1.0 && q.restored.empty() && legal(d, 100));
+}
+
+void test_legalize_region() {
+  Design d = placed_design();
+  const Rect a{1015, 1050, 3005, 3050};
+  const region::Scope s = region::make_scope(d, a);
+  for (std::size_t k = 0; k < s.cells.size(); k += 3) {
+    const Point p = d.cell(s.cells[k]).loc;
+    d.move_cell(s.cells[k], {std::min<Dbu>(p.x + 33, 2985), std::max<Dbu>(p.y - 41, 1050)});
+  }
+  const auto before = locations(d);
+  std::string why;
+  CHECK(!check_legal(d, 100, s.cells, s.obstacles, a, &why) && !why.empty());
+  // The obstacle list changes nothing but the time.
+  CellLegalizerOptions lo;
+  lo.cells = s.cells;
+  lo.fence = a;
+  Design all = d;
+  legalize_cells(all, lo);
+  LegalizeStepOptions o;
+  o.fence = a;
+  const LegalizeStepResult r = legalize_design(d, o);
+  CHECK(r.legal && r.cells.failed == 0 && legal(d, 100));
+  CHECK(locations(d) == locations(all));
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (s.index_of(i) < 0) CHECK(d.cell(i).loc == before[i]);
+  // Nothing in the region: nothing moves (an empty list must not mean all).
+  o.fence = {1450, 2250, 1750, 2550};  // inside the fixed macro
+  const auto now = locations(d);
+  CHECK(legalize_design(d, o).cells.legalized == 0 && locations(d) == now);
+}
+
 void test_gp_target_density_controls_spread() {
   auto spread = [](double target) {
     Design d = random_design(400, 10, 10, 1000, 0, 11);  // 4% utilization
@@ -1178,6 +1335,9 @@ int main() {
       {"legalize_cell_edges", test_legalize_cell_edges},
       {"improve_wirelength", test_improve_wirelength},
       {"gp_density_region", test_gp_density_region},
+      {"region_scope", test_region_scope},
+      {"place_region", test_place_region},
+      {"legalize_region", test_legalize_region},
       {"refine_after_macro_legalization", test_refine_after_macro_legalization},
       {"flow_legal_with_macros", test_flow_legal_with_macros},
       {"wa_wirelength", test_wa_wirelength},

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <format>
 #include <utility>
 
@@ -48,13 +49,60 @@ PlacementResult global_place_design(Design& design, FlowEngines& eng, PlacerOpti
   return place_design(design, eng, opts, ctl);
 }
 
+namespace {
+region::Scope step_scope(const Design& design, const Rect& area, int padding_sites) {
+  region::ScopeOptions so;
+  so.reach = legalizer_reach(design, padding_sites);
+  return region::make_scope(design, area, so);
+}
+}  // namespace
+
+RegionPlaceStepResult place_region_design(Design& design, FlowEngines& eng, const PlacerOptions& opts, const Rect& area,
+                                          RunControl* ctl) {
+  const auto t0 = std::chrono::steady_clock::now();
+  par::StageClock clock("region cells");
+  const region::Scope scope = step_scope(design, area, opts.padding_sites);
+  RegionPlaceOptions ro;
+  ro.placer = opts;
+  if (!scope.cells.empty() && opts.timing_interval > 0) {
+    clock.stage("timing");
+    WireDelaySta sta(eng.clock_period_ps, eng.wire_delay_ps_per_dbu);
+    sta.update(design);
+    for (Id n : scope.nets)
+      ro.net_weight.push_back(design.net(n).weight *
+                              (1.0 + opts.timing_weight * std::pow(sta.net_criticality(n), opts.timing_exponent)));
+  }
+  if (!scope.cells.empty() && opts.routability_interval > 0) {
+    clock.stage("congestion");
+    CongestionMap map = eng.router.make_map(design);
+    eng.router.estimate_congestion(design, map);
+    for (Id c : scope.cells) {
+      const auto [ix, iy] = map.bin_of(design.cell(c).center());
+      const double u = map.utilization(ix, iy);
+      ro.inflation.push_back(u > opts.inflation_threshold ? std::min(opts.max_inflation, std::sqrt(std::max(1.0, u))) : 1.0);
+    }
+  }
+  std::vector<par::StageTime> stages = clock.finish();
+  RegionPlaceStepResult r;
+  r.place = place_region(design, scope, ro, ctl);
+  stages.insert(stages.end(), r.place.stages.begin(), r.place.stages.end());
+  r.seconds = seconds_since(t0);
+  r.runtime = make_runtime_report("region placement", "instance", r.place.cells, std::move(stages), r.place.cancelled,
+                                  /*uses_backend=*/true);
+  log_runtime(r.runtime);
+  return r;
+}
+
 LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
   par::StageClock clock("setup");
   LegalizeStepResult r;
   design.own_cells();
-  r.hpwl_before = total_hpwl(design);
   const bool region = opts.fence.width() > 0 && opts.fence.height() > 0;
+  region::Scope scope;
+  if (region) scope = step_scope(design, opts.fence, opts.padding_sites);
+  const auto wires = [&] { return region ? region::hpwl(design, scope) : total_hpwl(design); };
+  r.hpwl_before = wires();
   if (opts.macros && !region) {
     clock.stage("macro legalization");
     // Same as the placer: clamp into the die, remove overlap, then fix.
@@ -73,25 +121,33 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
     }
     design.flush();
   }
-  if (opts.cells) {
+  // An empty cell list would mean every cell.
+  if (opts.cells && !(region && scope.cells.empty())) {
     clock.stage("cell legalization");
     CellLegalizerOptions co;
-    co.fence = opts.fence;
+    if (region) {
+      co.cells = scope.cells;
+      co.obstacles = scope.obstacles;
+      co.fence = scope.area;
+    }
     co.padding_sites = opts.padding_sites;
     r.cells = legalize_cells(design, co);
     design.flush();
   }
-  if (opts.improve_wirelength) {
+  if (opts.improve_wirelength && !(region && scope.cells.empty())) {
     clock.stage("wirelength improvement");
     WirelengthOptions wo;
+    wo.cells = scope.cells;
     wo.fence = opts.fence;
     wo.padding_sites = opts.padding_sites;
     r.wirelength = improve_wirelength(design, wo);
     design.flush();
   }
   clock.stage("legality check");
-  r.hpwl_after = total_hpwl(design);
-  r.legal = check_legal(design, legalizer_row_height(design), &r.violation);
+  r.hpwl_after = wires();
+  const Dbu rh = legalizer_row_height(design);
+  r.legal = region ? check_legal(design, rh, scope.cells, scope.obstacles, scope.area, &r.violation)
+                   : check_legal(design, rh, &r.violation);
   r.seconds = seconds_since(t0);
   r.runtime = make_runtime_report("legalization", "instance", static_cast<std::size_t>(r.cells.legalized + r.macros.moved),
                                   clock.finish(), false, /*uses_backend=*/false);

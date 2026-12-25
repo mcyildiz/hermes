@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 
 #include "gui/scene/layer_info.hpp"
@@ -137,18 +138,15 @@ void set_timing(FlowEngines& eng, const Config& cfg) {
   eng.wire_delay_ps_per_dbu = cfg.of<TimingOptions>().wire_delay_ps_per_dbu;
 }
 
-/// region=x0,y0,x1,y1 in microns.
-bool step_region(const StepArgs& st, double dbu_per_um, Rect& r, std::string* why) {
-  auto it = st.own.find("region");
-  if (it == st.own.end()) return true;
+/// "x0,y0,x1,y1" in microns.
+bool parse_region(std::string t, double dbu_per_um, Rect& r, std::string* why) {
   double v[4];
-  std::string t = it->second;
   for (char& ch : t)
     if (ch == ',') ch = ' ';
   const auto w = split_command_line(t);
   bool good = w.size() == 4;
   for (int i = 0; good && i < 4; ++i) good = parse_double(w[static_cast<std::size_t>(i)], v[i]);
-  if (!good || v[2] <= v[0] || v[3] <= v[1]) {
+  if (!good || !(v[2] > v[0]) || !(v[3] > v[1])) {
     *why = "region must be x0,y0,x1,y1 in microns with x1>x0, y1>y0";
     return false;
   }
@@ -156,6 +154,24 @@ bool step_region(const StepArgs& st, double dbu_per_um, Rect& r, std::string* wh
        static_cast<Dbu>(std::llround(v[2] * dbu_per_um)), static_cast<Dbu>(std::llround(v[3] * dbu_per_um))};
   return true;
 }
+
+/// Where a step works: its region= if given ("all" = the whole design), else
+/// the session's region ('region set'). Empty = the whole design.
+bool step_region(const Session& s, const StepArgs& st, std::optional<Rect>& r, std::string* why) {
+  auto it = st.own.find("region");
+  if (it == st.own.end()) {
+    r = s.region();
+    return true;
+  }
+  if (it->second == "all") return true;
+  Rect a;
+  if (!parse_region(it->second, dbu_per_um(s), a, why)) return false;
+  r = a;
+  return true;
+}
+
+/// " in region ..." for a step's start message.
+std::string in_region(const std::optional<Rect>& r, double s) { return r ? " in region " + region_text(*r, s) : ""; }
 
 /// Reader and writer options of open/save: "def.nets=0" or "io.user.def.nets=0".
 bool parse_io(const std::vector<std::string>& a, io::Options& o, std::string* why) {
@@ -202,6 +218,21 @@ std::string applied(const Session& s) {
 
 std::string um_text(double dbu, double dbu_per_um) {
   return dbu_per_um > 1.0 ? std::format("{:.6g} um", dbu / dbu_per_um) : std::format("{:.6g}", dbu);
+}
+
+std::string region_place_text(const RegionPlaceResult& r, double s) {
+  const std::string head = "placement in region " + region_text(r.area, s) + ": ";
+  if (r.cells == 0) return head + "no placed std cell lies wholly inside, nothing moved";
+  if (!r.restored.empty()) return head + "nothing changed: " + r.restored;
+  std::string t = head + std::format("{} cells, {} iterations, HPWL of their nets {} -> {} ({:+.2f}%), density overflow {:.4f}",
+                                     r.cells, r.iterations, um_text(r.hpwl_before, s), um_text(r.hpwl_after, s),
+                                     r.hpwl_before > 0 ? 100.0 * (r.hpwl_after / r.hpwl_before - 1.0) : 0.0, r.density_overflow);
+  t += r.legalize.legalized > 0 ? ", legal" : ", not legalized";
+  if (r.utilization > 0 && r.density >= 1.02 * r.utilization - 1e-9 && r.density <= 1.02 * r.utilization + 1e-9)
+    t += std::format("\n  density {:.2f}: the cells there need more than the target density", r.density);
+  if (r.across > 0) t += std::format("\n  {} cells cross the border and stayed", r.across);
+  if (r.macros > 0) t += std::format("\n  {} movable macros stayed", r.macros);
+  return t;
 }
 
 std::string placement_text(const PlacementResult& r, bool legalized, double dbu_per_um) {
@@ -256,7 +287,30 @@ std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
                      r.legal ? "legal" : "NOT legal: " + r.violation, r.seconds);
 }
 
+/// Starts place / global_place in a region.
+bool start_region_place(CommandContext& c, const PlacerOptions& p, const Config& cfg, const Rect& region, bool route,
+                        std::string* why) {
+  return c.session.start_task(
+      route ? "placement + route" : "placement",
+      [p, cfg, region, route, s = dbu_per_um(c.session)](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+        set_timing(eng, cfg);
+        ctl.begin_stage("region placement", 0.0, route ? 0.6 : 1.0);
+        out.region_place = place_region_design(d, eng, p, region, &ctl).place;
+        out.summary = region_place_text(*out.region_place, s);
+        if (!route || ctl.cancelled()) return;
+        ctl.begin_stage("global route", 0.6, 1.0);
+        out.route = reroute_region_design(d, eng, region, &ctl);
+        out.summary += "\n" + route_text(*out.route, s);
+      },
+      true, why);
+}
+
 }  // namespace
+
+std::string region_text(const Rect& r, double s) {
+  return std::format("{:.10g},{:.10g},{:.10g},{:.10g}", static_cast<double>(r.xlo) / s, static_cast<double>(r.ylo) / s,
+                     static_cast<double>(r.xhi) / s, static_cast<double>(r.yhi) / s);
+}
 
 CommandRegistry::CommandRegistry() {
   add({"help", "[command]", "List commands, or show one command's help", false,
@@ -304,6 +358,9 @@ CommandRegistry::CommandRegistry() {
                                 "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
+         if (c.session.region())
+           return fail("a region is set, and '" + a[0] + "' works on the whole design: 'region clear' first, or run place, "
+                       "legalize and global_route, which stay in the region");
          const FlowOptions f = flow_options(st.cfg, dbu_per_um(c.session));
          if (!c.session.start_flow(f, &why)) return fail(why);
          return ok(std::string(f.run_routing ? "flow" : "flow (no routing)") +
@@ -312,25 +369,54 @@ CommandRegistry::CommandRegistry() {
   add({"run", "[key=value ...]", "Same as 'flow'", true,
        [this](CommandContext& c, const std::vector<std::string>& a) { return find("flow")->run(c, a); }});
 
+  add({"region", "[set <x0,y0,x1,y1> | clear]",
+       "Work in one part of the design: place, global_place, legalize and global_route stay inside the region (microns) "
+       "until it is cleared. A region= given to a step counts for that step only; region=all is the whole design. In the "
+       "GUI, press R and draw a box. Without arguments: show the region",
+       false, [](CommandContext& c, const std::vector<std::string>& a) {
+         const double s = dbu_per_um(c.session);
+         const auto show = [&] {
+           return c.session.region() ? ok("region " + region_text(*c.session.region(), s) + " um")
+                                     : ok("no region: steps work on the whole design");
+         };
+         if (a.size() == 1) return show();
+         if (a.size() == 2 && a[1] == "clear") {
+           c.session.clear_region();
+           return show();
+         }
+         if (a.size() < 3 || a[1] != "set") return fail("usage: region [set <x0,y0,x1,y1> | clear]");
+         std::string t, why;
+         for (std::size_t i = 2; i < a.size(); ++i) t += a[i] + " ";
+         Rect r;
+         if (!parse_region(t, s, r, &why) || !c.session.set_region(r, &why)) return fail(why);
+         return show();
+       }});
   add({"place", "[key=value ...]",
        std::string("Mixed-size placement: global placement with timing and routability feedback (the global router "
                    "is the congestion oracle), then legalization to the nearest legal locations. padding = free sites kept "
                    "between cells (default 1); density_regions=x0,y0,x1,y1,limit[,...] (microns) keeps parts of the die "
                    "emptier; dp=1 shortens wires after legalization; route=1 also global-routes the result. Options: ") +
            "density density_regions padding iters overflow legalize refine dp keep_placed timing routability seed clock "
-           "route, or full names (see 'options')",
+           "route, or full names (see 'options'). region=x0,y0,x1,y1 (microns; or 'region set'): only the std cells wholly "
+           "inside move, from where they are; the rest stays, also macros and cells across the border",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp",
                                 "keep_placed", "timing", "routability", "seed", "clock"},
-                         {"pl", "gr", "db.model", "sta"}, {"route"}, st, &why))
+                         {"pl", "gr", "db.model", "sta"}, {"route", "region"}, st, &why))
            return fail(why);
          double rv = 0;
          if (st.has("route") && !parse_double(st.own["route"], rv)) return fail("route must be 0 or 1");
          const bool route = rv != 0;
          const double s = dbu_per_um(c.session);
          const PlacerOptions p = st.cfg.of<PlacementOptions>().placer(s);
+         std::optional<Rect> region;
+         if (!step_region(c.session, st, region, &why)) return fail(why);
+         if (region) {
+           if (!start_region_place(c, p, st.cfg, *region, route, &why)) return fail(why);
+           return ok("placement started in the background" + in_region(region, s) + keep_options(c, st));
+         }
          if (!c.session.start_task(
                  route ? "placement + route" : "placement",
                  [p, cfg = st.cfg, route, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
@@ -352,16 +438,23 @@ CommandRegistry::CommandRegistry() {
 
   add({"global_place", "[key=value ...]",
        "Global placement only (no legalization), with timing and routability feedback. Options: density density_regions padding iters "
-       "overflow keep_placed timing routability seed clock",
+       "overflow keep_placed timing routability seed clock region (as for place)",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "keep_placed", "timing",
                                 "routability", "seed", "clock"},
-                         {"pl", "gr", "db.model", "sta"}, {}, st, &why))
+                         {"pl", "gr", "db.model", "sta"}, {"region"}, st, &why))
            return fail(why);
-         const PlacerOptions p = st.cfg.of<PlacementOptions>().placer(dbu_per_um(c.session));
+         PlacerOptions p = st.cfg.of<PlacementOptions>().placer(dbu_per_um(c.session));
          const double s = dbu_per_um(c.session);
+         std::optional<Rect> region;
+         if (!step_region(c.session, st, region, &why)) return fail(why);
+         if (region) {
+           p.legalize = p.detailed_placement = false;
+           if (!start_region_place(c, p, st.cfg, *region, false, &why)) return fail(why);
+           return ok("global placement started in the background" + in_region(region, s) + keep_options(c, st));
+         }
          if (!c.session.start_task(
                  "global placement",
                  [p, cfg = st.cfg, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
@@ -379,13 +472,15 @@ CommandRegistry::CommandRegistry() {
   add({"legalize", "[macros=0|1] [cells=0|1] [padding=SITES] [wirelength=0|1] [region=x0,y0,x1,y1]",
        "Legalize the current placement: macros (then fixed), then std cells to the nearest legal locations, "
        "with padding free sites between them (default 1). wirelength=1 then shortens wires within the rows. With "
-       "region (microns) only std cells inside it move. Keeps global routes; the next global_route is incremental",
+       "region (microns; or 'region set') only std cells wholly inside it move, and the HPWL shown is that of their nets. Keeps global routes; the next global_route is incremental",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"macros", "cells", "padding", "wirelength"}, {}, {"region"}, st, &why)) return fail(why);
          LegalizeStepOptions o = legalize_options(st.cfg);
-         if (!step_region(st, dbu_per_um(c.session), o.fence, &why)) return fail(why);
+         std::optional<Rect> region;
+         if (!step_region(c.session, st, region, &why)) return fail(why);
+         if (region) o.fence = *region;
          const double s = dbu_per_um(c.session);
          if (!c.session.start_task(
                  "legalization",
@@ -396,12 +491,12 @@ CommandRegistry::CommandRegistry() {
                  },
                  true, &why))
            return fail(why);
-         return ok("legalization started in the background");
+         return ok("legalization started in the background" + in_region(region, s));
        }});
 
   add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
-       "when routes exist (only nets whose pins changed GCell), else full. region (microns): reroute only there. "
+       "when routes exist (only nets whose pins changed GCell), else full. region (microns; or 'region set'): reroute only there. "
        "One step alone: steiner makes Steiner trees for the next pattern step (a plain global_route always uses spanning "
        "trees), pattern makes new L and Z routes, ripup_reroute resolves overflow from the current routes (repeat it for "
        "more), layer_assign puts them on layers, which the GUI needs to draw them. "
@@ -426,11 +521,12 @@ CommandRegistry::CommandRegistry() {
            else if (it->second == "incremental" || it->second == "incr") mode = RouteMode::Incremental;
            else if (it->second != "auto") return fail("mode must be auto, full or incremental");
          }
-         Rect region{};
+         std::optional<Rect> region;
          const double s = dbu_per_um(c.session);
-         if (!step_region(st, s, region, &why)) return fail(why);
-         const bool has_region = st.has("region");
-         if (stage && (has_region || st.has("mode"))) return fail("mode and region do not go with a single step");
+         if (!step_region(c.session, st, region, &why)) return fail(why);
+         if (stage && (st.has("region") || st.has("mode"))) return fail("mode and region do not go with a single step");
+         if (region && !st.has("region") && (stage || mode != RouteMode::Auto))
+           return fail("a region is set, and this routes the whole design: 'region clear' first");
          if (stage) {
            const std::string name = std::string("global_route ") + route_stage_name(*stage);
            if (!c.session.start_task(
@@ -447,20 +543,20 @@ CommandRegistry::CommandRegistry() {
          }
          if (!c.session.start_task(
                  "global route",
-                 [gr = st.cfg.of<GlobalRouterOptions>(), given = st.router, mode, region, has_region, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                 [gr = st.cfg.of<GlobalRouterOptions>(), given = st.router, mode, region, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
                    RouteMode m = mode;
                    if (given || !(gr == eng.router.options())) {
                      eng.router.set_options(gr);
                      if (m == RouteMode::Auto) m = RouteMode::Full;
                    }
                    ctl.begin_stage("global route", 0.0, 1.0);
-                   out.route = has_region ? reroute_region_design(d, eng, region, &ctl)
-                                          : global_route_design(d, eng, m, &ctl);
+                   out.route = region ? reroute_region_design(d, eng, *region, &ctl)
+                                      : global_route_design(d, eng, m, &ctl);
                    out.summary = route_text(*out.route, s);
                  },
                  false, &why))
            return fail(why);
-         return ok("global route started in the background" + keep_options(c, st));
+         return ok("global route started in the background" + in_region(region, s) + keep_options(c, st));
        }});
 
   add({"timing", "[clock=PS]",
@@ -631,6 +727,7 @@ CommandRegistry::CommandRegistry() {
          const Session& s = c.session;
          std::string t;
          if (auto p = s.last_placement()) t += placement_text(*p, p->legalize_ms > 0, dbu_per_um(s)) + "\n";
+         if (auto p = s.last_region_place()) t += region_place_text(*p, dbu_per_um(s)) + "\n";
          if (auto l = s.last_legalize()) t += legalize_text(*l, dbu_per_um(s)) + "\n";
          if (auto r = s.last_route()) t += route_text(*r, dbu_per_um(s)) + "\n";
          if (auto tm = s.last_timing()) t += timing_text(*tm) + "\n";

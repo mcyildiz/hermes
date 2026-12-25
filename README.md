@@ -39,6 +39,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 
 | Command | What it does |
 |---|---|
+| `region [set x0,y0,x1,y1 \| clear]` | Work in one part of the design (microns): `place`, `global_place`, `legalize` and `global_route` stay inside it until it is cleared. In the GUI: R, then drag a box. `region=...` on a step counts for that step only, `region=all` is the whole design |
 | `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
 | `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
@@ -180,6 +181,7 @@ include/hermes/
   timing/sta.hpp            StaEngine interface + WireDelaySta placeholder
   place/congestion.hpp      CongestionMap, RUDY estimate, macro blockages
   place/placer.hpp          MixedSizePlacer (timing + routability feedback)
+  place/region_placer.hpp   place_region(): the same engine inside one region
   route/global_router.hpp   GlobalRouter (congestion oracle + router)
   route/detailed_router.hpp DetailedRouter
   route/route_usage.hpp     Layer stack + 3-D routing usage (per-layer demand/capacity in tracks, vias)
@@ -367,6 +369,21 @@ report = job.result()
   solve, density gradient, Nesterov vector updates) are kernels on flat
   arrays (CSR netlist, SoA footprints). `cpu` runs them on the pool; a CUDA
   or Metal backend implements the same interface (`HERMES_BACKEND=name`).
+* **Working in a region** (`region::make_scope()`, `place_region()`): a
+  `Scope` lists the cells that move, the obstacles among them and their nets;
+  the placer, the legalizer and the legality check read nothing else, so their
+  cost follows the region.
+  - Std cells wholly inside move. Cells across the border and macros (movable
+    ones too) stay and are obstacles. Nets that leave the region pull on their
+    cells from where their other pins are.
+  - If the cells need more than the target density, the region gets just the
+    density they need. If they do not fit, or the job is cancelled, every cell
+    goes back where it was.
+  - `place` looks at the timing and congestion of the whole design once, at
+    the start (`timing=0 routability=0`: not at all).
+  - An incremental engine passes its own cells (`ScopeOptions::cells`), its
+    spatial index's answer (`candidates`) and its own net weights and
+    inflation (`RegionPlaceOptions`); then nothing depends on the design's size.
 * **Regions** (`hermes/region/region.hpp`): `Partition` tiles the die;
   `extract()` cuts a self-contained `RegionProblem` (region cells, their
   nets, outside pins frozen as terminals); a solver returns a
@@ -721,6 +738,7 @@ Zoom and pan (EDA-style; the mouse actions need the mouse on the canvas):
 |---|---|---|
 | Zoom in / out | wheel (about the cursor); Mac: pinch, or Cmd + two-finger scroll | `=`/`+`, `-`, PageUp/PageDown (about the center) |
 | Zoom to a box | right-drag, or Shift + left-drag | |
+| Set the region to work in | R, then left-drag (Esc: never mind) | `region set x0,y0,x1,y1` |
 | Pan | left-drag on the canvas, middle-drag; Mac: two-finger scroll; Shift + wheel sideways | arrows (15% of the window), Shift + arrows (50%) |
 | Fit the whole design | | `F`, Home, Ctrl/Cmd + 0 |
 | Zoom to the selection | double-click | `Z` |

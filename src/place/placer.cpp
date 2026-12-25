@@ -1099,6 +1099,9 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
       ctl->stage_progress(0.85 * std::max(static_cast<double>(it) / po.max_iterations, std::clamp(1.0 - gp.overflow(), 0.0, 1.0)),
                           std::format("region placement: iteration {}, overflow {:.3f}", it, gp.overflow()));
     if (gp.overflow() < po.stop_overflow) break;
+    // Dropping the momentum now and then keeps long runs from diverging; for
+    // the whole design the timing and congestion updates do it.
+    if (it % 25 == 0) gp.restart();
     if (ctl && ctl->publish_due()) {
       gp.write_back();
       design.flush();
@@ -1106,6 +1109,11 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
   }
   r.density_overflow = gp.overflow();
   gp.write_back();
+  if (!(ctl && ctl->cancelled()) && r.density_overflow > 2 * po.stop_overflow && r.iterations == po.max_iterations) {
+    // E.g. a few cells between macros: the result would be worse than before.
+    put_back(std::format("global placement did not spread its cells (density overflow {:.2f})", r.density_overflow));
+    return finish();
+  }
 
   if (po.legalize && !(ctl && ctl->cancelled())) {
     clock.stage("cell legalization");

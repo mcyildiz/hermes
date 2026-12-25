@@ -21,6 +21,8 @@ struct PlacerOptions {
   int max_iterations = 1000;        ///< Upper bound; usually stops on stop_overflow.
   /// Target bin utilization. Filler cells make up the difference so the
   /// electrostatic equilibrium spreads cells to this density, not to 100%.
+  /// Only area on placement rows counts. Where the cells fill more of it than
+  /// this, global placement warns and uses the fullness they need.
   double target_density = 0.85;
   /// Optional local limits below target_density (none by default). Where
   /// regions overlap the lowest limit counts.
@@ -76,7 +78,7 @@ struct PlacerOptions {
   /// it moves cells away from where global placement put them.
   bool detailed_placement = false;
   /// Start cells with Cell::placed (DEF PLACED/FIXED, a placed .pl, a saved
-  /// result) at their current location instead of the die center.
+  /// result) at their current location instead of the center of the rows.
   bool keep_placed = true;
 };
 
@@ -88,6 +90,7 @@ struct PlacementResult {
   double overflow = 0.0;             ///< Routing (congestion map) overflow.
   double max_utilization = 0.0;
   double density_overflow = 0.0;     ///< Global-placement density overflow at exit.
+  bool diverged = false;             ///< Global placement ran away (warning PLC-0007): HPWL is far too long.
   double global_hpwl = 0.0;          ///< HPWL right after global placement.
   /// Fraction of std-cell area on (legalized) macros before refinement, and
   /// the refinement iterations run (0 = skipped).

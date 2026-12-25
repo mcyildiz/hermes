@@ -597,6 +597,66 @@ void run_script(ScriptRunner& sr, CommandContext& ctx, const CommandRegistry& re
   CHECK(false);  // did not finish
 }
 
+// 'region set' holds for every step until it is cleared.
+void test_region_commands() {
+  Session s;
+  StubView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  CHECK(!reg.run(ctx, "region set 0,0,10,10").ok);  // no design
+  s.adopt(small(3000));
+  const double u = s.snapshot()->dbu_per_micron();
+  const Rect die = s.tech()->die;
+  CHECK(reg.run(ctx, "region").text.find("no region") != std::string::npos);
+  for (const char* bad : {"region set", "region set 1,2,3", "region set 5,5,5,9", "region set -9,-9,-5,-5", "region up", "region set nan,0,1,1"})
+    CHECK(!reg.run(ctx, bad).ok && !s.region());
+  CHECK(reg.run(ctx, "region set 10 10 30 30").ok);
+  const Rect a{static_cast<Dbu>(10 * u), static_cast<Dbu>(10 * u), static_cast<Dbu>(30 * u), static_cast<Dbu>(30 * u)};
+  CHECK(s.region() && *s.region() == a);
+  CHECK(reg.run(ctx, "region").text.find("10,10,30,30") != std::string::npos);
+
+  // What works on the whole design is refused, not run elsewhere.
+  for (const char* whole : {"flow", "global_route mode=full", "global_route pattern"}) CHECK(!reg.run(ctx, whole).ok);
+
+  const auto before = s.snapshot();
+  const auto only_inside = [&](const DesignSnapshot& now, const Rect& r) {
+    std::size_t moved = 0;
+    for (Id i = 0; i < static_cast<Id>(now.num_cells()); ++i) {
+      if (now.cell(i).loc == before->cell(i).loc) continue;
+      ++moved;
+      for (const Rect& b : {now.cell(i).bbox(), before->cell(i).bbox()})
+        CHECK(b.xlo >= r.xlo && b.ylo >= r.ylo && b.xhi <= r.xhi && b.yhi <= r.yhi);
+    }
+    return moved;
+  };
+  ScriptRunner sr;
+  sr.add({"place density=0.95", "legalize", "global_route"});
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed());
+  CHECK(s.last_region_place() && s.last_region_place()->area == a && s.last_region_place()->restored.empty());
+  CHECK(!s.last_placement());  // the whole design was not placed
+  CHECK(s.last_legalize() && s.last_legalize()->legal);
+  CHECK(s.last_route() && s.last_route()->incremental && s.routes());
+  CHECK(only_inside(*s.snapshot(), a) > 0);
+  CHECK(reg.run(ctx, "results").text.find("placement in region 10,10,30,30") != std::string::npos);
+
+  // One step elsewhere, one on the whole design; the region stays.
+  sr.push("global_place region=0,0,8,8 density=0.95");
+  run_script(sr, ctx, reg);
+  CHECK(s.last_region_place()->legalize.legalized == 0 && s.last_region_place()->area.xhi == static_cast<Dbu>(8 * u));
+  sr.push("legalize region=all");
+  run_script(sr, ctx, reg);
+  CHECK(s.last_legalize()->cells.legalized > 2000 && *s.region() == a);
+
+  // Clipped to the die; gone with 'clear' and with the design.
+  CHECK(s.set_region({die.xlo - 100, die.ylo - 100, die.xlo + 500, die.ylo + 500}));
+  CHECK(s.region()->xlo == die.xlo && s.region()->ylo == die.ylo);
+  CHECK(reg.run(ctx, "region clear").ok && !s.region());
+  CHECK(s.set_region(a));
+  s.adopt(small(1000));
+  CHECK(!s.region());
+}
+
 // Each step is its own command; a script runs them in order, each waiting
 // for the previous job, with no 'wait' in between.
 void test_step_commands() {
@@ -820,6 +880,7 @@ int main() {
       {"session_open_hdb", test_session_open_hdb},
       {"commands", test_commands},
       {"step_commands", test_step_commands},
+      {"region_commands", test_region_commands},
       {"route_standalone", test_route_standalone},
       {"overflow_view", test_overflow_view},
       {"line_reader", test_line_reader},

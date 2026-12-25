@@ -230,6 +230,21 @@ void top_bar(App& app, float W) {
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compute the QoR report: density, congestion and wirelength maps");
   ImGui::EndDisabled();
   ImGui::EndDisabled();
+  // The region can change while a job runs: it counts from the next step.
+  if (s.has_design()) {
+    ImGui::SameLine();
+    const bool on = app.draw_region || s.region();
+    if (on) ImGui::PushStyleColor(ImGuiCol_Text, rgba(0x8cff40));
+    if (ImGui::Button(app.draw_region ? "Drag a box" : "Region")) app.draw_region = !app.draw_region;
+    if (on) ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Draw a box (R): place, legalize and global_route then stay inside it (command: region set)");
+    if (s.region()) {
+      ImGui::SameLine(0, 2);
+      if (ImGui::Button("x##region")) s.clear_region();
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("Clear the region: work on the whole design again (command: region clear)");
+    }
+  }
   if (busy) {
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Button, rgba(0x5a2a2a));
@@ -684,7 +699,7 @@ void inspector_panel(App& app, float x, float y, float h) {
   const Selection sel = app.selection;
   if (!snap || sel.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped(snap ? "Click a cell, macro, pin or wire to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back."
+    ImGui::TextWrapped(snap ? "Click a cell, macro, pin or wire to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back. R, then drag, sets the region to work in."
                             : "Open a design to start.");
     ImGui::PopStyleColor();
   } else if (sel.kind == PickResult::Kind::Cell && static_cast<std::size_t>(sel.id) < snap->num_cells()) {

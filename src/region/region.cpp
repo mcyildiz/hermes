@@ -203,6 +203,83 @@ void apply(Design& d, const RegionProblem& p, const RegionSolution& s) {
 }
 
 // ---------------------------------------------------------------------------
+// Scope
+// ---------------------------------------------------------------------------
+
+int Scope::index_of(Id cell) const {
+  const auto it = std::lower_bound(cells.begin(), cells.end(), cell);
+  return it != cells.end() && *it == cell ? static_cast<int>(it - cells.begin()) : -1;
+}
+
+Scope make_scope(const Design& d, const Rect& area, const ScopeOptions& opts) {
+  const Rect& die = d.die();
+  Scope s;
+  s.area = {std::max(area.xlo, die.xlo), std::max(area.ylo, die.ylo), std::min(area.xhi, die.xhi),
+            std::min(area.yhi, die.yhi)};
+  if (s.area.xhi <= s.area.xlo || s.area.yhi <= s.area.ylo) return s;
+  std::vector<Id> only(opts.cells.begin(), opts.cells.end());
+  std::sort(only.begin(), only.end());
+  const Rect& a = s.area;
+  const Rect near{a.xlo - opts.reach, a.ylo, a.xhi + opts.reach, a.yhi};
+  const auto cells = d.cells();
+  const bool listed = !opts.candidates.empty();
+  // Blocks are joined in order, so the lists do not depend on the threads.
+  Scope found = par::parallel_reduce(
+      0, listed ? opts.candidates.size() : cells.size(), 1 << 16, Scope{},
+      [&](std::size_t lo, std::size_t hi) {
+        Scope p;
+        for (std::size_t k = lo; k < hi; ++k) {
+          const Id i = listed ? opts.candidates[k] : static_cast<Id>(k);
+          const Cell& c = cells[static_cast<std::size_t>(i)];
+          const Rect b = c.bbox();
+          if (!b.overlaps(near) || c.removed || !(c.placed || c.fixed)) continue;
+          const bool inside = b.xlo >= a.xlo && b.ylo >= a.ylo && b.xhi <= a.xhi && b.yhi <= a.yhi;
+          if (c.movable() && !c.is_macro && inside &&
+              (only.empty() || std::binary_search(only.begin(), only.end(), i))) {
+            p.cells.push_back(i);
+            continue;
+          }
+          p.obstacles.push_back(i);
+          if (c.movable() && b.overlaps(a)) {
+            p.macros += c.is_macro;
+            p.across += !c.is_macro && !inside;
+          }
+        }
+        return p;
+      },
+      [](Scope x, const Scope& y) {
+        x.cells.insert(x.cells.end(), y.cells.begin(), y.cells.end());
+        x.obstacles.insert(x.obstacles.end(), y.obstacles.begin(), y.obstacles.end());
+        x.across += y.across;
+        x.macros += y.macros;
+        return x;
+      });
+  found.area = s.area;
+  if (listed) {
+    const auto tidy = [](std::vector<Id>& v) {
+      std::sort(v.begin(), v.end());
+      v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
+    tidy(found.cells);
+    tidy(found.obstacles);
+  }
+  for (Id c : found.cells)
+    for (Id pin : d.cell_pins(c))
+      if (const Id n = d.pin(pin).net; n != kInvalidId) found.nets.push_back(n);
+  std::sort(found.nets.begin(), found.nets.end());
+  found.nets.erase(std::unique(found.nets.begin(), found.nets.end()), found.nets.end());
+  return found;
+}
+
+double hpwl(const Design& d, const Scope& s) {
+  return static_cast<double>(par::parallel_sum(0, s.nets.size(), 1024, [&](std::size_t lo, std::size_t hi) {
+    std::int64_t sum = 0;
+    for (std::size_t k = lo; k < hi; ++k) sum += net_hpwl(d, s.nets[k]);
+    return sum;
+  }));
+}
+
+// ---------------------------------------------------------------------------
 // Serialization
 // ---------------------------------------------------------------------------
 

@@ -209,11 +209,11 @@ class CpuBackend final : public Backend {
 
   void precondition(std::span<const double> gw, std::span<const double> gd,
                     std::span<const double> pw, std::span<const double> q, double lambda,
-                    std::span<double> g) override {
+                    double gamma, std::span<double> g) override {
     const std::size_t N = pw.size();
     parallel_for(0, N, 8192, [&](std::size_t lo, std::size_t hi) {
       for (std::size_t k = lo; k < hi; ++k) {
-        const double pre = 1.0 / std::max(1.0, pw[k] + lambda * q[k]);
+        const double pre = 1.0 / std::max(1.0, pw[k] + gamma * lambda * q[k]);
         g[k] = (gw[k] + lambda * gd[k]) * pre;
         g[N + k] = (gw[N + k] + lambda * gd[N + k]) * pre;
       }

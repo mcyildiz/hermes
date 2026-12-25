@@ -61,6 +61,7 @@ struct LogLine {
 struct TaskOutput {
   std::optional<PlacementResult> placement;
   std::optional<LegalizeStepResult> legalize;
+  std::optional<RegionPlaceResult> region_place;
   std::optional<RouteStepResult> route;
   std::optional<TimingStepResult> timing;
   std::shared_ptr<QorReport> qor;
@@ -117,6 +118,14 @@ class Session {
   const std::string& source() const { return source_; }
   double load_seconds() const { return load_seconds_; }
 
+  // --- Region (UI thread) -----------------------------------------------------
+  /// Where place, legalize and global_route work until it is cleared (DBU);
+  /// none = the whole design. A running job keeps the region it started with.
+  const std::optional<Rect>& region() const { return region_; }
+  /// Clips to the die. False (and *why) without a design or off the die.
+  bool set_region(const Rect& r, std::string* why = nullptr);
+  void clear_region() { region_.reset(); }
+
   // --- Jobs (UI thread) --------------------------------------------------------
   bool busy() const;
   const JobHandle& job() const { return job_; }
@@ -148,6 +157,7 @@ class Session {
   std::shared_ptr<const FlowReport> last_flow() const { return flow_report_done_; }
   std::shared_ptr<const PlacementResult> last_placement() const { return placement_; }
   std::shared_ptr<const LegalizeStepResult> last_legalize() const { return legalize_; }
+  std::shared_ptr<const RegionPlaceResult> last_region_place() const { return region_place_; }
   std::shared_ptr<const RouteStepResult> last_route() const { return route_; }
   std::shared_ptr<const TimingStepResult> last_timing() const { return timing_; }
   /// The global router's routes as of the last finished task. Null without
@@ -195,6 +205,8 @@ class Session {
   std::shared_ptr<TaskOutput> task_out_;
   std::shared_ptr<const PlacementResult> placement_;
   std::shared_ptr<const LegalizeStepResult> legalize_;
+  std::shared_ptr<const RegionPlaceResult> region_place_;
+  std::optional<Rect> region_;
   std::shared_ptr<const RouteStepResult> route_;
   std::shared_ptr<const TimingStepResult> timing_;
   std::shared_ptr<const RouteShapes> routes_;

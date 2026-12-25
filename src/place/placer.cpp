@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -13,8 +14,10 @@
 #include "hermes/compute/backend.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/analytic.hpp"
+#include "hermes/place/region_placer.hpp"
 #include "hermes/place/wirelength.hpp"
 #include "hermes/track/run_tracker.hpp"
+#include "row_area.hpp"
 
 namespace hermes {
 
@@ -35,17 +38,20 @@ class NesterovPlacer {
   /// `filler_init` (x0, y0, x1, y1, ...): start positions for the fillers,
   /// e.g. those of an earlier placer on the same design (extra fillers start
   /// at random, surplus positions are ignored).
+  /// `scope`: place only its cells, inside its area; only it is read. Net
+  /// weights and inflation are then per scope net and cell, not per design id.
   NesterovPlacer(Design& design, const PlacerOptions& opts,
                  const std::vector<double>& net_weight, compute::Backend& be,
-                 const std::vector<double>* filler_init = nullptr)
-      : d_(design), opts_(opts), net_weight_(net_weight), be_(be), filler_init_(filler_init) {
+                 const std::vector<double>* filler_init = nullptr, const region::Scope* scope = nullptr)
+      : d_(design), opts_(opts), net_weight_(net_weight), be_(be), filler_init_(filler_init), scope_(scope),
+        rows_(scope ? row_area(design, scope->area) : row_area(design)) {
     build_objects();
     build_grid();
     build_fillers();
     build_nets();
     place_initial();
     set_inflation({});
-    restart();
+    update_objective();
   }
 
   bool empty() const { return num_ == 0; }
@@ -57,6 +63,10 @@ class NesterovPlacer {
   int num_fillers() const { return num_ - num_cells_; }
   /// Part of the requested padding that fits at the target density (1 = all).
   double padding_share() const { return pad_share_; }
+  /// Density aimed for: the requested one, or more if the cells need it.
+  double target_density() const { return opts_.target_density; }
+  /// Movable std-cell area over the free area on rows.
+  double utilization() const { return utilization_; }
   /// Movable area over what the target density and the region limits can hold.
   double fill_ratio() const {
     double area = 0.0;
@@ -87,7 +97,7 @@ class NesterovPlacer {
     for (int k = 0; k < num_cells_; ++k) {
       if (macro_[k]) continue;
       const double a = (w_[k] + pad_) * h_[k];
-      const double f = inflation.empty() ? 1.0 : inflation[cell_[k]];
+      const double f = inflation.empty() ? 1.0 : inflation[scope_ ? k : cell_[k]];
       base += a;
       extra += a * std::max(0.0, f - 1.0);
     }
@@ -97,7 +107,7 @@ class NesterovPlacer {
     double inflated = base;
     for (int k = 0; k < num_cells_; ++k) {
       double f = 1.0;
-      if (!macro_[k] && !inflation.empty()) f = 1.0 + std::max(0.0, inflation[cell_[k]] - 1.0) * cap;
+      if (!macro_[k] && !inflation.empty()) f = 1.0 + std::max(0.0, inflation[scope_ ? k : cell_[k]] - 1.0) * cap;
       const double w = macro_[k] ? w_[k] : w_[k] + pad_;
       if (!macro_[k]) inflated += w * h_[k] * (f - 1.0);
       const double s = std::sqrt(f);
@@ -112,9 +122,11 @@ class NesterovPlacer {
     nonfiller_charge_ = rt * macro_area_ + inflated;
   }
 
-  /// Sets net-weight-dependent preconditioner and restarts the momentum
-  /// (call after the objective changes: weights, inflation).
-  void restart() {
+  /// Takes over changed net weights and inflation (call after either
+  /// changes). Positions, momentum and step length carry on: the objective
+  /// changes a little every iteration anyway, and dropping the momentum at
+  /// every feedback update costs wirelength.
+  void update_objective() {
     for (std::size_t n = 0; n < net_id_.size(); ++n) nw_[n] = net_weight_[net_id_[n]];
     pin_weight_.assign(num_, 0.0);
     par::parallel_for(0, static_cast<std::size_t>(num_), 4096, [&](std::size_t lo, std::size_t hi) {
@@ -124,18 +136,23 @@ class NesterovPlacer {
         pin_weight_[k] = s;
       }
     });
-    started_ = false;
+    if (started_) gradient(v_, g_);
   }
 
   void step() {
     if (!started_) start();
     const double kMinRatio = 0.95;
+    // Nesterov's momentum grows without limit on a fixed objective, but here
+    // lambda and gamma change by up to 10% per iteration. Momentum from many
+    // iterations ago then overshoots: cells keep flying past their places and
+    // HPWL runs away. With this limit the last ~20 steps count.
+    constexpr double kMaxMomentum = 20.0;
     u_new_.resize(2 * num_);
     v_new_.resize(2 * num_);
     g_new_.resize(2 * num_);
     double a_new = 1.0, alpha_new = alpha_;
     for (int bt = 0; bt < std::max(1, opts_.max_backtracks); ++bt) {
-      a_new = 0.5 * (1.0 + std::sqrt(4.0 * a_ * a_ + 1.0));
+      a_new = std::min(kMaxMomentum, 0.5 * (1.0 + std::sqrt(4.0 * a_ * a_ + 1.0)));
       const double coef = (a_ - 1.0) / a_new;
       be_.nesterov_predict(v_, g_, u_, alpha_, coef, lo_, hi_, u_new_, v_new_);
       gradient(v_new_, g_new_);
@@ -180,12 +197,14 @@ class NesterovPlacer {
     return v;
   }
   compute::DensityView density_view() const {
-    return {charge_w_, charge_h_, ratio_, d_.die()};
+    return {charge_w_, charge_h_, ratio_, rows_.core};
   }
 
   void build_objects() {
     const auto cells = d_.cells();
-    for (Id ci = 0; ci < static_cast<Id>(cells.size()); ++ci) {
+    const Id n = static_cast<Id>(scope_ ? scope_->cells.size() : cells.size());
+    for (Id i = 0; i < n; ++i) {
+      const Id ci = scope_ ? scope_->cells[i] : i;
       const Cell& c = cells[ci];
       if (!c.movable()) continue;
       cell_.push_back(ci);
@@ -195,12 +214,12 @@ class NesterovPlacer {
       if (c.is_macro) macro_area_ += w_.back() * h_.back();
     }
     num_cells_ = num_ = static_cast<int>(cell_.size());
-    const Rect& die = d_.die();
-    die_area_ = static_cast<double>(die.width()) * static_cast<double>(die.height());
+    core_area_ = static_cast<double>(rows_.core.width()) * static_cast<double>(rows_.core.height());
   }
 
   void build_grid() {
-    const Rect& die = d_.die();
+    // The grid covers the rows only: nothing can be placed legally elsewhere.
+    const Rect& core = rows_.core;
     int nx = opts_.bins_x, ny = opts_.bins_y;
     if (nx <= 0 || ny <= 0) {
       // RePlAce's rule: a bin holds about one average movable std cell at the
@@ -214,39 +233,69 @@ class NesterovPlacer {
           ++count;
         }
       }
-      const double ideal_bin = count > 0 ? area / count / opts_.target_density : die_area_;
-      const double side = std::sqrt(std::max(1.0, die_area_ / ideal_bin));
+      const double ideal_bin = count > 0 ? area / count / opts_.target_density : core_area_;
+      const double side = std::sqrt(std::max(1.0, core_area_ / ideal_bin));
       const int n = std::clamp(1 << static_cast<int>(std::lround(std::log2(side))), 8, 1024);
-      if (nx <= 0) nx = n;
-      if (ny <= 0) ny = n;
+      // A region can be long and narrow: keep its bins square.
+      const double skew = scope_ ? 0.5 * std::log2(static_cast<double>(core.width()) / static_cast<double>(core.height())) : 0.0;
+      const auto bins = [&](double e) { return std::clamp(1 << static_cast<int>(std::lround(std::max(0.0, std::log2(n) + e))), 8, 1024); };
+      if (nx <= 0) nx = bins(skew);
+      if (ny <= 0) ny = bins(-skew);
     }
     nx = gp::next_pow2(nx);
     ny = gp::next_pow2(ny);
-    solver_ = be_.make_density_solver(die, nx, ny);
+    solver_ = be_.make_density_solver(core, nx, ny);
     bin_w_ = solver_->bin_w();
     bin_h_ = solver_->bin_h();
 
     // Fixed objects: charge scaled by target density, so a bin fully covered
     // by a fixed macro is exactly "full" and pushes movable cells out.
-    gp::ElectrostaticSystem setup(die, nx, ny);  // geometry helper only
+    gp::ElectrostaticSystem setup(core, nx, ny);  // geometry helper only
     fixed_charge_.assign(static_cast<std::size_t>(nx) * ny, 0.0);
     double fixed_area = 0.0;
-    std::vector<double> cover(fixed_charge_.size(), 0.0);
-    for (const Cell& c : d_.cells()) {
-      if (!c.fixed || c.removed) continue;
-      const Rect bb = c.bbox();
-      setup.add_rect_to(cover, static_cast<double>(bb.xlo), static_cast<double>(bb.ylo),
-                        static_cast<double>(bb.xhi), static_cast<double>(bb.yhi), 1.0);
+    std::vector<double> cover(fixed_charge_.size(), solver_->bin_area());
+    const auto add = [&](const Rect& r, double scale) {
+      setup.add_rect_to(cover, static_cast<double>(r.xlo), static_cast<double>(r.ylo),
+                        static_cast<double>(r.xhi), static_cast<double>(r.yhi), scale);
+    };
+    // Gaps between rows inside the core are as unusable as a fixed macro.
+    for (const Rect& r : rows_.rects) add(r, -1.0);
+    for (double& a : cover) a = a < 1e-9 * solver_->bin_area() ? 0.0 : a;  // rounding
+    const auto add_fixed = [&](const Cell& c) {
+      rows_.for_each_part(c.bbox(), [&](const Rect& part) { add(part, 1.0); });
+    };
+    if (scope_) {
+      for (Id i : scope_->obstacles) add_fixed(d_.cells()[i]);
+    } else {
+      for (const Cell& c : d_.cells())
+        if (c.fixed && !c.removed) add_fixed(c);
     }
-    for (std::size_t b = 0; b < cover.size(); ++b) {
-      const double a = std::min(cover[b], solver_->bin_area());  // overlapping fixed cells
-      fixed_charge_[b] = opts_.target_density * a;
+    for (double& a : cover) {
+      a = std::min(a, solver_->bin_area());  // overlapping fixed cells
       fixed_area += a;
     }
-    free_area_ = std::max(0.0, die_area_ - fixed_area);
+    free_area_ = std::max(0.0, core_area_ - fixed_area);
+    raise_density();
+    for (std::size_t b = 0; b < cover.size(); ++b) fixed_charge_[b] = opts_.target_density * cover[b];
     limit_regions(setup, cover);
     set_padding();
     charge_.assign(fixed_charge_.size(), 0.0);
+  }
+
+  /// Cells that fill more of the rows than the target density allows can never
+  /// reach it: the density overflow stays above stop_overflow and the density
+  /// penalty grows until it has ruined the wirelength. Aim for the fullness
+  /// the design has, plus a little room to move.
+  void raise_density() {
+    constexpr double kRoom = 0.02;
+    double area = 0.0;
+    for (int k = 0; k < num_cells_; ++k) area += macro_[k] ? 0.0 : w_[k] * h_[k];
+    const double room = free_area_ - macro_area_;
+    if (area <= 0.0) return;
+    utilization_ = room > 0.0 ? area / room : std::numeric_limits<double>::infinity();
+    if (room <= 0.0) return;
+    if (utilization_ > opts_.target_density)
+      opts_.target_density = std::min(1.0, utilization_ + kRoom);
   }
 
   /// Density limits: a bin limited to L < target gets a fixed charge of
@@ -259,7 +308,7 @@ class NesterovPlacer {
     std::vector<double> extra(cover.size(), 0.0), part;
     for (const DensityRegion& r : regions) {
       part.assign(cover.size(), 0.0);
-      const Rect& die = d_.die();
+      const Rect& die = rows_.core;
       const Rect a{std::max(r.area.xlo, die.xlo), std::max(r.area.ylo, die.ylo), std::min(r.area.xhi, die.xhi),
                    std::min(r.area.yhi, die.yhi)};
       if (a.xhi <= a.xlo || a.yhi <= a.ylo) continue;
@@ -323,7 +372,7 @@ class NesterovPlacer {
     }
     const int nf = static_cast<int>(std::floor(count));
     std::mt19937 rng(opts_.seed + 7919u);
-    const Rect& die = d_.die();
+    const Rect& die = rows_.core;
     std::uniform_real_distribution<double> ux(die.xlo + 0.5 * fw, die.xhi - 0.5 * fw);
     std::uniform_real_distribution<double> uy(die.ylo + 0.5 * fh, die.yhi - 0.5 * fh);
     filler_pos_.reserve(2 * nf);
@@ -337,7 +386,51 @@ class NesterovPlacer {
     num_ = num_cells_ + nf;
   }
 
+  /// Nets of a scope. The pins that do not move count only through their
+  /// bounding box, so a clock net costs no more than its pins in the region.
+  void build_scope_nets() {
+    net_start_.push_back(0);
+    for (std::size_t s = 0; s < scope_->nets.size(); ++s) {
+      const std::size_t begin = pin_obj_.size();
+      double xl = 1e300, yl = 1e300, xh = -1e300, yh = -1e300;
+      int fixed = 0;
+      const auto add = [&](int k, double x, double y) {
+        pin_obj_.push_back(k);
+        pin_dx_.push_back(x);
+        pin_dy_.push_back(y);
+      };
+      for (Id pid : d_.net_pins(scope_->nets[s])) {
+        const Pin& p = d_.pin(pid);
+        if (const int k = p.cell == kInvalidId ? -1 : scope_->index_of(p.cell); k >= 0) {
+          add(k, static_cast<double>(p.offset.x) - 0.5 * w_[k], static_cast<double>(p.offset.y) - 0.5 * h_[k]);
+          continue;
+        }
+        if (p.cell != kInvalidId && !d_.cell(p.cell).fixed && !d_.cell(p.cell).placed) continue;  // is nowhere yet
+        const Point q = pin_location(d_, pid);
+        xl = std::min(xl, static_cast<double>(q.x));
+        yl = std::min(yl, static_cast<double>(q.y));
+        xh = std::max(xh, static_cast<double>(q.x));
+        yh = std::max(yh, static_cast<double>(q.y));
+        ++fixed;
+      }
+      if (fixed) add(-1, xl, yl);
+      if (fixed && (xh > xl || yh > yl)) add(-1, xh, yh);
+      if (pin_obj_.size() - begin < 2) {
+        pin_obj_.resize(begin);
+        pin_dx_.resize(begin);
+        pin_dy_.resize(begin);
+        continue;
+      }
+      pin_net_.resize(pin_obj_.size(), static_cast<int>(net_id_.size()));
+      net_id_.push_back(static_cast<Id>(s));
+      net_start_.push_back(static_cast<int>(pin_obj_.size()));
+      max_degree_ = std::max(max_degree_, static_cast<int>(pin_obj_.size() - begin));
+    }
+    index_pins();
+  }
+
   void build_nets() {
+    if (scope_) return build_scope_nets();
     std::vector<int> obj_of(d_.cells().size(), -1);
     for (int k = 0; k < num_cells_; ++k) obj_of[cell_[k]] = k;
     net_start_.push_back(0);
@@ -372,6 +465,10 @@ class NesterovPlacer {
         pin_dy_.resize(begin);
       }
     }
+    index_pins();
+  }
+
+  void index_pins() {
     nw_.assign(net_id_.size(), 1.0);
     // Object -> pins (CSR), pins ascending: counting sort.
     obj_start_.assign(num_ + 1, 0);
@@ -388,13 +485,13 @@ class NesterovPlacer {
   }
 
   void place_initial() {
-    // Movable cells start at the die center with a small jitter (so the
+    // Movable cells start at the center of the rows with a small jitter (so the
     // density field can separate them); fillers start uniformly spread.
     // TODO(hermes): quadratic (B2B) initial placement.
-    const Rect& die = d_.die();
+    const Rect& die = rows_.core;
     const double cx = 0.5 * (die.xlo + die.xhi), cy = 0.5 * (die.ylo + die.yhi);
-    // Clamp bounds: an object's center stays inside the die (objects wider
-    // than the die sit at its center).
+    // Clamp bounds: an object stays inside the core (objects wider
+    // than the core sit at its center).
     lo_.resize(2 * num_);
     hi_.resize(2 * num_);
     for (int k = 0; k < num_; ++k) {
@@ -476,7 +573,7 @@ class NesterovPlacer {
     wirelength_gradient(p, gw_);
     density_gradient(p, gd_);
     g.resize(2 * num_);
-    be_.precondition(gw_, gd_, pin_weight_, q_, lambda_, g);
+    be_.precondition(gw_, gd_, pin_weight_, q_, lambda_, gamma_, g);
   }
 
   void start() {
@@ -544,10 +641,12 @@ class NesterovPlacer {
   static constexpr double kSqrt2 = 1.41421356237309504880;
 
   Design& d_;
-  const PlacerOptions& opts_;
+  PlacerOptions opts_;                 // target_density may be raised, see raise_density()
+  double utilization_ = 0;             // movable std-cell area / free row area
   const std::vector<double>& net_weight_;  // PlacerState::net_weight
   compute::Backend& be_;
   const std::vector<double>* filler_init_ = nullptr;
+  const region::Scope* scope_ = nullptr;
   int num_cells_ = 0, num_ = 0, max_degree_ = 0;
   std::vector<Id> cell_;
   std::vector<double> w_, h_;
@@ -557,12 +656,13 @@ class NesterovPlacer {
   std::vector<double> charge_w_, charge_h_, ratio_, q_, pin_weight_;
   // CSR netlist (NetlistView).
   std::vector<int> net_start_, pin_obj_, pin_net_, obj_start_, obj_pins_;
-  std::vector<Id> net_id_;             // local net -> design net
+  std::vector<Id> net_id_;             // local net -> index into net_weight_ (design or scope net)
   std::vector<double> pin_dx_, pin_dy_, nw_, pin_scratch_;
   std::unique_ptr<compute::DensitySolver> solver_;
   double bin_w_ = 1, bin_h_ = 1;
   std::vector<double> fixed_charge_, charge_, metric_charge_;
-  double die_area_ = 0, free_area_ = 0, macro_area_ = 0;
+  RowArea rows_;                       // where cells can be placed
+  double core_area_ = 0, free_area_ = 0, macro_area_ = 0;
   double reserved_ = 0;                // capacity taken by density limits
   double pad_ = 0, pad_share_ = 1;     // std-cell padding (DBU), share of it that fits
   double nonfiller_charge_ = 0;
@@ -586,6 +686,39 @@ HERMES_LOG_CHANNEL(log_gp, "place.gp");
 HERMES_LOG_CHANNEL(log_rd, "place.routability");
 HERMES_LOG_CHANNEL(log_td, "place.timing");
 HERMES_LOG_CHANNEL(log_lg, "place.legalize");
+}  // namespace
+
+namespace {
+
+/// Notices a global placement that runs away: while cells spread, HPWL grows
+/// as the density overflow falls; here HPWL grows and the overflow stays.
+class DivergenceCheck {
+ public:
+  void add(int it, double hpwl, double overflow) {
+    const std::size_t slot = static_cast<std::size_t>(it) % kWindow;
+    const Sample old = past_[slot];
+    past_[slot] = {hpwl, overflow};
+    // Early on, piled-up cells move apart long before the overflow shows it.
+    if (found() || it <= kWindow || old.overflow > 0.5) return;
+    if (hpwl > 1.3 * old.hpwl && overflow > 0.9 * old.overflow) {
+      iteration_ = it;
+      growth_ = hpwl / old.hpwl;
+    }
+  }
+  bool found() const { return iteration_ > 0; }
+  int iteration() const { return iteration_; }
+  double growth() const { return growth_; }
+
+ private:
+  static constexpr int kWindow = 50;
+  struct Sample {
+    double hpwl = 0.0, overflow = 0.0;
+  };
+  Sample past_[kWindow];
+  int iteration_ = 0;
+  double growth_ = 1.0;
+};
+
 }  // namespace
 
 PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
@@ -612,16 +745,22 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   };
   report(0.0, "global placement: setup");
   NesterovPlacer gp(design, opts_, state_.net_weight, compute::backend());
+  if (gp.target_density() > opts_.target_density) {
+    HLOG_WARN_ID(log_gp, "PLC-0006",
+                 "the std cells fill {:.1f}% of the free row area, more than target density {:g}: using {:.3g}",
+                 100.0 * gp.utilization(), opts_.target_density, gp.target_density());
+  }
   if (gp.fill_ratio() > 1.0) {
     HLOG_WARN_ID(log_gp, "PLC-0003",
                  "the std cells need {:.1f}% of the area the target density{} allows: expect fuller areas than asked for",
                  100.0 * gp.fill_ratio(), opts_.density_regions.empty() ? "" : " and the density regions");
   } else if (gp.padding_share() < 1.0) {
     HLOG_WARN_ID(log_gp, "PLC-0004", "only {:.0f}% of the cell padding fits at target density {:g}",
-                 100.0 * gp.padding_share(), opts_.target_density);
+                 100.0 * gp.padding_share(), gp.target_density());
   }
   if (!gp.empty()) {
     double gp_done = 0.0;
+    DivergenceCheck diverged;
     for (int it = 1; it <= opts_.max_iterations; ++it) {
       if (ctl && ctl->cancelled()) {
         res.cancelled = true;
@@ -647,6 +786,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
         track::metric("gp.hpwl", it, gp.hpwl());
         track::metric("gp.overflow", it, gp.overflow());
       }
+      diverged.add(it, gp.hpwl(), gp.overflow());
       bool changed = false;
       if (sta && opts_.timing_interval > 0 && it % opts_.timing_interval == 0) {
         clock.stage("timing feedback");
@@ -668,7 +808,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
       }
       if (changed) {
         design.flush();  // Positions were written back: publish progress.
-        gp.restart();  // New objective: drop the momentum, re-estimate the step.
+        gp.update_objective();
       } else if (gp.overflow() < opts_.stop_overflow) {
         break;
       } else if (ctl && ctl->publish_due()) {
@@ -684,6 +824,13 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
       }
     }
     res.density_overflow = gp.overflow();
+    res.diverged = diverged.found();
+    if (res.diverged) {
+      HLOG_WARN_ID(log_gp, "PLC-0007",
+                   "global placement diverged: around iteration {} the wires grew {:.1f}x without spreading the "
+                   "cells. Expect a poor result",
+                   diverged.iteration(), diverged.growth());
+    }
     design.flush();
   }
   res.global_hpwl = total_hpwl(design);
@@ -747,11 +894,11 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
 }
 
 void MixedSizePlacer::initial_placement(Design& design) {
-  // Unplaced movable objects start at the die center; NesterovPlacer adds a
+  // Unplaced movable objects start at the center of the rows; NesterovPlacer adds a
   // small jitter and spreads them from there. Placed ones (input locations,
   // e.g. DEF PLACED) stay where they are when keep_placed is set.
   // TODO(hermes): quadratic (B2B) initial placement.
-  const Point c = design.die().center();
+  const Point c = row_area(design).core.center();
   for (Id ci = 0; ci < static_cast<Id>(design.num_cells()); ++ci) {
     const Cell& cell = design.cells()[ci];
     if (!cell.movable()) continue;
@@ -955,6 +1102,114 @@ void MixedSizePlacer::clamp_to_die(Design& design, Id ci) const {
   const Point p{std::clamp(cell.loc.x, die.xlo, std::max(die.xlo, die.xhi - cell.width)),
                 std::clamp(cell.loc.y, die.ylo, std::max(die.ylo, die.yhi - cell.height))};
   if (p != cell.loc) design.move_cell(ci, p);
+}
+
+// ===========================================================================
+// Region placement
+// ===========================================================================
+
+RegionPlaceResult place_region(Design& design, const region::Scope& scope, const RegionPlaceOptions& opts,
+                               RunControl* ctl) {
+  par::StageClock clock("setup");
+  RegionPlaceResult r;
+  r.area = scope.area;
+  r.cells = scope.cells.size();
+  r.across = scope.across;
+  r.macros = scope.macros;
+  r.hpwl_before = r.hpwl_after = region::hpwl(design, scope);
+  const auto finish = [&] {
+    r.stages = clock.finish();
+    return r;
+  };
+  if (scope.cells.empty()) return finish();
+
+  design.own_cells();
+  std::vector<Point> before(scope.cells.size());
+  for (std::size_t k = 0; k < before.size(); ++k) before[k] = design.cell(scope.cells[k]).loc;
+  const auto put_back = [&](std::string why) {
+    design.move_cells(scope.cells, before);
+    design.flush();
+    r.hpwl_after = r.hpwl_before;
+    r.restored = std::move(why);
+  };
+
+  const PlacerOptions& po = opts.placer;
+  std::vector<double> weight = opts.net_weight;
+  if (weight.empty())
+    for (Id n : scope.nets) weight.push_back(design.net(n).weight);
+
+  NesterovPlacer gp(design, po, weight, compute::backend(), nullptr, &scope);
+  r.utilization = gp.utilization();
+  r.density = gp.target_density();
+  r.density_raised = r.density > po.target_density;
+  if (r.utilization > 1.0) {
+    r.restored = std::isfinite(r.utilization)
+                     ? std::format("its cells need {:.0f}% of the free area", 100.0 * r.utilization)
+                     : "it has no free area on whole rows";
+    return finish();
+  }
+
+  clock.stage("global placement");
+  if (!opts.inflation.empty()) gp.set_inflation(opts.inflation);
+  for (int it = 1; it <= po.max_iterations; ++it) {
+    if (ctl && ctl->cancelled()) break;
+    gp.step();
+    r.iterations = it;
+    HLOG_DEBUG(log_gp, "region iter {:4d}  hpwl {:.4g}  overflow {:.4f}  lambda {:.3g}", it, gp.hpwl(), gp.overflow(),
+               gp.lambda());
+    if (ctl)
+      ctl->stage_progress(0.85 * std::max(static_cast<double>(it) / po.max_iterations, std::clamp(1.0 - gp.overflow(), 0.0, 1.0)),
+                          std::format("region placement: iteration {}, overflow {:.3f}", it, gp.overflow()));
+    if (gp.overflow() < po.stop_overflow) break;
+    if (ctl && ctl->publish_due()) {
+      gp.write_back();
+      design.flush();
+    }
+  }
+  r.density_overflow = gp.overflow();
+  gp.write_back();
+  if (!(ctl && ctl->cancelled()) && r.density_overflow > 2 * po.stop_overflow && r.iterations == po.max_iterations) {
+    // E.g. a few cells between macros: the result would be worse than before.
+    put_back(std::format("global placement did not spread its cells (density overflow {:.2f})", r.density_overflow));
+    return finish();
+  }
+
+  if (po.legalize && !(ctl && ctl->cancelled())) {
+    clock.stage("cell legalization");
+    CellLegalizerOptions lo;
+    lo.cells = scope.cells;
+    lo.obstacles = scope.obstacles;
+    lo.fence = scope.area;
+    lo.padding_sites = po.padding_sites;
+    r.legalize = legalize_cells(design, lo);
+    std::string why;
+    if (r.legalize.failed > 0) {
+      put_back(std::format("{} cells did not fit into its rows", r.legalize.failed));
+      return finish();
+    }
+    if (po.detailed_placement) {
+      clock.stage("wirelength improvement");
+      WirelengthOptions wo;
+      wo.cells = scope.cells;
+      wo.fence = scope.area;
+      wo.padding_sites = po.padding_sites;
+      improve_wirelength(design, wo);  // TODO(hermes): still looks at the whole design.
+    }
+    clock.stage("legality check");
+    if (!check_legal(design, legalizer_row_height(design), scope.cells, scope.obstacles, scope.area, &why)) {
+      put_back(why);
+      return finish();
+    }
+  }
+  if (ctl && ctl->cancelled()) {
+    r.cancelled = true;
+    put_back("cancelled");
+    return finish();
+  }
+  clock.stage("final evaluation");
+  design.flush();
+  r.hpwl_after = region::hpwl(design, scope);
+  return finish();
 }
 
 }  // namespace hermes

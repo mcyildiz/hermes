@@ -125,11 +125,14 @@ class Backend {
                                 std::span<double> u_new, std::span<double> v_new) = 0;
   /// || a - b ||_2
   virtual double distance(std::span<const double> a, std::span<const double> b) = 0;
-  /// g_i = (gw_i + lambda * gd_i) / max(1, pw_k + lambda * q_k) with k = i mod N
-  /// (preconditioned gradient; gw/gd/g have size 2N, pw/q size N).
+  /// g_i = (gw_i + lambda * gd_i) / max(1, pw_k + gamma * lambda * q_k), k = i mod N
+  /// (preconditioned gradient; gw/gd/g have size 2N, pw/q size N). The
+  /// curvature of the WA wirelength is about pw / gamma and that of the
+  /// density term about lambda * q, so this is their sum times gamma: one step
+  /// length then suits cells and large macros alike.
   virtual void precondition(std::span<const double> gw, std::span<const double> gd,
                             std::span<const double> pw, std::span<const double> q,
-                            double lambda, std::span<double> g) = 0;
+                            double lambda, double gamma, std::span<double> g) = 0;
 };
 
 /// The backend engines use by default: HERMES_BACKEND (environment) or the

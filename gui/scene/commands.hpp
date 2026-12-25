@@ -98,6 +98,9 @@ class CommandRegistry {
 
 std::vector<std::string> split_command_line(std::string_view line);
 
+/// "x0,y0,x1,y1" in microns, as 'region set' and region= take it.
+std::string region_text(const Rect& r, double dbu_per_um);
+
 /// Runs command lines in order, the same way in the GUI (startup commands,
 /// --script, console input typed while a job runs), the batch mode and the
 /// shell:

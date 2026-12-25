@@ -21,7 +21,8 @@
 //     LEF microns are converted with that factor.
 //   * Cell width/height and pin offsets reflect the component's DEF
 //     orientation (E/W/FE/FW swap width and height).
-//   * MACRO CLASS BLOCK becomes `is_macro`. FIXED/COVER components are `fixed`.
+//   * MACRO CLASS BLOCK becomes `is_macro`. FIXED/COVER components are `fixed`,
+//     and so are placed I/O pads and pad-ring corners (LefMacro::is_io_ring).
 //   * Top-level I/O pins have `cell == kInvalidId` and an absolute location.
 //     Their direction is stored from the net's point of view: a DEF INPUT
 //     port drives its net, so it is stored as PinDir::Output (and vice versa).
@@ -71,6 +72,10 @@ struct LefMacro {
   /// one; a multi-height macro may give one per row or range.
   std::vector<std::string> left_edge_types, right_edge_types;
   bool is_block() const { return cls.rfind("BLOCK", 0) == 0; }
+  /// I/O pad or pad-ring corner: it belongs around the rows, never on them.
+  bool is_io_ring() const {
+    return cls.rfind("PAD", 0) == 0 || cls.rfind("ENDCAP TOP", 0) == 0 || cls.rfind("ENDCAP BOTTOM", 0) == 0;
+  }
 
   const std::vector<LefPin>& pins() const { return pins_; }
   const LefPin* find_pin(std::string_view pin) const;

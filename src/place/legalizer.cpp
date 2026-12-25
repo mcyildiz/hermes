@@ -199,7 +199,7 @@ struct LRow {
 class RowLegalizer {
  public:
   /// `in_set[i]` marks the cells being legalized; every other live cell that
-  /// overlaps `window` is an obstacle. Only rows fully inside `window` are used.
+  /// overlaps `window` is an obstacle (opts.obstacles lists them if given). Only rows fully inside `window` are used.
   RowLegalizer(const Design& d, Dbu rh, const Rect& window, const std::vector<std::uint8_t>& in_set,
                const CellLegalizerOptions& opts)
       : d_(d), edge_(d), rh_(rh), width_weight_(opts.width_weight) {
@@ -210,11 +210,16 @@ class RowLegalizer {
       for (const Span& s : r.spans) reach = std::max(reach, s.pad);
     const Rect near{window.xlo - reach, window.ylo, window.xhi + reach, window.yhi};
     const auto cells = d.cells();
-    for (Id i = 0; i < static_cast<Id>(cells.size()); ++i) {
-      const Cell& c = cells[i];
-      if (c.removed || in_set[i]) continue;
-      const Rect b = c.bbox();
-      if (b.overlaps(near)) add_obstacle(b, i);
+    if (opts.obstacles) {
+      for (Id i : *opts.obstacles)
+        if (const Rect b = cells[i].bbox(); b.overlaps(near)) add_obstacle(b, i);
+    } else {
+      for (Id i = 0; i < static_cast<Id>(cells.size()); ++i) {
+        const Cell& c = cells[i];
+        if (c.removed || in_set[i]) continue;
+        const Rect b = c.bbox();
+        if (b.overlaps(near)) add_obstacle(b, i);
+      }
     }
     for (int ri = 0; ri < num_rows(); ++ri) rebuild(ri);
   }
@@ -769,8 +774,9 @@ CellLegalizeResult legalize_cells(Design& design, const CellLegalizerOptions& op
     }
   }
   if (todo.empty()) return res;
-  std::vector<std::uint8_t> in_set(cells.size(), 0);
-  for (Id ci : todo) in_set[ci] = 1;
+  std::vector<std::uint8_t> in_set(opts.obstacles ? 0 : cells.size(), 0);
+  if (!opts.obstacles)
+    for (Id ci : todo) in_set[ci] = 1;
 
   // Window: the fence, the die, or (a cell list without a fence) the cells'
   // bounding box plus a margin that doubles until everything fits.
@@ -868,9 +874,14 @@ CellLegalizeResult legalize_cells(Design& design, const CellLegalizerOptions& op
 // Legality check
 // ===========================================================================
 
-bool check_legal(const Design& design, Dbu row_height, std::string* why) {
+namespace {
+
+/// Checks the cells of `order` for which ours(id) holds, against each other
+/// and against the rest of `order`.
+template <class Ours>
+bool check_cells(const Design& design, Dbu row_height, const Rect& area, const char* outside, std::vector<Id> order,
+                 Ours&& ours, std::string* why) {
   const auto cells = design.cells();
-  const Rect& die = design.die();
   auto fail = [&](std::string msg) {
     if (why) *why = std::move(msg);
     return false;
@@ -894,25 +905,20 @@ bool check_legal(const Design& design, Dbu row_height, std::string* why) {
     }
     return false;
   };
-  for (Id id = 0; id < static_cast<Id>(cells.size()); ++id) {
+  for (Id id : order) {
+    if (!ours(id)) continue;
     const Cell& c = cells[id];
-    if (c.removed) continue;
     const Rect b = c.bbox();
-    // Fixed cells are input (pads and terminals may sit outside the die).
-    if (!c.fixed && (b.xlo < die.xlo || b.ylo < die.ylo || b.xhi > die.xhi || b.yhi > die.yhi)) {
-      return fail("cell " + name(id) + " outside die");
+    if (b.xlo < area.xlo || b.ylo < area.ylo || b.xhi > area.xhi || b.yhi > area.yhi) {
+      return fail("cell " + name(id) + " outside " + outside);
     }
     if (row_height > 0 && is_movable_std(c)) {
       if (!rows.empty()) {
         if (!on_row(c)) return fail("cell " + name(id) + " not on a row site");
-      } else if ((c.loc.y - die.ylo) % row_height != 0) {
+      } else if ((c.loc.y - design.die().ylo) % row_height != 0) {
         return fail("cell " + name(id) + " not on a row");
       }
     }
-  }
-  std::vector<Id> order;
-  for (Id id = 0; id < static_cast<Id>(cells.size()); ++id) {
-    if (!cells[id].removed) order.push_back(id);
   }
   std::sort(order.begin(), order.end(),
             [&](Id a, Id b) { return cells[a].loc.x < cells[b].loc.x; });
@@ -921,8 +927,7 @@ bool check_legal(const Design& design, Dbu row_height, std::string* why) {
     for (std::size_t j = i + 1; j < order.size(); ++j) {
       const Rect b = cells[order[j]].bbox();
       if (b.xlo >= a.xhi) break;
-      if (cells[order[i]].fixed && cells[order[j]].fixed) continue;  // input overlaps
-      if (a.overlaps(b)) {
+      if (a.overlaps(b) && (ours(order[i]) || ours(order[j]))) {
         return fail("cells " + name(order[i]) + " and " + name(order[j]) +
                     " overlap");
       }
@@ -936,7 +941,7 @@ bool check_legal(const Design& design, Dbu row_height, std::string* why) {
         const Rect b = cells[order[j]].bbox();
         if (b.xlo > a.xhi + edge.max()) break;
         if (b.xlo < a.xhi || b.ylo >= a.yhi || a.ylo >= b.yhi) continue;
-        if (cells[order[i]].fixed && cells[order[j]].fixed) continue;
+        if (!ours(order[i]) && !ours(order[j])) continue;
         if (edge.rule(order[i], order[j]).violated_by(b.xlo - a.xhi)) {
           return fail("cells " + name(order[i]) + " and " + name(order[j]) + " break the cell edge spacing");
         }
@@ -944,6 +949,32 @@ bool check_legal(const Design& design, Dbu row_height, std::string* why) {
     }
   }
   return true;
+}
+
+}  // namespace
+
+bool check_legal(const Design& design, Dbu row_height, std::string* why) {
+  const auto cells = design.cells();
+  std::vector<Id> order;
+  for (Id id = 0; id < static_cast<Id>(cells.size()); ++id) {
+    if (!cells[id].removed) order.push_back(id);
+  }
+  // Fixed cells are input: pads may sit outside the die, and they may overlap.
+  return check_cells(design, row_height, design.die(), "die", std::move(order), [&](Id id) { return !cells[id].fixed; }, why);
+}
+
+bool check_legal(const Design& design, Dbu row_height, std::span<const Id> cells, std::span<const Id> around,
+                 const Rect& area, std::string* why) {
+  std::vector<Id> order(cells.begin(), cells.end());
+  order.insert(order.end(), around.begin(), around.end());
+  return check_cells(design, row_height, area, "the region", std::move(order),
+                     [&](Id id) { return std::binary_search(cells.begin(), cells.end(), id); }, why);
+}
+
+Dbu legalizer_reach(const Design& design, int padding_sites) {
+  Dbu r = EdgeGaps(design).max();
+  for (const Row& row : design.rows()) r = std::max(r, std::max(0, padding_sites) * row.site_step);
+  return r;
 }
 
 }  // namespace hermes

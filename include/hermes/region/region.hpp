@@ -138,6 +138,43 @@ RegionProblem extract(const Design& design, const Partition& part, int region,
 /// the region bounds. Does not flush.
 void apply(Design& design, const RegionProblem& problem, const RegionSolution& sol);
 
+// --- One region of any shape and place -------------------------------------------
+// The commands' region= and incremental engines work on one rectangle in the
+// design itself (no copy): make_scope() lists what such work touches, and the
+// engines take it from there (place_region(), CellLegalizerOptions::obstacles),
+// so their cost follows the scope, not the design.
+
+struct ScopeOptions {
+  /// Only these may move (empty = every cell the rules below allow).
+  std::span<const Id> cells;
+  /// The only cells looked at (empty = all, one pass over the cell array).
+  /// An engine that works on many small regions passes the ids its own spatial
+  /// index has for the area and `reach` around it.
+  std::span<const Id> candidates;
+  /// Cells up to this far left or right of the area are obstacles too: they
+  /// need their gap to the cells inside (legalizer_reach()).
+  Dbu reach = 0;
+};
+
+/// What moves in a region and what it moves among. A cell moves if it is a
+/// movable std cell, has a location (Cell::placed) and lies wholly inside the
+/// area. Cells across the border and macros stay and are obstacles; cells
+/// without a location are left out.
+struct Scope {
+  Rect area;                  ///< Clipped to the die.
+  std::vector<Id> cells;      ///< These move; ascending.
+  std::vector<Id> obstacles;  ///< Everything else in the area; ascending.
+  std::vector<Id> nets;       ///< Nets on `cells`; ascending.
+  std::size_t across = 0;     ///< Movable std cells that stay because they cross the border.
+  std::size_t macros = 0;     ///< Movable macros that stay.
+  /// Position of a cell in `cells`, -1 if it does not move.
+  int index_of(Id cell) const;
+};
+Scope make_scope(const Design& design, const Rect& area, const ScopeOptions& opts = {});
+
+/// HPWL of the scope's nets (unweighted, like total_hpwl()).
+double hpwl(const Design& design, const Scope& scope);
+
 // --- Serialization (versioned little-endian binary) ---------------------------
 std::vector<std::uint8_t> serialize(const RegionProblem& p);
 std::vector<std::uint8_t> serialize(const RegionSolution& s);

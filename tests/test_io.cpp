@@ -2,13 +2,16 @@
 // Bookshelf, DEF writer and parallel DEF reader, the .hdb design file and
 // its codec, and keeping input locations in the placer.
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -18,11 +21,13 @@
 #include "hermes/db/geometry.hpp"
 #include "hermes/io/bookshelf.hpp"
 #include "hermes/io/design_file.hpp"
+#include "hermes/io/ispd_gr.hpp"
 #include "hermes/io/lefdef.hpp"
 #include "hermes/io/registry.hpp"
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/placer.hpp"
+#include "hermes/route/global_router.hpp"
 
 using namespace hermes;
 namespace fs = std::filesystem;
@@ -406,6 +411,111 @@ void test_bookshelf_route() {
   CHECK(g.pin_layer_cell.size() == 1 && g.pin_layer[0] == 1);
   CHECK(g.num_blockages() == 1 && g.blockage_cell[0] == d.find_cell("blk"));
   CHECK(g.blockage_layers == std::vector<std::int32_t>({1, 2}));
+}
+
+/// 4 x 3 tiles of 10 x 10 from (100, 200). M1 horizontal, M2 vertical, 5 tracks
+/// each. n0 needs a bend, n1 stays in one tile, n2 has three pins.
+const char* const kGrSample =
+    "grid 4 3 2\nvertical capacity 0 10\nhorizontal capacity 10 0\n"
+    "minimum width 1 1\nminimum spacing 1 1\nvia spacing 0 0\n100 200 10 10\n\n"
+    "num net 3\nn0 0 2 1\n105 205 1\n135 225 1\nn1 7 2 1\n111 211 1\n112 212 1\n"
+    "n2 9 3 1\n105 225 1\n125 225 1\n125 205 1\n\n"
+    "2\n0 0 1   1 0 1   4\n3 1 2   3 0 2   0\n";
+
+void test_ispd_gr_reader() {
+  const fs::path dir = tmpdir("gr");
+  const std::string path = (dir / "t.gr").string();
+  write_file(path, kGrSample);
+  io::GrReport rep;
+  const Design d = io::read_ispd_gr(path, {}, &rep);
+  CHECK(d.name() == "t" && d.num_cells() == 0 && d.num_nets() == 3 && d.num_pins() == 7);
+  CHECK(rep.num_nets == 3 && rep.num_pins == 7 && rep.num_adjustments == 2 && rep.num_big_nets == 0);
+  CHECK(d.die() == Rect(100, 200, 140, 230));
+  const RouteGrid& g = d.route_grid();
+  CHECK(g.nx == 4 && g.ny == 3 && g.num_layers == 2 && g.tile_w == 10 && g.tile_h == 10);
+  CHECK(pin_location(d, d.net_pins(d.find_net("n0"))[1]) == Point(135, 225));
+
+  // The adjustments reach the router: 10 units = 5 tracks, one edge has 4
+  // units = 2 tracks, one has none. The neighbors keep theirs.
+  GlobalRouter r;
+  r.route(d);
+  const RouteGraph& rg = *r.graph();
+  CHECK(rg.layer_cap(0, rg.edge_between(rg.node(0, 0), rg.node(1, 0))) == 2.0f);
+  CHECK(rg.layer_cap(0, rg.edge_between(rg.node(1, 0), rg.node(2, 0))) == 5.0f);
+  CHECK(rg.layer_cap(1, rg.edge_between(rg.node(3, 0), rg.node(3, 1))) == 0.0f);
+  CHECK(rg.layer_cap(1, rg.edge_between(rg.node(3, 1), rg.node(3, 2))) == 5.0f);
+
+  // Nets over the pin limit keep their name but are not routed.
+  io::Options o;
+  o.set("gr.max_net_pins=2");
+  CHECK(io::read_ispd_gr(path, o, &rep).num_pins() == 4 && rep.num_big_nets == 1);
+  // By extension, through the registry.
+  CHECK(io::load_input(path).num_nets() == 3);
+
+  std::string bad = kGrSample;
+  bad.replace(bad.find("0 0 1   1 0 1"), 13, "0 0 1   2 0 1");
+  write_file(path, bad);
+  CHECK(has(throws<io::ParseError>([&] { io::read_ispd_gr(path); }), "two neighboring tiles"));
+  write_file(path, "grid 4 3 2\nvertical capacity 0 x\n");
+  CHECK(has(throws<io::ParseError>([&] { io::read_ispd_gr(path); }), "t.gr:2: expected a number, found 'x'"));
+  write_file(path, "grid 4 3 2\n");
+  CHECK(has(throws<io::ParseError>([&] { io::read_ispd_gr(path); }), "ends too early"));
+}
+
+/// Reads the routes back like the contest's script: every step along one axis,
+/// all pins of a net in one connected piece.
+void test_ispd_routes_writer() {
+  const fs::path dir = tmpdir("gr_routes");
+  write_file(dir / "t.gr", kGrSample);
+  const Design d = io::read_ispd_gr((dir / "t.gr").string());
+  GlobalRouter r;
+  CHECK(has(throws<std::runtime_error>([&] { io::write_ispd_routes(d, r, (dir / "no").string()); }), "no global routes"));
+  r.route(d);
+  io::write_ispd_routes(d, r, (dir / "routes").string());
+
+  std::ifstream in(dir / "routes");
+  std::string name;
+  std::set<std::string> seen;
+  long long id = 0, count = 0;
+  while (in >> name >> id >> count) {
+    seen.insert(name);
+    using Tile = std::array<int, 3>;
+    std::map<Tile, Tile> up;
+    std::function<Tile(Tile)> root = [&](Tile t) {
+      while (up.emplace(t, t).first->second != t) t = up[t];
+      return t;
+    };
+    std::string line;
+    std::getline(in, line);
+    long long lines = 0;
+    while (std::getline(in, line) && line != "!") {
+      ++lines;
+      int a[3], b[3];
+      const bool ok = std::sscanf(line.c_str(), "(%d,%d,%d)-(%d,%d,%d)", a, a + 1, a + 2, b, b + 1, b + 2) == 6;
+      CHECK(ok);
+      if (!ok) return;
+      Tile s{(a[0] - 100) / 10, (a[1] - 200) / 10, a[2]}, e{(b[0] - 100) / 10, (b[1] - 200) / 10, b[2]};
+      CHECK((s[0] != e[0]) + (s[1] != e[1]) + (s[2] != e[2]) == 1);
+      if (s[0] != e[0]) CHECK(s[2] == 1);  // M1 is horizontal, M2 vertical.
+      if (s[1] != e[1]) CHECK(s[2] == 2);
+      if (e < s) std::swap(s, e);
+      for (int k = 0; k < 3; ++k)
+        for (; s[k] < e[k];) {
+          Tile next = s;
+          ++next[k];
+          up[root(s)] = root(next);
+          s = next;
+        }
+    }
+    CHECK(lines == count);
+    std::set<Tile> pieces;
+    for (Id p : d.net_pins(d.find_net(name))) {
+      const Point q = pin_location(d, p);
+      pieces.insert(root({static_cast<int>(q.x - 100) / 10, static_cast<int>(q.y - 200) / 10, 1}));
+    }
+    CHECK(pieces.size() == 1);
+  }
+  CHECK(seen == std::set<std::string>({"n0", "n2"}));  // n1 is inside one tile.
 }
 
 void test_bookshelf_roundtrip_and_parallel() {
@@ -844,6 +954,8 @@ int main() {
       {"save_job", test_save_job},
       {"bookshelf_reader", test_bookshelf_reader},
       {"bookshelf_route", test_bookshelf_route},
+      {"ispd_gr_reader", test_ispd_gr_reader},
+      {"ispd_routes_writer", test_ispd_routes_writer},
       {"bookshelf_roundtrip_and_parallel", test_bookshelf_roundtrip_and_parallel},
       {"def_keeps_locations_and_writes", test_def_keeps_locations_and_writes},
       {"def_weight_and_warnings", test_def_weight_and_warnings},

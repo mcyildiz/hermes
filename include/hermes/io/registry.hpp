@@ -8,6 +8,7 @@
 //
 //   readers  lefdef     LEF (tech + cells) + one DEF
 //            bookshelf  .aux (+ .nodes .nets .pl .scl .wts .route)
+//            ispd_gr    ISPD 2007/2008 global-routing benchmark (.gr)
 //            hdb        hermes design file (save/restore)
 //   writers  hdb        hermes design file (.hdb)
 //            def        DEF 5.8 (.def)

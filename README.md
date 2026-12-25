@@ -170,6 +170,7 @@ include/hermes/
   io/registry.hpp           Reader/writer plugins, directory detection, hermes.inputs manifest
   io/lefdef.hpp             LEF/DEF reader (parallel) and DEF writer
   io/bookshelf.hpp          Bookshelf reader (.aux .nodes .nets .pl .scl .wts .route) and writers
+  io/ispd_gr.hpp            ISPD 2007/2008 routing contest files (.gr) and the contest's route format
   io/design_file.hpp        Native .hdb design file: versioned, chunk-compressed, parallel save/load
   par/parallel.hpp          Thread pool, deterministic parallel_for / parallel_reduce, ThreadLimit
   par/row_bands.hpp         Deterministic parallel scatter into grids (density, RUDY)
@@ -200,6 +201,7 @@ bench/qor_bench.cpp         QoR report and run-tracking cost on a 1M-cell design
 bench/mem_bench.cpp         Memory of a loaded design by what uses it (`hermes_mem_bench <input> [--gui]`)
 bench/gui_bench.cpp         GUI scene build / detail / pick timings on a 1M-cell design (`hermes_gui_bench`)
 tools/dashboard/            Run dashboard (Python standard library only): live/past runs, compare
+tools/contest/              Runs the ISPD contest cases, scores them, compares with published results
 gui/scene/                  GUI model, no graphics: scene + LOD tiles, detail, picking, session (jobs), commands
 gui/app/                    hermes_gui: GLFW + Dear ImGui app, OpenGL 3.3 renderer, panels
 assist/                     Optional AI assistant: tools, MCP server, model providers, chat loop, config
@@ -446,7 +448,10 @@ What gets read:
    nothing fits, hermes stops and lists the candidates and the files it saw,
    with a hint to add a manifest.
 
-A single `.def`, `.aux` or `.hdb` file (or a manifest path) works as input too.
+A single `.def`, `.aux` or `.hdb` file (or a manifest path) works as input too,
+and so does a `.gr` routing file of the ISPD 2007/2008 contests (nets, pins and
+the routing grid, no cells; `save_routes <file>` writes the routes for the
+contest's script).
 
 Nothing is written unless a command says so: `save out/design.hdb`,
 `save out/design.def`, `report out/design.qor.txt`.
@@ -465,6 +470,7 @@ in front (the option file wins):
 |---|---|
 | `io.user.bookshelf.scale` | Bookshelf units to DBU (default 1); the writers divide by it again |
 | `io.user.bookshelf.pl_placed` | Treat .pl locations of movable cells as placed (auto: a .pl written by hermes says so) |
+| `io.user.gr.max_net_pins` | ISPD routing file: nets with more pins are not routed (default 1000, the contest's rule; 0 = no limit) |
 | `io.user.def.allow_unknown_macros` | Warn instead of failing on a COMPONENT without a LEF macro |
 
 `hermes config --all` lists them all.
@@ -523,6 +529,41 @@ io.save_design(d, "run.hdb", note="after GP", extra={"state": b"..."})
 d2, extra = io.load_design("run.hdb")
 io.write_design(d, "out.def")                       # or .pl, .aux, .hdb
 ```
+
+## Contest benchmarks
+
+`tools/contest/contest.py` runs hermes on the ISPD 2005 and 2006 placement
+cases and the ISPD 2008 routing cases, scores the result with the contest's own
+Perl scripts and prints it next to the published results. It needs Python and
+Perl, no packages:
+
+```
+tools/contest/contest.py list                               # cases and what is fetched
+tools/contest/contest.py run ispd05/adaptec2 ispd08/adaptec1 --threads 4
+tools/contest/contest.py run ispd05/adaptec2 --profile default   # hermes' own settings
+tools/contest/contest.py report                             # all stored results
+tools/contest/contest.py score ispd05/adaptec2 my.pl        # score any solution
+```
+
+Cases, scripts (checked by sha256), runs and `results.json` go to `--dir`, else
+`$HERMES_CONTEST_DIR`, else `~/.hermes/contest`. Nothing is written to the
+repository; `--archives DIR` uses archives you already have. Runs never open a window.
+
+| Suite | Score | Lower is better |
+|---|---|---|
+| ISPD 2005 | HPWL of a legal placement | yes |
+| ISPD 2006 | HPWL x (1 + density penalty), at the density target of the case | yes |
+| ISPD 2008 | total overflow, then highest overflow, then wirelength with vias | yes |
+
+* `--profile contest` (default) places under the contest's rules: its density
+  target, no padding, no timing or routability feedback. `--profile default`
+  uses hermes' own settings, so its wirelength is longer by design.
+* The 2006 contest also had a runtime factor of at most 10%. It is left out, as
+  in the published table used here. Published runtimes are from the computers
+  of that time and are shown only for reference.
+* The contest's legality script can miss overlaps, so the tool also does its own
+  exact check. "legal" means that check found nothing.
+* Published numbers and their sources are in `tools/contest/published.json`.
 
 ## QoR report
 

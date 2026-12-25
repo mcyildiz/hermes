@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "hermes/par/parallel.hpp"
 
@@ -45,6 +46,24 @@ RouteGraph::RouteGraph(const Design& d, const BinGrid& grid, const RouteUsageOpt
         lc[e] = std::floor(std::min(gc[static_cast<std::size_t>(a)], gc[static_cast<std::size_t>(b)]) + 1e-3f);
       }
     });
+  }
+  // Capacity adjustments of the route file: one edge on one layer.
+  const RouteGrid& rg = d.route_grid();
+  if (stack_.source == "route file" && rg.nx == nx_ && rg.ny == ny_) {
+    for (std::size_t k = 0; k < rg.adjust_capacity.size(); ++k) {
+      const std::int32_t* v = &rg.adjust_edges[6 * k];
+      const int l = v[2] - 1;
+      const bool same_layer = v[5] == v[2] && l >= 0 && l < L;
+      const bool inside = std::min(v[0], v[3]) >= 0 && std::max(v[0], v[3]) < nx_ && std::min(v[1], v[4]) >= 0 &&
+                          std::max(v[1], v[4]) < ny_;
+      if (!same_layer || !inside || std::abs(v[0] - v[3]) + std::abs(v[1] - v[4]) != 1) continue;
+      auto& lc = lcap_[static_cast<std::size_t>(l)];
+      const std::uint32_t e = edge_between(node(v[0], v[1]), node(v[3], v[4]));
+      const auto& ls = layers_of(e);
+      if (lc.empty() || std::find(ls.begin(), ls.end(), l) == ls.end()) continue;
+      const double pitch = static_cast<double>(std::max<Dbu>(1, stack_.layers[static_cast<std::size_t>(l)].pitch));
+      lc[e] = static_cast<float>(std::floor(std::max(0.0, rg.adjust_capacity[k]) / pitch + 1e-3));
+    }
   }
   par::parallel_for(0, E, 1 << 14, [&](std::size_t lo, std::size_t hi) {
     for (std::size_t e = lo; e < hi; ++e) {

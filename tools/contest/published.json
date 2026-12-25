@@ -1,0 +1,500 @@
+{
+ "ispd05": {
+  "unit": 1000000.0,
+  "tables": [
+   {
+    "name": "contest",
+    "source": "https://ispd.cc/ispd2026/slides/2007/placement-updates.pdf",
+    "note": "ISPD 2005 contest results, HPWL / 1e6",
+    "cases": {
+     "adaptec2": {
+      "APlace": 87.31,
+      "mFAR": 91.53,
+      "Dragon": 94.72,
+      "mPL": 97.11,
+      "FastPlace": 107.86,
+      "Capo": 99.71,
+      "NTUPlace": 100.31,
+      "FengShui": 122.99,
+      "Kraftwerk": 157.65
+     },
+     "adaptec4": {
+      "APlace": 187.65,
+      "mFAR": 190.84,
+      "Dragon": 200.88,
+      "mPL": 200.94,
+      "FastPlace": 204.48,
+      "Capo": 211.25,
+      "NTUPlace": 206.45,
+      "FengShui": 337.22,
+      "Kraftwerk": 352.01
+     },
+     "bigblue1": {
+      "APlace": 94.64,
+      "mFAR": 97.7,
+      "Dragon": 102.39,
+      "mPL": 98.31,
+      "FastPlace": 101.56,
+      "Capo": 108.21,
+      "NTUPlace": 106.54,
+      "FengShui": 114.57,
+      "Kraftwerk": 149.44
+     },
+     "bigblue2": {
+      "APlace": 143.82,
+      "mFAR": 168.7,
+      "Dragon": 159.71,
+      "mPL": 173.22,
+      "FastPlace": 169.89,
+      "Capo": 172.3,
+      "NTUPlace": 190.66,
+      "FengShui": 285.43,
+      "Kraftwerk": 322.22
+     },
+     "bigblue3": {
+      "APlace": 357.89,
+      "mFAR": 379.95,
+      "Dragon": 380.45,
+      "mPL": 369.66,
+      "FastPlace": 458.49,
+      "Capo": 382.63,
+      "NTUPlace": 411.81,
+      "FengShui": 471.15,
+      "Kraftwerk": 656.19
+     },
+     "bigblue4": {
+      "APlace": 833.21,
+      "mFAR": 876.28,
+      "Dragon": 903.96,
+      "mPL": 904.19,
+      "FastPlace": 889.87,
+      "Capo": 1098.76,
+      "NTUPlace": 1154.15,
+      "FengShui": 1040.05,
+      "Kraftwerk": 1403.79
+     }
+    }
+   },
+   {
+    "name": "later",
+    "source": "https://ispd.cc/ispd2026/slides/2007/placement-updates.pdf",
+    "note": "The same tools two years later (2007), HPWL / 1e6",
+    "cases": {
+     "adaptec1": {
+      "APlace3": 79.5,
+      "mFAR": 82.5,
+      "Dragon3": 83.28,
+      "mPL6": 77.85,
+      "FastPlace3": 77.53,
+      "Capo": 86.3,
+      "NTUPlace3": 80.93,
+      "DPlace": 82.56,
+      "Kraftwerk": 82.67,
+      "Vaastu": 81.53
+     },
+     "adaptec2": {
+      "APlace3": 87.31,
+      "mFAR": 92.79,
+      "Dragon3": 94.72,
+      "mPL6": 90.99,
+      "FastPlace3": 93.33,
+      "Capo": 100.1,
+      "NTUPlace3": 89.85,
+      "DPlace": 91.64,
+      "Kraftwerk": 93.03,
+      "Vaastu": 92.97
+     },
+     "adaptec3": {
+      "APlace3": 218.0,
+      "mFAR": 217.56,
+      "Dragon3": 231.08,
+      "mPL6": 215.87,
+      "FastPlace3": 212.89,
+      "Capo": 234.0,
+      "NTUPlace3": 214.2,
+      "DPlace": 229.63,
+      "Kraftwerk": 229.36,
+      "Vaastu": 219.39
+     },
+     "adaptec4": {
+      "APlace3": 187.65,
+      "mFAR": 197.9,
+      "Dragon3": 200.88,
+      "mPL6": 193.94,
+      "FastPlace3": 197.05,
+      "Capo": 207.1,
+      "NTUPlace3": 193.74,
+      "DPlace": 201.42,
+      "Kraftwerk": 200.85,
+      "Vaastu": 192.06
+     },
+     "bigblue1": {
+      "APlace3": 94.64,
+      "mFAR": 98.8,
+      "Dragon3": 102.39,
+      "mPL6": 97.27,
+      "FastPlace3": 95.62,
+      "Capo": 107.1,
+      "NTUPlace3": 97.28,
+      "DPlace": 100.14,
+      "Kraftwerk": 97.97,
+      "Vaastu": 98.09
+     },
+     "bigblue2": {
+      "APlace3": 143.82,
+      "mFAR": 160.4,
+      "Dragon3": 159.71,
+      "mPL6": 151.76,
+      "FastPlace3": 153.42,
+      "Capo": 162.4,
+      "NTUPlace3": 152.2,
+      "DPlace": 173.51,
+      "Kraftwerk": 155.43,
+      "Vaastu": 153.43
+     },
+     "bigblue3": {
+      "APlace3": 357.89,
+      "mFAR": 368.7,
+      "Dragon3": 380.45,
+      "mPL6": 345.11,
+      "FastPlace3": 362.73,
+      "Capo": 382.6,
+      "NTUPlace3": 348.48,
+      "DPlace": 383.33,
+      "Kraftwerk": 344.94,
+      "Vaastu": 370.72
+     },
+     "bigblue4": {
+      "APlace3": 833.21,
+      "mFAR": 865.4,
+      "Dragon3": 903.96,
+      "mPL6": 830.3,
+      "FastPlace3": 831.29,
+      "Capo": 1098.8,
+      "NTUPlace3": 829.16,
+      "DPlace": 926.53,
+      "Kraftwerk": 859.18,
+      "Vaastu": 828.25
+     }
+    }
+   },
+   {
+    "name": "FFTPL paper",
+    "source": "https://arxiv.org/pdf/1312.4587",
+    "note": "FFTPL (2013), HPWL / 1e6",
+    "cases": {
+     "adaptec1": {
+      "FFTPL": 76.46
+     },
+     "adaptec2": {
+      "FFTPL": 85.57
+     },
+     "adaptec3": {
+      "FFTPL": 202.16
+     },
+     "adaptec4": {
+      "FFTPL": 185.83
+     },
+     "bigblue1": {
+      "FFTPL": 91.64
+     },
+     "bigblue2": {
+      "FFTPL": 145.54
+     },
+     "bigblue3": {
+      "FFTPL": 359.0
+     },
+     "bigblue4": {
+      "FFTPL": 805.9
+     }
+    }
+   }
+  ]
+ },
+ "ispd06": {
+  "unit": 1000000.0,
+  "tables": [
+   {
+    "name": "later",
+    "source": "https://ispd.cc/ispd2026/slides/2007/placement-updates.pdf",
+    "note": "2007 update of the ISPD 2006 results, HPWL x (1 + density penalty) / 1e6, no runtime factor",
+    "cases": {
+     "adaptec5": {
+      "APlace3": 520.97,
+      "mFAR": 476.28,
+      "Dragon3": 436.14,
+      "mPL6": 431.14,
+      "FastPlace3": 488.86,
+      "Capo": 485.63,
+      "NTUPlace3": 448.58,
+      "DPlace": 497.56,
+      "Kraftwerk": 449.48
+     },
+     "newblue1": {
+      "APlace3": 73.31,
+      "mFAR": 77.53,
+      "Dragon3": 79.83,
+      "mPL6": 67.02,
+      "FastPlace3": 75.49,
+      "Capo": 85.2,
+      "NTUPlace3": 68.1,
+      "DPlace": 89.46,
+      "Kraftwerk": 66.19
+     },
+     "newblue2": {
+      "APlace3": 198.24,
+      "mFAR": 212.9,
+      "Dragon3": 251.96,
+      "mPL6": 200.93,
+      "FastPlace3": 200.49,
+      "Capo": 287.2,
+      "NTUPlace3": 203.39,
+      "DPlace": 217.19,
+      "Kraftwerk": 206.53
+     },
+     "newblue3": {
+      "APlace3": 273.64,
+      "mFAR": 303.91,
+      "Dragon3": 437.62,
+      "mPL6": 287.05,
+      "FastPlace3": 282.18,
+      "Capo": 329.93,
+      "NTUPlace3": 278.89,
+      "DPlace": 324.55,
+      "Kraftwerk": 279.57
+     },
+     "newblue4": {
+      "APlace3": 384.12,
+      "mFAR": 324.4,
+      "Dragon3": 337.14,
+      "mPL6": 299.66,
+      "FastPlace3": 316.9,
+      "Capo": 354.11,
+      "NTUPlace3": 301.19,
+      "DPlace": 324.56,
+      "Kraftwerk": 309.44
+     },
+     "newblue5": {
+      "APlace3": 613.86,
+      "mFAR": 601.25,
+      "Dragon3": 609.67,
+      "mPL6": 540.67,
+      "FastPlace3": 613.44,
+      "Capo": 640.76,
+      "NTUPlace3": 509.54,
+      "DPlace": 725.12,
+      "Kraftwerk": 563.15
+     },
+     "newblue6": {
+      "APlace3": 522.73,
+      "mFAR": 535.96,
+      "Dragon3": 562.98,
+      "mPL6": 518.7,
+      "FastPlace3": 541.74,
+      "Capo": 652.52,
+      "NTUPlace3": 521.65,
+      "DPlace": 599.44,
+      "Kraftwerk": 537.59
+     },
+     "newblue7": {
+      "APlace3": 1098.88,
+      "mFAR": 1153.75,
+      "Dragon3": 1378.27,
+      "mPL6": 1082.92,
+      "FastPlace3": 1091.78,
+      "Capo": 1348.33,
+      "NTUPlace3": 1099.66,
+      "DPlace": 1215.32,
+      "Kraftwerk": 1162.12
+     }
+    }
+   }
+  ]
+ },
+ "ispd08": {
+  "tables": [
+   {
+    "name": "contest",
+    "source": "https://ispd.cc/ispd2026/slides/2008/S7-3.pdf",
+    "note": "ISPD 2008 contest: total overflow, max overflow, wirelength, seconds on the contest's 2.8 GHz Opteron",
+    "cases": {
+     "adaptec1": {
+      "NTHU-Route": [0, 0, 5349595, 475],
+      "NTUgr": [0, 0, 5609515, 293],
+      "FastRoute 3.0": [0, 0, 5554101, 105],
+      "BoxRouter": [0, 0, 5380627, 1227],
+      "FGR": [0, 0, 5405141, 2102],
+      "NCTU": [0, 0, 5693690, 2274],
+      "AMGR": [0, 0, 5813658, 1209],
+      "IGOR": [0, 0, 11309822, 34112],
+      "Simple Router": [2974, 12, 7495873, 6863],
+      "HSR": [671842, 216, 7988073, 11203]
+     },
+     "adaptec2": {
+      "NTHU-Route": [0, 0, 5230979, 104],
+      "NTUgr": [0, 0, 5337541, 73],
+      "FastRoute 3.0": [0, 0, 5307805, 25],
+      "BoxRouter": [0, 0, 5271806, 162],
+      "FGR": [0, 0, 5255902, 855],
+      "NCTU": [0, 0, 5274884, 632],
+      "AMGR": [0, 0, 5558821, 1585],
+      "IGOR": [824, 6, 11425731, 52005],
+      "HSR": [274474, 100, 7564757, 22208]
+     },
+     "adaptec3": {
+      "NTHU-Route": [0, 0, 13111262, 481],
+      "NTUgr": [0, 0, 13355806, 309],
+      "FastRoute 3.0": [0, 0, 13330495, 101],
+      "BoxRouter": [0, 0, 13179058, 1635],
+      "FGR": [0, 0, 13173349, 3327],
+      "NCTU": [0, 0, 13397630, 1900],
+      "AMGR": [0, 0, 14061475, 3779],
+      "IGOR": [0, 0, 26543118, 41933]
+     },
+     "adaptec4": {
+      "NTHU-Route": [0, 0, 12172692, 135],
+      "NTUgr": [0, 0, 12259485, 104],
+      "FastRoute 3.0": [0, 0, 12222909, 33],
+      "BoxRouter": [0, 0, 12211779, 403],
+      "FGR": [0, 0, 12166776, 996],
+      "NCTU": [0, 0, 12257582, 876],
+      "AMGR": [0, 0, 12790383, 2756],
+      "IGOR": [0, 0, 20857198, 7132],
+      "Simple Router": [22, 4, 18329297, 68823],
+      "HSR": [145016, 54, 16675078, 75094]
+     },
+     "adaptec5": {
+      "NTHU-Route": [0, 0, 15555389, 1030],
+      "NTUgr": [0, 0, 15929290, 1058],
+      "FastRoute 3.0": [0, 0, 16085928, 284],
+      "BoxRouter": [0, 0, 15685923, 1889],
+      "FGR": [0, 0, 15661544, 6584],
+      "NCTU": [0, 0, 15989791, 3881],
+      "AMGR": [0, 0, 16557585, 5580],
+      "IGOR": [5964, 12, 29942773, 85057],
+      "Simple Router": [7714, 14, 22297896, 52503],
+      "HSR": [1713562, 194, 22189684, 63597]
+     },
+     "bigblue1": {
+      "NTHU-Route": [0, 0, 5631048, 586],
+      "NTUgr": [0, 0, 5784460, 839],
+      "FastRoute 3.0": [0, 0, 5830862, 232],
+      "BoxRouter": [0, 0, 5698086, 1147],
+      "FGR": [0, 0, 5733109, 4194],
+      "NCTU": [0, 0, 6146808, 6704],
+      "AMGR": [0, 0, 6153326, 1141],
+      "IGOR": [2232, 6, 10859508, 45795],
+      "Simple Router": [14092, 14, 7791304, 4494],
+      "HSR": [866118, 168, 8116300, 5432]
+     },
+     "bigblue2": {
+      "NTHU-Route": [0, 0, 9059102, 594],
+      "NTUgr": [0, 0, 9718446, 15862],
+      "FastRoute 3.0": [142, 4, 9820174, 673],
+      "BoxRouter": [0, 0, 9042719, 2346],
+      "FGR": [0, 0, 9142997, 14287],
+      "NCTU": [24, 2, 9004580, 22927],
+      "AMGR": [0, 0, 9646199, 13287],
+      "IGOR": [2680, 6, 15695449, 44227],
+      "HSR": [1207512, 104, 14044578, 85484]
+     },
+     "bigblue3": {
+      "NTHU-Route": [0, 0, 13075301, 259],
+      "NTUgr": [0, 0, 13573270, 296],
+      "FastRoute 3.0": [0, 0, 13165477, 187],
+      "BoxRouter": [0, 0, 13133112, 380],
+      "FGR": [0, 0, 13200687, 5256],
+      "NCTU": [0, 0, 13204201, 10955],
+      "AMGR": [0, 0, 13710765, 6343],
+      "IGOR": [1706, 8, 28927224, 85113]
+     },
+     "bigblue4": {
+      "NTHU-Route": [182, 2, 23075825, 7533],
+      "NTUgr": [188, 8, 24281795, 24785],
+      "FastRoute 3.0": [206, 2, 24344416, 2480],
+      "BoxRouter": [472, 4, 23156271, 52644],
+      "FGR": [414, 4, 23162928, 85513],
+      "NCTU": [364, 2, 22697006, 31275],
+      "AMGR": [656, 4, 24698274, 72421],
+      "IGOR": [10102, 26, 43403139, 85091]
+     },
+     "newblue1": {
+      "NTHU-Route": [0, 0, 4652916, 306],
+      "NTUgr": [6, 2, 5032685, 69021],
+      "FastRoute 3.0": [76, 2, 4898128, 772],
+      "BoxRouter": [44, 2, 4694504, 74488],
+      "FGR": [8, 2, 4682710, 84737],
+      "NCTU": [30, 2, 4595493, 16675],
+      "AMGR": [112, 2, 5040263, 72086],
+      "IGOR": [2498, 6, 9409745, 60539],
+      "HSR": [258496, 58, 7107317, 20416]
+     },
+     "newblue2": {
+      "NTHU-Route": [0, 0, 7571354, 67],
+      "NTUgr": [0, 0, 7747520, 31],
+      "FastRoute 3.0": [0, 0, 7625150, 18],
+      "BoxRouter": [0, 0, 7594436, 109],
+      "FGR": [0, 0, 7588737, 259],
+      "NCTU": [0, 0, 7578450, 419],
+      "AMGR": [0, 0, 8055326, 664],
+      "IGOR": [0, 0, 14186747, 1870],
+      "Simple Router": [0, 0, 11186020, 23155],
+      "HSR": [100080, 34, 11608837, 16643]
+     },
+     "newblue3": {
+      "NTHU-Route": [31454, 204, 10649470, 7746],
+      "NTUgr": [31106, 432, 17968738, 48563],
+      "FastRoute 3.0": [31650, 734, 10926015, 1892],
+      "BoxRouter": [32404, 828, 10907887, 82615],
+      "FGR": [34850, 396, 10555856, 85640],
+      "NCTU": [35310, 206, 10622537, 65912],
+      "AMGR": [37828, 186, 11396687, 74803],
+      "HSR": [1165162, 2180, 13944019, 85561]
+     },
+     "newblue4": {
+      "NTHU-Route": [152, 2, 12989866, 4023],
+      "NTUgr": [142, 2, 14378346, 67087],
+      "FastRoute 3.0": [226, 4, 13572072, 596],
+      "BoxRouter": [200, 4, 12947326, 78225],
+      "FGR": [262, 2, 12959353, 85220],
+      "NCTU": [162, 2, 12842299, 58302],
+      "AMGR": [218, 2, 14267375, 72241],
+      "IGOR": [7742, 14, 23735598, 85048],
+      "Simple Router": [8260, 26, 18332861, 26747],
+      "HSR": [881026, 242, 18327002, 68849]
+     },
+     "newblue5": {
+      "NTHU-Route": [0, 0, 23166430, 854],
+      "NTUgr": [0, 0, 24577706, 1679],
+      "FastRoute 3.0": [0, 0, 24119456, 330],
+      "BoxRouter": [0, 0, 23294032, 1700],
+      "FGR": [0, 0, 23295876, 9963],
+      "NCTU": [0, 0, 23480222, 15542],
+      "AMGR": [0, 0, 24640594, 15062],
+      "IGOR": [18762, 22, 40645334, 85083]
+     },
+     "newblue6": {
+      "NTHU-Route": [0, 0, 17695878, 818],
+      "NTUgr": [0, 0, 18555976, 935],
+      "FastRoute 3.0": [0, 0, 18659522, 242],
+      "BoxRouter": [0, 0, 17975468, 1785],
+      "FGR": [0, 0, 18030096, 6194],
+      "NCTU": [0, 0, 18377894, 6078],
+      "AMGR": [0, 0, 19049367, 6980],
+      "IGOR": [10836, 16, 32184209, 85072]
+     },
+     "newblue7": {
+      "NTHU-Route": [68, 2, 35357343, 8433],
+      "NTUgr": [310, 2, 37222081, 86732],
+      "FastRoute 3.0": [588, 6, 35859311, 11391],
+      "BoxRouter": [208, 2, 35120201, 84743],
+      "FGR": [1458, 4, 35023501, 86068],
+      "NCTU": [3094, 2, 34367258, 56929],
+      "AMGR": [3582, 4, 37825580, 72933],
+      "IGOR": [25940, 14, 68922133, 85152]
+     }
+    }
+   }
+  ]
+ }
+}

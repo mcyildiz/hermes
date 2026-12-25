@@ -104,6 +104,7 @@ enum class RouteMode {
 struct RouteStepResult {
   GlobalRouteResult stats;      ///< Totals after the step (router.stats() for an incremental step).
   bool incremental = false;
+  std::optional<RouteStage> stage;  ///< Set if only this step ran.
   RerouteResult reroute;        ///< Incremental / region steps.
   double seconds = 0.0;
   RuntimeReport runtime;        ///< Per net routed (incremental: per net rerouted).
@@ -113,6 +114,11 @@ struct RouteStepResult {
 /// (e.g. one just loaded from DEF): it does not need a placement step first.
 RouteStepResult global_route_design(const Design& design, FlowEngines& eng, RouteMode mode = RouteMode::Auto,
                                     RunControl* ctl = nullptr);
+
+/// One step of a full route (GlobalRouter::run_stage()). Until the routes have
+/// layers, the next global_route_design() is a full route.
+RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng, RouteStage stage,
+                                          RunControl* ctl = nullptr);
 
 /// Reroutes every net with a pin in or a route through `area` (DBU); routes
 /// outside it are untouched. Routes the whole design first if needed.

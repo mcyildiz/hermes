@@ -1,11 +1,14 @@
 #include "hermes/io/big_design.hpp"
 
+#include "design_sections.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -13,6 +16,7 @@
 
 #include "hermes/core/types.hpp"
 #include "hermes/io/common.hpp"
+#include "hermes/io/lefdef.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
 
@@ -183,7 +187,9 @@ class Generator {
     invert();
     HLOG_INFO(lg, "netlist ready: {} nets, {} pins; writing", st_.nets, st_.pins);
     write_lef(dir + "/design.lef");
-    write_def(dir + "/design.def");
+    st_.utilization = utilization();
+    if (o_.def) write_def(dir + "/design.def");
+    if (o_.hdb) write_hdb(dir);
     File f(dir + "/hermes.inputs");
     f.write("lef design.lef\ndef design.def\n");
     f.close();
@@ -286,12 +292,16 @@ class Generator {
     while (block_base(b) > c) --b;
     return b;
   }
-  Point center_of(u32 c, u32& tile) const {
-    const int b = block_of(c);
+  int row_of(u32 c, int b) const {
     const u64 n = block_base(b + 1) - block_base(b);
     int r = std::min(rows_ - 1, static_cast<int>((c - block_base(b)) * static_cast<u64>(rows_) / n));
     while (row_base(b, r + 1) <= c) ++r;
     while (row_base(b, r) > c) --r;
+    return r;
+  }
+  Point center_of(u32 c, u32& tile) const {
+    const int b = block_of(c);
+    const int r = row_of(c, b);
     const auto i = static_cast<std::int64_t>(c - row_base(b, r));
     Dbu rx, rw;
     region_x(b, rx, rw);
@@ -683,8 +693,22 @@ class Generator {
     }
   }
 
-  void write_def(const std::string& path) {
-    File f(path);
+  double utilization() const {
+    const double sites = par::parallel_reduce(
+        0, nc_, 65536, 0.0,
+        [&](std::size_t lo, std::size_t hi) {
+          std::int64_t w = 0;
+          for (std::size_t c = lo; c < hi; ++c) w += kMasters[master_[c]].sites;
+          return static_cast<double>(w);
+        },
+        [](double a, double b) { return a + b; });
+    double free = static_cast<double>(die_.xhi) * static_cast<double>(die_.yhi);
+    for (const Macro& m : macros_) free -= static_cast<double>(kMacroW) * static_cast<double>(kRams[m.kind].h);
+    return sites * static_cast<double>(kSite * kRowH) / free;
+  }
+
+  /// The DEF up to its first component.
+  std::string def_head(std::int64_t components) const {
     std::string s = "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN " + o_.name +
                     " ;\nUNITS DISTANCE MICRONS 2000 ;\n\nDIEAREA ( 0 0 ) ";
     put_pt(s, die_.xhi, die_.yhi);
@@ -715,25 +739,26 @@ class Generator {
       s += " LAYER metal" + std::to_string(l + 1) + " ;\n";
     }
     s += "\nCOMPONENTS ";
-    put_int(s, o_.instances);
+    put_int(s, components);
     s += " ;\n";
+    return s;
+  }
+
+  void write_def(const std::string& path) {
+    File f(path);
+    std::string s = def_head(o_.instances);
     f.write(s);
     // One item per row of a block.
-    std::vector<double> area(static_cast<std::size_t>(gx_ * gy_) * static_cast<std::size_t>(rows_), 0);
-    f.stream(area.size(), 16, [&](std::string& out, std::size_t i) {
-      area[i] = put_row(out, static_cast<int>(i / static_cast<std::size_t>(rows_)), static_cast<int>(i % static_cast<std::size_t>(rows_)));
+    f.stream(static_cast<std::size_t>(gx_ * gy_) * static_cast<std::size_t>(rows_), 16, [&](std::string& out, std::size_t i) {
+      put_row(out, static_cast<int>(i / static_cast<std::size_t>(rows_)), static_cast<int>(i % static_cast<std::size_t>(rows_)));
     });
-    double cell_area = 0, macro_area = 0;
-    for (double a : area) cell_area += a;
     s.clear();
     for (std::size_t m = 0; m < macros_.size(); ++m) {
       const Macro& mc = macros_[m];
-      macro_area += static_cast<double>(kMacroW) * static_cast<double>(kRams[mc.kind].h);
       s += "- ram" + std::to_string(m) + ' ' + kRams[mc.kind].name + " + FIXED ";
       put_pt(s, mc.at.x, mc.at.y);
       s += mc.flip ? " FN ;\n" : " N ;\n";
     }
-    st_.utilization = cell_area / (static_cast<double>(die_.xhi) * static_cast<double>(die_.yhi) - macro_area);
 
     s += "END COMPONENTS\n\nPINS " + std::to_string(n_in_ + n_out_) + " ;\n";
     auto port = [&](const std::string& name, const std::string& net, const char* dir, const char* use, Point at) {
@@ -767,15 +792,14 @@ class Generator {
     st_.def_bytes = f.bytes;
   }
 
-  /// Components of one row of a block; returns their area.
-  double put_row(std::string& out, int b, int r) const {
+  /// Row r of block b: x of its cells, their common y.
+  Dbu place_row(int b, int r, std::vector<Dbu>& x) const {
     const u64 lo = row_base(b, r), n = row_base(b, r + 1) - lo;
     Dbu rx, rw;
     region_x(b, rx, rw);
-    thread_local std::vector<Dbu> x;
     x.resize(n);
     // Even pitch; a cell that does not fit its slot pushes the next ones.
-    Dbu end = 0, w = 0;
+    Dbu end = 0;
     for (u64 i = 0; i < n; ++i) {
       const Dbu want = static_cast<Dbu>(static_cast<double>(i) / static_cast<double>(per_row_) * static_cast<double>(rw)) / kSite * kSite;
       x[i] = std::max(end, want);
@@ -783,23 +807,30 @@ class Generator {
     }
     end = rw;
     for (u64 i = n; i-- > 0;) {
-      const Dbu cw = width(static_cast<u32>(lo + i));
-      x[i] = std::min(x[i], end - cw);
+      x[i] = std::min(x[i], end - width(static_cast<u32>(lo + i)));
       end = x[i];
-      w += cw;
     }
-    const Dbu y = block_origin(b).y + r * kRowH;
-    const bool flip = ((b / gx_) * rows_ + r) % 2;
-    for (u64 i = 0; i < n; ++i) {
+    for (Dbu& v : x) v += rx;
+    return block_origin(b).y + r * kRowH;
+  }
+  /// Every other row of the die is flipped (FS).
+  bool flipped(int b, int r) const { return ((b / gx_) * rows_ + r) % 2; }
+
+  /// Components of one row of a block.
+  void put_row(std::string& out, int b, int r) const {
+    thread_local std::vector<Dbu> x;
+    const Dbu y = place_row(b, r, x);
+    const u64 lo = row_base(b, r);
+    const bool flip = flipped(b, r);
+    for (u64 i = 0; i < x.size(); ++i) {
       out += "- u";
       put_int(out, static_cast<long long>(lo + i));
       out += ' ';
       out += kMasters[master_[lo + i]].name;
       out += " + PLACED ";
-      put_pt(out, rx + x[i], y);
+      put_pt(out, x[i], y);
       out += flip ? " FS ;\n" : " N ;\n";
     }
-    return static_cast<double>(w) * kRowH;
   }
 
   void put_net(std::string& out, u32 d) const {
@@ -847,6 +878,316 @@ class Generator {
     out += clock ? " + USE CLOCK ;\n" : " ;\n";
   }
 
+  // --- .hdb ----------------------------------------------------------------------
+  //
+  // The same design as reading the LEF/DEF pair gives, column by column, with
+  // the reader's numbering: cells in file order (std cells, then macros), nets
+  // in driver order, pins net by net with the driver first. The floorplan,
+  // the library data and one cell of each kind come from the reader itself,
+  // run on a small DEF ("sample") with the same header.
+
+  /// One master in one orientation.
+  struct Kind {
+    Cell cell;
+    Id master = kInvalidId;
+    struct P {
+      Point offset;
+      PinDir dir;
+      Id name;
+    };
+    std::vector<P> in, out;
+  };
+  static constexpr std::size_t kNumMasters = std::size(kMasters);
+  static std::size_t kind_of(std::size_t master, bool flip) { return 2 * master + flip; }
+  std::size_t kind_of_cell(u32 c) const {
+    if (c >= nc_) return kind_of(kNumMasters + static_cast<std::size_t>(macros_[c - nc_].kind), macros_[c - nc_].flip);
+    const int b = block_of(c);
+    return kind_of(master_[c], flipped(b, row_of(c, b)));
+  }
+
+  Design read_sample(const std::string& dir, std::vector<Kind>& kinds) const {
+    std::vector<u8> used(kNumMasters + std::size(kRams), 0);
+    for (const u8 m : master_) used[m] = 1;
+    for (const Macro& m : macros_) used[kNumMasters + static_cast<std::size_t>(m.kind)] = 1;
+    std::string comps, nets;
+    std::vector<std::size_t> kind;  // of each sample cell
+    for (std::size_t m = 0; m < used.size(); ++m) {
+      for (const bool flip : {false, true}) {
+        if (!used[m]) continue;
+        const std::string id = std::to_string(kind.size());
+        kind.push_back(kind_of(m, flip));
+        const bool ram = m >= kNumMasters;
+        comps += "- c" + id + ' ' + (ram ? kRams[m - kNumMasters].name : kMasters[m].name) +
+                 (ram ? " + FIXED ( 0 0 ) " : " + PLACED ( 0 0 ) ") + (!flip ? "N" : ram ? "FN" : "FS") + " ;\n";
+        nets += "- n" + id;
+        for (int j = 0; j < (ram ? kMacroIn : kMasters[m].inputs); ++j) {
+          nets += " ( c" + id + ' ';
+          if (ram) put_macro_in(nets, j);
+          else nets += in_pin(static_cast<u8>(m), j);
+          nets += " )";
+        }
+        for (int j = 0; j < (ram ? kData : 1); ++j)
+          nets += " ( c" + id + ' ' + (ram ? "Q[" + std::to_string(j) + "]" : out_pin(static_cast<u8>(m))) + " )";
+        nets += " ;\n";
+      }
+    }
+    const std::string count = std::to_string(kind.size()), path = dir + "/design.sample.def";
+    File f(path);
+    f.write(def_head(static_cast<std::int64_t>(kind.size())) + comps + "END COMPONENTS\n\nNETS " + count + " ;\n" + nets +
+            "END NETS\n\nEND DESIGN\n");
+    f.close();
+    Design d = read_lef_def({dir + "/design.lef"}, path);
+    std::filesystem::remove(path);
+    kinds.assign(2 * used.size(), {});
+    for (std::size_t i = 0; i < kind.size(); ++i) {
+      const Id c = static_cast<Id>(i);
+      Kind& k = kinds[kind[i]];
+      k.cell = d.cell(c);
+      k.master = d.cell_master_ids()[i];
+      for (const Id p : d.cell_pins(c)) {
+        const Pin& q = d.pin(p);
+        (q.dir == PinDir::Output ? k.out : k.in).push_back({q.offset, q.dir, d.pin_name_ids()[static_cast<std::size_t>(p)]});
+      }
+    }
+    return d;
+  }
+
+  /// Lists of different lengths stored one after another (names, pin lists).
+  /// Only the start of every 1024th list is kept; `put(i, buf)` appends list i.
+  template <class T>
+  struct Lists {
+    static constexpr std::size_t kStep = 1024;
+    std::size_t n;
+    std::function<void(std::size_t, std::vector<T>&)> put;
+    std::vector<u64> start;  // of list k * kStep; the last entry is the total
+
+    Lists(std::size_t count, std::function<void(std::size_t, std::vector<T>&)> f) : n(count), put(std::move(f)) {
+      const std::size_t steps = (n + kStep - 1) / kStep;
+      start.assign(steps + 1, 0);
+      par::parallel_for(0, steps, 16, [&](std::size_t lo, std::size_t hi) {
+        std::vector<T> buf;
+        for (std::size_t k = lo; k < hi; ++k) {
+          buf.clear();
+          for (std::size_t i = k * kStep, e = std::min(n, i + kStep); i < e; ++i) put(i, buf);
+          start[k + 1] = buf.size();
+        }
+      });
+      for (std::size_t k = 0; k < steps; ++k) start[k + 1] += start[k];
+    }
+    void items(std::size_t lo, std::size_t hi, std::uint8_t* dst) const {
+      std::vector<T> buf;
+      auto k = static_cast<std::size_t>(std::upper_bound(start.begin(), start.end(), lo) - start.begin()) - 1;
+      for (; k + 1 < start.size() && start[k] < hi; ++k) {
+        buf.clear();
+        for (std::size_t i = k * kStep, e = std::min(n, i + kStep); i < e; ++i) put(i, buf);
+        const std::size_t a = std::max<std::size_t>(lo, start[k]), b = std::min<std::size_t>(hi, start[k + 1]);
+        std::memcpy(dst + (a - lo) * sizeof(T), buf.data() + (a - start[k]), (b - a) * sizeof(T));
+      }
+    }
+    /// Start of lists lo..hi-1 (list n = the total).
+    void offsets(std::size_t lo, std::size_t hi, std::uint8_t* dst) const {
+      std::vector<T> buf;
+      for (std::size_t k = lo / kStep; k * kStep < hi; ++k) {
+        buf.clear();
+        for (std::size_t i = k * kStep, e = std::min(hi, i + kStep); i < e; ++i) {
+          const std::size_t v = start[k] + buf.size();
+          if (i >= lo) std::memcpy(dst + (i - lo) * sizeof(v), &v, sizeof(v));
+          if (i < n) put(i, buf);
+        }
+      }
+    }
+  };
+
+  u32 net_first_pin(std::size_t n) const { return first_[net_driver_[n]] + static_cast<u32>(n); }
+  /// Net driven by d (which must drive one).
+  std::size_t net_of(u32 d) const {
+    // At most `empty` drivers before d have no net.
+    const std::size_t empty = num_drivers() - net_driver_.size();
+    const auto lo = net_driver_.begin() + static_cast<std::ptrdiff_t>(d > empty ? d - empty : 0);
+    const auto hi = net_driver_.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(net_driver_.size(), std::size_t{d} + 1));
+    return static_cast<std::size_t>(std::lower_bound(lo, hi, d) - net_driver_.begin());
+  }
+
+  struct PinRef {
+    u32 cell;  // kNone: port `slot` (ports are numbered inputs, then outputs)
+    u32 slot;
+    bool out;  // drives its net
+  };
+  PinRef driver_pin(u32 d) const {
+    if (d < nc_) return {d, 0, true};
+    if (const u32 q = d - nc_; q < macros_.size() * kData) return {nc_ + q / kData, q % kData, true};
+    return {kNone, d - port_driver(0), true};
+  }
+  PinRef sink_pin(u64 s) const {
+    if (s < u64{4} * nc_) return {static_cast<u32>(s / 4), static_cast<u32>(s % 4), false};
+    if (const u64 q = s - u64{4} * nc_; q < macros_.size() * kMacroIn)
+      return {nc_ + static_cast<u32>(q / kMacroIn), static_cast<u32>(q % kMacroIn), false};
+    return {kNone, n_in_ + static_cast<u32>(s - port_sink(0)), false};
+  }
+  /// A column with one T per pin: get(net, PinRef).
+  template <class T, class Get>
+  detail::OutSection pin_col(std::string tag, std::uint8_t filter, Get get) const {
+    auto s = detail::out_col<T>(std::move(tag), static_cast<std::size_t>(st_.pins), filter, [](std::size_t) { return T{}; });
+    s.fill = [this, get](std::size_t lo, std::size_t hi, std::uint8_t* dst) {
+      std::size_t a = 0, b = net_driver_.size();  // last net starting at or before pin lo
+      while (b - a > 1) {
+        const std::size_t m = (a + b) / 2;
+        (net_first_pin(m) <= lo ? a : b) = m;
+      }
+      for (std::size_t n = a, p = net_first_pin(a); p < hi; ++n) {
+        const u32 d = net_driver_[n];
+        const std::size_t size = first_[d + 1] - first_[d] + 1;
+        for (std::size_t k = p < lo ? lo - p : 0; k < size && p + k < hi; ++k) {
+          const T v = get(n, k == 0 ? driver_pin(d) : sink_pin(sinks_[first_[d] + k - 1]));
+          std::memcpy(dst + (p + k - lo) * sizeof(T), &v, sizeof(T));
+        }
+        p += size;
+      }
+    };
+    return s;
+  }
+
+  void write_hdb(const std::string& dir) {
+    std::vector<Kind> kinds;
+    const Design sample = read_sample(dir, kinds);
+
+    const auto nn = static_cast<std::size_t>(st_.nets), nall = static_cast<std::size_t>(o_.instances);
+    net_driver_.clear();
+    net_driver_.reserve(nn);
+    for (u64 d = 0; d < num_drivers(); ++d)
+      if (first_[d] != first_[d + 1]) net_driver_.push_back(static_cast<u32>(d));
+    if (static_cast<u64>(st_.pins) > static_cast<u64>(INT32_MAX)) throw std::invalid_argument("too many pins for a .hdb");
+    std::vector<u32> pin_of_sink(n_sinks_, kNone);
+    par::parallel_for(0, nn, 16384, [&](std::size_t lo, std::size_t hi) {
+      for (std::size_t n = lo; n < hi; ++n)
+        for (u32 k = first_[net_driver_[n]], e = first_[net_driver_[n] + 1], p = net_first_pin(n) + 1; k < e; ++k, ++p)
+          pin_of_sink[sinks_[k]] = p;
+    });
+
+    // Port pins, in pin order; their names follow the library's pin names.
+    std::vector<std::pair<Id, u32>> ports;  // pin, port
+    for (u32 p = 0; p < n_in_; ++p)
+      if (const u32 d = port_driver(p); first_[d] != first_[d + 1]) ports.emplace_back(static_cast<Id>(net_first_pin(net_of(d))), p);
+    for (u32 p = 0; p < n_out_; ++p) ports.emplace_back(static_cast<Id>(pin_of_sink[port_sink(p)]), n_in_ + p);
+    if (ports.size() != n_in_ + n_out_) throw std::runtime_error("unconnected port");
+    std::sort(ports.begin(), ports.end());
+    NameTable pin_names = sample.pin_names();
+    std::vector<Id> port_name(ports.size()), io_pins;
+    for (const auto& [pin, port] : ports) {
+      std::string name;
+      if (port < n_in_) put_in_port(name, port);
+      else name = "out" + std::to_string(port - n_in_);
+      port_name[port] = pin_names.intern(name);
+      io_pins.push_back(pin);
+    }
+
+    auto text = [](std::vector<char>& out, const std::string& s) { out.insert(out.end(), s.begin(), s.end()); };
+    const Lists<char> cell_names(nall, [&](std::size_t i, std::vector<char>& out) {
+      text(out, i < nc_ ? "u" + std::to_string(i) : "ram" + std::to_string(i - nc_));
+    });
+    const Lists<char> net_names(nn, [&](std::size_t n, std::vector<char>& out) {
+      std::string s;
+      put_driver_net(s, net_driver_[n]);
+      text(out, s);
+    });
+    const Lists<Id> cell_pins(nall, [&](std::size_t i, std::vector<Id>& out) {
+      const std::size_t at = out.size();
+      const bool ram = i >= nc_;
+      const u64 s0 = ram ? macro_sink(i - nc_, 0) : u64{4} * i;
+      for (u64 s = s0; s < s0 + (ram ? kMacroIn : 4); ++s)
+        if (pin_of_sink[s] != kNone) out.push_back(static_cast<Id>(pin_of_sink[s]));
+      const u32 d0 = ram ? macro_driver(i - nc_, 0) : static_cast<u32>(i);
+      for (u32 d = d0; d < d0 + (ram ? kData : 1); ++d)
+        if (first_[d] != first_[d + 1]) out.push_back(static_cast<Id>(net_first_pin(net_of(d))));
+      std::sort(out.begin() + static_cast<std::ptrdiff_t>(at), out.end());
+    });
+
+    // Placement columns: one value per cell, computed row by row.
+    auto place_col = [&](bool want_y) {
+      return [this, want_y](std::size_t lo, std::size_t hi, std::uint8_t* dst) {
+        auto put = [&](std::size_t c, Dbu v) { std::memcpy(dst + (c - lo) * sizeof(v), &v, sizeof(v)); };
+        std::vector<Dbu> x;
+        std::size_t c = lo;
+        while (c < hi && c < nc_) {
+          const int b = block_of(static_cast<u32>(c)), r = row_of(static_cast<u32>(c), b);
+          const u64 base = row_base(b, r);
+          const Dbu y = place_row(b, r, x);
+          for (; c < hi && c < base + x.size(); ++c) put(c, want_y ? y : x[c - base]);
+        }
+        for (; c < hi; ++c) put(c, want_y ? macros_[c - nc_].at.y : macros_[c - nc_].at.x);
+      };
+    };
+
+    SaveOptions so;
+    std::vector<detail::OutSection> secs = detail::design_sections(sample, so);
+    auto replace = [&](detail::OutSection s) {
+      const auto it = std::find_if(secs.begin(), secs.end(), [&](const auto& t) { return t.tag == s.tag; });
+      if (it == secs.end() || it->elem != s.elem) throw std::logic_error("no such .hdb section: " + s.tag);
+      s.filter = it->filter;  // the format's choice
+      *it = std::move(s);
+    };
+    using detail::out_col;
+    const auto cell = [&](std::size_t c) -> const Kind& { return kinds[kind_of_cell(static_cast<u32>(c))]; };
+    const auto meta = detail::meta_section(sample, so, {nall, nn, static_cast<u64>(st_.pins)});
+    replace(out_col<std::uint8_t>("meta", meta.size(), 0, [&](std::size_t i) { return meta[i]; }));
+    for (const bool y : {false, true}) {
+      auto s = out_col<Dbu>(y ? "cell.y" : "cell.x", nall, 0, [](std::size_t) { return Dbu{}; });
+      s.fill = place_col(y);
+      replace(std::move(s));
+    }
+    replace(out_col<Dbu>("cell.w", nall, 0, [&](std::size_t c) { return cell(c).cell.width; }));
+    replace(out_col<Dbu>("cell.h", nall, 0, [&](std::size_t c) { return cell(c).cell.height; }));
+    replace(out_col<std::uint8_t>("cell.flags", nall, 0, [&](std::size_t c) { return detail::cell_flags(cell(c).cell); }));
+    replace(out_col<Id>("cell.master", nall, 0, [&](std::size_t c) { return cell(c).master; }));
+    replace(out_col<double>("net.weight", nn, 0, [](std::size_t) { return 1.0; }));
+    replace(out_col<std::uint8_t>("net.flags", nn, 0, [](std::size_t) { return std::uint8_t{0}; }));
+    const auto lib_pin = [&](PinRef p) -> const typename Kind::P& {
+      const Kind& k = cell(p.cell);
+      return (p.out ? k.out : k.in)[p.slot];
+    };
+    const auto offset = [&](PinRef p) {
+      return p.cell != kNone ? lib_pin(p).offset : p.slot < n_in_ ? in_port_at(p.slot) : out_port_at(p.slot - n_in_);
+    };
+    replace(pin_col<Id>("pin.cell", 0, [](std::size_t, PinRef p) { return p.cell == kNone ? kInvalidId : static_cast<Id>(p.cell); }));
+    replace(pin_col<Id>("pin.net", 0, [](std::size_t n, PinRef) { return static_cast<Id>(n); }));
+    replace(pin_col<Dbu>("pin.dx", 0, [&](std::size_t, PinRef p) { return offset(p).x; }));
+    replace(pin_col<Dbu>("pin.dy", 0, [&](std::size_t, PinRef p) { return offset(p).y; }));
+    replace(pin_col<std::uint8_t>("pin.dir", 0, [](std::size_t, PinRef p) {
+      return static_cast<std::uint8_t>(p.out ? PinDir::Output : PinDir::Input);
+    }));
+    replace(pin_col<Id>("pin.name", 0, [&](std::size_t, PinRef p) { return p.cell == kNone ? port_name[p.slot] : lib_pin(p).name; }));
+    replace(out_col<u32>("net_pins.sizes", nn, 0, [&](std::size_t n) {
+      return first_[net_driver_[n] + 1] - first_[net_driver_[n]] + 1;
+    }));
+    replace(out_col<Id>("net_pins.data", static_cast<std::size_t>(st_.pins), 0, [](std::size_t p) { return static_cast<Id>(p); }));
+    replace(out_col<u32>("cell_pins.sizes", nall, 0, [&](std::size_t c) {
+      thread_local std::vector<Id> buf;
+      buf.clear();
+      cell_pins.put(c, buf);
+      return static_cast<u32>(buf.size());
+    }));
+    auto lists = [&](const std::string& tag, const auto& l, auto zero) {
+      using T = decltype(zero);
+      auto s = out_col<T>(tag, l.start.back(), 0, [](std::size_t) { return T{}; });
+      s.fill = [&l](std::size_t lo, std::size_t hi, std::uint8_t* dst) { l.items(lo, hi, dst); };
+      replace(std::move(s));
+    };
+    auto offsets = [&](const std::string& tag, const auto& l) {
+      auto s = out_col<std::size_t>(tag, l.n + 1, 0, [](std::size_t) { return std::size_t{}; });
+      s.fill = [&l](std::size_t lo, std::size_t hi, std::uint8_t* dst) { l.offsets(lo, hi, dst); };
+      replace(std::move(s));
+    };
+    lists("cell_pins.data", cell_pins, Id{});
+    lists("names.cell.chars", cell_names, char{});
+    offsets("names.cell.offsets", cell_names);
+    lists("names.net.chars", net_names, char{});
+    offsets("names.net.offsets", net_names);
+    replace(out_col<Id>("io_pins", io_pins.size(), 0, [&](std::size_t i) { return io_pins[i]; }));
+    replace(out_col<char>("names.pin.chars", pin_names.chars().size(), 0, [&](std::size_t i) { return pin_names.chars()[i]; }));
+    replace(out_col<std::size_t>("names.pin.offsets", pin_names.offsets().size(), 0, [&](std::size_t i) { return pin_names.offsets()[i]; }));
+    st_.hdb_bytes = detail::write_sections(secs, dir + "/design.hdb", so).file_bytes;
+  }
+
   BigDesignOptions o_;
   BigDesignStats st_;
   // Floorplan.
@@ -863,6 +1204,7 @@ class Generator {
   u64 n_sinks_ = 0;
   std::vector<u32> driver_;                        // per sink id
   std::vector<u32> first_, sinks_;                 // sinks of each driver
+  std::vector<u32> net_driver_;                    // per net (.hdb only)
 };
 
 }  // namespace

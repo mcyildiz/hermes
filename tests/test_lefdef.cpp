@@ -362,15 +362,51 @@ std::string slurp(const std::string& path) {
   return {std::istreambuf_iterator<char>(in), {}};
 }
 
+/// Same objects under the same ids, same names, same floorplan.
+bool same_design(const Design& a, const Design& b) {
+  bool ok = a.name() == b.name() && a.die() == b.die() && a.row_height() == b.row_height() &&
+            a.dbu_per_micron() == b.dbu_per_micron() && a.num_cells() == b.num_cells() && a.num_nets() == b.num_nets() &&
+            a.num_pins() == b.num_pins() && std::ranges::equal(a.io_pins(), b.io_pins()) &&
+            std::ranges::equal(a.cell_master_ids(), b.cell_master_ids()) &&
+            std::ranges::equal(a.pin_name_ids(), b.pin_name_ids()) && a.rows().size() == b.rows().size() &&
+            a.tracks().size() == b.tracks().size() && a.routing_layers().size() == b.routing_layers().size();
+  if (!ok) return false;
+  for (const auto& [x, y] : {std::pair{&a.cell_names(), &b.cell_names()}, std::pair{&a.net_names(), &b.net_names()},
+                             std::pair{&a.pin_names(), &b.pin_names()}, std::pair{&a.master_names(), &b.master_names()},
+                             std::pair{&a.site_names(), &b.site_names()}})
+    ok &= std::ranges::equal(x->chars(), y->chars()) && std::ranges::equal(x->offsets(), y->offsets());
+  for (Id c = 0; c < static_cast<Id>(a.num_cells()); ++c) {
+    const Cell &x = a.cell(c), &y = b.cell(c);
+    ok &= x.bbox() == y.bbox() && x.orient == y.orient && x.is_macro == y.is_macro && x.fixed == y.fixed &&
+          x.placed == y.placed && x.removed == y.removed && std::ranges::equal(a.cell_pins(c), b.cell_pins(c));
+  }
+  for (Id n = 0; n < static_cast<Id>(a.num_nets()); ++n)
+    ok &= a.net(n).weight == b.net(n).weight && a.net(n).rule == b.net(n).rule && std::ranges::equal(a.net_pins(n), b.net_pins(n));
+  for (Id p = 0; p < static_cast<Id>(a.num_pins()); ++p) {
+    const Pin &x = a.pin(p), &y = b.pin(p);
+    ok &= x.cell == y.cell && x.net == y.net && x.offset == y.offset && x.dir == y.dir;
+  }
+  for (std::size_t r = 0; r < a.rows().size(); ++r)
+    ok &= a.rows()[r].origin == b.rows()[r].origin && a.rows()[r].num_sites == b.rows()[r].num_sites &&
+          a.rows()[r].orient == b.rows()[r].orient && a.rows()[r].site == b.rows()[r].site;
+  for (std::size_t t = 0; t < a.tracks().size(); ++t)
+    ok &= a.tracks()[t].layer == b.tracks()[t].layer && a.tracks()[t].count == b.tracks()[t].count;
+  return ok;
+}
+
 void test_big_design() {
   const auto dir = std::filesystem::temp_directory_path() / "hermes_big_design_test";
   for (const std::int64_t n : {std::int64_t{1000}, std::int64_t{7000}, std::int64_t{230000}}) {
     BigDesignOptions o;
     o.instances = n;
+    o.hdb = true;
     const BigDesignStats st = write_big_design((dir / "a").string(), o);
     DefReadReport rep;
     const Design d = read_lef_def({(dir / "a/design.lef").string()}, (dir / "a/design.def").string(), &rep);
     CHECK(rep.num_warnings == 0);
+    // The .hdb, written without a Design, is the same design.
+    CHECK(same_design(d, load_design((dir / "a/design.hdb").string())));
+    CHECK(!std::filesystem::exists(dir / "a/design.sample.def"));
     CHECK(static_cast<std::int64_t>(d.num_cells()) == n);
     CHECK(static_cast<std::int64_t>(d.num_nets()) == st.nets);
     CHECK(static_cast<std::int64_t>(d.num_pins()) == st.pins);

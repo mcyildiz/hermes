@@ -26,6 +26,8 @@ struct BigDesignOptions {
   std::uint64_t seed = 1;
   double utilization = 0.70;           ///< Std-cell area / row area outside macro columns.
   bool macros = true;
+  bool def = true;                     ///< Write design.def.
+  bool hdb = false;                    ///< Write design.hdb: what reading the LEF/DEF pair and saving it gives.
   std::string name;                    ///< DEF DESIGN name ("" = big<instances>).
 };
 
@@ -36,11 +38,11 @@ struct BigDesignStats {
   std::int64_t rows = 0;
   double die_w_um = 0, die_h_um = 0;
   double utilization = 0;              ///< Std-cell area / (die - macro area).
-  std::uint64_t lef_bytes = 0, def_bytes = 0;
+  std::uint64_t lef_bytes = 0, def_bytes = 0, hdb_bytes = 0;
 };
 
-/// Writes <dir>/design.lef, <dir>/design.def and a hermes.inputs manifest
-/// (the directory is created). Throws std::invalid_argument for bad options,
+/// Writes <dir>/design.lef, <dir>/design.def (and design.hdb) and a
+/// hermes.inputs manifest for the LEF/DEF pair (the directory is created). Throws std::invalid_argument for bad options,
 /// std::runtime_error on I/O errors.
 BigDesignStats write_big_design(const std::string& dir, const BigDesignOptions& o);
 

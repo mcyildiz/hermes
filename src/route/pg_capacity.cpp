@@ -161,12 +161,23 @@ std::vector<float> pg_blocked_share(const Design& d, const PgNetwork& pg, const 
       x.pg |= y.pg;
     }
   };
-  // Adds n tracks blocked over [a0, a1].
-  const auto add = [&](Dbu a0, Dbu a1, double n) {
-    for (int i = static_cast<int>(std::min<Dbu>(a0 / cell_w, len - 1)); i < len; ++i) {
-      const Dbu lo = i * cell_w, hi = i == len - 1 ? along_hi - along_lo : lo + cell_w;
-      if (lo >= a1) break;
-      lost[static_cast<std::size_t>(i)] += n * static_cast<double>(std::min(a1, hi) - std::max(a0, lo)) / static_cast<double>(hi - lo);
+  // Halves of the GCells along a lane: half h is [half_at(h), half_at(h + 1)).
+  const Dbu region_len = along_hi - along_lo;
+  const auto half_at = [&](int h) {
+    if (h >= 2 * len) return region_len;
+    const Dbu lo = (h / 2) * cell_w, hi = h / 2 == len - 1 ? region_len : lo + cell_w;
+    return h % 2 ? lo + (hi - lo) / 2 : lo;
+  };
+  const auto half_of = [&](Dbu a) {
+    const int c = static_cast<int>(std::min<Dbu>(a / cell_w, len - 1));
+    return 2 * c + (a >= half_at(2 * c + 1));
+  };
+  // Part of each half under blockages, for the tracks at hand.
+  std::vector<double> covered(static_cast<std::size_t>(2 * len));
+  const auto cover = [&](Dbu a0, Dbu a1) {
+    for (int h = half_of(a0); h < 2 * len && half_at(h) < a1; ++h) {
+      const Dbu lo = half_at(h), hi = half_at(h + 1);
+      covered[static_cast<std::size_t>(h)] += static_cast<double>(std::min(a1, hi) - std::max(a0, lo)) / static_cast<double>(hi - lo);
     }
   };
 
@@ -220,26 +231,37 @@ std::vector<float> pg_blocked_share(const Design& d, const PgNetwork& pg, const 
         if (b.c0 <= c0 && b.c1 >= c1) now.push_back({b.a0, b.a1, false});
       const auto by_start = [](const Span& x, const Span& y) { return x.a0 < y.a0; };
       if (now.size() > np) {
-        // The blockages' own share is already taken from the capacity.
+        // What blockages cover is already taken from the capacity.
         std::sort(now.begin() + static_cast<std::ptrdiff_t>(np), now.end(), by_start);
-        Dbu at = -1;
+        std::fill(covered.begin(), covered.end(), 0.0);
+        Dbu at = 0;
         for (std::size_t i = np; i < now.size(); ++i) {
           const Dbu from = std::max(at, now[i].a0);
-          if (now[i].a1 > from) add(from, now[i].a1, -n);
+          if (now[i].a1 > from) cover(from, now[i].a1);
           at = std::max(at, now[i].a1);
         }
       }
       if (active.size() > 1 || now.size() > np) std::sort(now.begin(), now.end(), by_start);
-      Span cur = now.front();
-      for (std::size_t i = 1; i < now.size(); ++i) {
-        if (closes(cur, now[i])) {
-          join(cur, now[i]);
-        } else {
-          add(cur.a0, cur.a1, n);
-          cur = now[i];
+      // PG metal or a closed gap in [a0, a1): no wire passes, so these tracks
+      // lose the halves it is in. Called with a0 ascending.
+      int done = 0;
+      const auto cut = [&](Dbu a0, Dbu a1) {
+        for (int h = std::max(done, half_of(a0)); h < 2 * len && half_at(h) < a1; ++h) {
+          const double open = now.size() > np ? std::max(0.0, 1.0 - covered[static_cast<std::size_t>(h)]) : 1.0;
+          lost[static_cast<std::size_t>(h / 2)] += 0.5 * n * open;
+          done = h + 1;
         }
+      };
+      Span cur = now.front();
+      if (cur.pg) cut(cur.a0, cur.a1);
+      for (std::size_t i = 1; i < now.size(); ++i) {
+        const Span& s = now[i];
+        const bool closed = closes(cur, s);
+        if (closed && s.a0 > cur.a1) cut(cur.a1, s.a0);
+        if (s.pg) cut(s.a0, s.a1);
+        if (closed) join(cur, s);
+        else cur = s;
       }
-      add(cur.a0, cur.a1, n);
     }
     const double total = tracks.count(lo, hi, by_length);
     for (int i = 0; i < len; ++i)

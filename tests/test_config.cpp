@@ -111,6 +111,15 @@ void test_file() {
   CHECK(c.origin("gr.user.max_iterations") == "t.cfg:12");
   CHECK(c.changed().size() == 8);
 
+  // Power/ground: percent in the file, shares in the struct.
+  Config pg;
+  pg.read_text("[db.model.user]\npg_mar_factor = 1.5\npg_reserve = [0, 25]\n", "t.cfg");
+  CHECK(pg.of<GlobalRouterOptions>().pg_mar_factor == 1.5);
+  CHECK((pg.of<GlobalRouterOptions>().pg_reserve == std::vector<double>{0, 0.25}));
+  CHECK(pg.get("db.model.user.pg_reserve") == "[0, 25]");
+  CHECK(has(file_error("db.model.user.pg_reserve = [10, 120]"), "120 is out of range"));
+  CHECK(has(file_error("db.model.user.pg_mar_factor = -1"), "out of range"));
+
   // What it writes reads back the same.
   Config d;
   d.read_text(c.to_file(true, true), "again");

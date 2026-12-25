@@ -7,14 +7,14 @@
 //        NONDEFAULTRULE (layer widths and spacings), the cell edge spacing
 //        properties (LEF58_CELLEDGESPACINGTABLE, LEF58_EDGETYPE for left and
 //        right edges), SITE (size), MACRO (class, size, origin, pin direction/use and
-//        pin shapes). Other technology sections (VIA, VIARULE, SPACING, ...)
-//        and OBS are skipped.
+//        pin shapes), VIA (metal shapes). Other technology sections (VIARULE,
+//        SPACING, ...) and OBS are skipped.
 //   DEF: DESIGN, UNITS, DIEAREA, ROW, TRACKS, NONDEFAULTRULES (layer widths and
 //        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
-//        NONDEFAULTRULE). Routing-related
-//        and other sections (GCELLGRID, VIAS, SPECIALNETS, BLOCKAGES,
-//        REGIONS, GROUPS, ...) are skipped. Routed wiring inside NETS is
-//        skipped too.
+//        NONDEFAULTRULE), VIAS and SPECIALNETS (power/ground wires, vias,
+//        rectangles and polygons: Design::pg()). Other sections (GCELLGRID,
+//        BLOCKAGES, REGIONS, GROUPS, ...) are skipped, and so is routed
+//        wiring inside NETS.
 //
 // Conventions in the resulting Design:
 //   * All geometry is in DEF database units (DEF `UNITS DISTANCE MICRONS`).
@@ -98,6 +98,14 @@ struct LefLayer {
   /// unconditional SPACING and the SPACINGTABLE entry for the default width at
   /// zero run length; without either the first conditional SPACING. 0 = none.
   double spacing = 0.0;
+  /// SPACINGTABLE PARALLELRUNLENGTH in full (else empty): spacing of shapes
+  /// wider than widths[i] with a run longer than lengths[j], by rows.
+  std::vector<double> table_widths, table_lengths, table_spacing;
+  /// SPACING ... ENDOFLINE that applies to a default-width wire: the largest
+  /// one without further conditions, else the largest with PARALLELEDGE.
+  /// Also read from LEF58_SPACING. 0 = none.
+  double eol_spacing = 0.0;
+  double min_area = 0.0;    ///< AREA, um^2 (0 = not given).
   double offset = -1.0;     ///< OFFSET in the preferred direction (< 0 = not given).
   double res_sq = -1.0;     ///< RESISTANCE RPERSQ, ohm/square (< 0 = not given).
   double cap_area = -1.0;   ///< CAPACITANCE CPERSQDIST, pF/um^2 (< 0 = not given).
@@ -123,6 +131,18 @@ struct LefRule {
   std::vector<Layer> layers;
 };
 
+/// A via type (LEF VIA, DEF VIAS): its metal rectangles around the origin, cut
+/// array and enclosure included. Cut shapes are kept too, under their cut
+/// layer's name. Microns in a LefLibrary, DBU while reading a DEF.
+struct LefVia {
+  struct Shape {
+    std::string layer;
+    double xlo = 0, ylo = 0, xhi = 0, yhi = 0;
+  };
+  std::string name;
+  std::vector<Shape> shapes;
+};
+
 /// Cell library accumulated from one or more LEF files (e.g. tech.lef then
 /// cells.lef). Later definitions of the same name replace earlier ones.
 class LefLibrary {
@@ -135,6 +155,8 @@ class LefLibrary {
   /// Non-default rules in LEF order; a later one of the same name replaces.
   std::vector<LefRule> rules;
   void add_rule(LefRule r);
+  /// Vias in LEF order; a later one of the same name replaces.
+  StringMap<LefVia> vias;
   /// Cell edge spacing table (the last one read).
   std::vector<LefEdgeSpacing> edge_spacings;
 
@@ -173,6 +195,8 @@ struct DefReadReport {
   std::size_t num_ndr_nets = 0;      ///< Nets with a non-default routing rule.
   std::size_t num_pins = 0;          ///< Pins created in the Design.
   std::size_t num_rows = 0;
+  std::size_t num_pg_wires = 0;      ///< Rails, straps, ... of SPECIALNETS (rectangles).
+  std::size_t num_pg_vias = 0;
   Dbu site_width = 0;                ///< Width of the majority row site.
   std::vector<std::string> warnings; ///< Capped at max_warnings.
   std::size_t num_warnings = 0;      ///< Total, including ones not stored.

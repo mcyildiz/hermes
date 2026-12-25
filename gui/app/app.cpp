@@ -616,8 +616,8 @@ std::string App::stats() const {
                      scene_->num_std, scene_->num_macros, scene_->tiles_x, scene_->tiles_y, scene_->build_ms,
                      scene_->density_ms);
   if (detail_)
-    s += std::format("detail: {} pins, {} nets, {} wires ({} NDR width), {} vias in {:.1f} ms{}\n", detail_->pins.size(),
-                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->vias.size(), detail_->build_ms,
+    s += std::format("detail: {} pins, {} nets, {} wires ({} NDR width), {} vias, {} PG shapes in {:.1f} ms{}\n", detail_->pins.size(),
+                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->vias.size(), detail_->pg.size(), detail_->build_ms,
                      detail_->truncated ? " (truncated)" : "");
   s += std::format("view: {:.4g} um/px, mode {}, {} cells in view\n", view_.world_per_px() / std::max(1e-12, dbu_per_um() > 0 ? dbu_per_um() : 1.0),
                    density_mode_ ? "density" : detail_wanted_ ? "cells+detail" : "cells", fstats.visible_cells);
@@ -774,6 +774,7 @@ void App::upload_detail() {
   renderer_->upload(BufferId::Pins, detail_->pins);
   renderer_->upload(BufferId::Wires, detail_->wires);
   renderer_->upload(BufferId::Vias, detail_->vias);
+  renderer_->upload(BufferId::Pg, detail_->pg);
 }
 
 void App::request_detail_if_needed() {
@@ -787,13 +788,15 @@ void App::request_detail_if_needed() {
   const auto routes = session.routes();
   const bool wires = routes && layers.wires_on() && layers.any_metal_visible();
   const bool vias = routes && layers.wires_on() && layers.visible(LayerSet::kVias);
-  if (!pins && !wires && !vias) return;
+  const auto tech = session.tech();
+  const auto pg = tech && layers.visible(LayerSet::kPg) && layers.any_metal_visible() ? tech->pg : nullptr;
+  if (!pins && !wires && !vias && !pg) return;
   detail_wanted_ = true;
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
   const Rect vis{static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
                  static_cast<Dbu>(view_.cy + hh)};
-  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) |
-                            (wires ? static_cast<std::uint64_t>(layers.visible_mask()) << 8 : 0);
+  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) | (pg ? 16 : 0) |
+                            (wires || pg ? static_cast<std::uint64_t>(layers.visible_mask()) << 8 : 0);
   const auto want_routes = wires || vias ? routes : nullptr;
   auto covers = [&](const Rect& w) {
     return w.xlo <= vis.xlo && w.ylo <= vis.ylo && w.xhi >= vis.xhi && w.yhi >= vis.yhi;
@@ -814,6 +817,7 @@ void App::request_detail_if_needed() {
   o.only_ndr = ndr_only;
   o.layer_mask = layers.visible_mask();
   o.routes = want_routes;
+  o.pg = pg;
   pending_detail_ = o;
   pending_detail_version_ = scene_->version;
   detail_pending_ = true;
@@ -1089,6 +1093,18 @@ void App::render() {
       r.draw_image(ImageId::Heatmap, is);
     };
     if (!overflow_on()) draw_heatmap();
+    // Power/ground metal of the visible routing layers, hatched, under
+    // everything else that is on them.
+    if (detail_wanted_ && detail_ && layers.visible(LayerSet::kPg) && !detail_->pg.empty()) {
+      DrawStyle s = st;
+      s.fill_alpha = 0.5f;
+      s.alpha = overflow_on() ? 0.25f : 0.7f;
+      s.min_px = 1.0f;
+      const auto& pb = detail_->pg_begin;
+      for (std::size_t l = 0; l + 1 < pb.size(); ++l)
+        if (pb[l + 1] > pb[l] && layers.visible(static_cast<int>(l)))
+          r.draw_rects(BufferId::Pg, pb[l], pb[l + 1] - pb[l], s);
+    }
     // Tracks of the visible routing layers, under the wires. Only those in
     // view are built, and none closer than a few pixels: at most a few
     // hundred lines per layer, cheap enough for every frame.

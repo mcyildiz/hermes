@@ -265,6 +265,69 @@ PinUse parse_use(std::string_view s) {
 // LEF
 // ---------------------------------------------------------------------------
 
+/// Adds the bounding box of the points x0 y0 x1 y1 ... to a via.
+void add_via_shape(LefVia& v, const std::string& layer, const std::vector<double>& c, const Lexer& lx) {
+  if (c.size() < 4 || c.size() % 2) lx.fail("bad shape in via '" + v.name + "'");
+  LefVia::Shape s{layer, c[0], c[1], c[0], c[1]};
+  for (std::size_t i = 2; i < c.size(); i += 2) {
+    s.xlo = std::min(s.xlo, c[i]);
+    s.ylo = std::min(s.ylo, c[i + 1]);
+    s.xhi = std::max(s.xhi, c[i]);
+    s.yhi = std::max(s.yhi, c[i + 1]);
+  }
+  v.shapes.push_back(std::move(s));
+}
+
+/// A via given by the parameters of a VIARULE GENERATE (LEF VIA and DEF VIAS
+/// share the keywords): ROWCOL cuts, centered on the origin, and metal that
+/// encloses the cut array.
+struct GeneratedVia {
+  std::string bottom, cut, top;
+  double cut_size[2] = {0, 0}, cut_spacing[2] = {0, 0};
+  double enclosure[4] = {0, 0, 0, 0}, offset[4] = {0, 0, 0, 0};  // bottom x y, top x y
+  double origin[2] = {0, 0};
+  double rowcol[2] = {1, 1};
+
+  /// Reads the values of keyword `t`; false if it is not one of these.
+  bool option(Lexer& lx, std::string_view t) {
+    const auto read = [&](double* v, int n) {
+      for (int i = 0; i < n; ++i) v[i] = lx.number("via parameter");
+    };
+    if (t == "LAYERS") {
+      bottom = std::string(lx.expect_any("layer name"));
+      cut = std::string(lx.expect_any("layer name"));
+      top = std::string(lx.expect_any("layer name"));
+    } else if (t == "CUTSIZE") {
+      read(cut_size, 2);
+    } else if (t == "CUTSPACING") {
+      read(cut_spacing, 2);
+    } else if (t == "ENCLOSURE") {
+      read(enclosure, 4);
+    } else if (t == "ROWCOL") {
+      read(rowcol, 2);
+    } else if (t == "ORIGIN") {
+      read(origin, 2);
+    } else if (t == "OFFSET") {
+      read(offset, 4);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  void add_shapes(LefVia& v) const {
+    if (bottom.empty()) return;
+    const double hx = 0.5 * (rowcol[1] * cut_size[0] + (rowcol[1] - 1) * cut_spacing[0]);
+    const double hy = 0.5 * (rowcol[0] * cut_size[1] + (rowcol[0] - 1) * cut_spacing[1]);
+    const auto add = [&](const std::string& layer, const double* enc, const double* off) {
+      const double x = origin[0] + off[0], y = origin[1] + off[1];
+      v.shapes.push_back({layer, x - hx - enc[0], y - hy - enc[1], x + hx + enc[0], y + hy + enc[1]});
+    };
+    add(bottom, enclosure, offset);
+    add(top, enclosure + 2, offset + 2);
+  }
+};
+
 class LefParser {
  public:
   LefParser(std::string_view text, std::string_view source, LefLibrary& lib)
@@ -286,9 +349,11 @@ class LefParser {
         parse_layer();
       } else if (t == "NONDEFAULTRULE") {
         parse_rule();
-      } else if (t == "VIA" || t == "VIARULE") {
+      } else if (t == "VIA") {
+        parse_via();
+      } else if (t == "VIARULE") {
         const std::string name(lx_.expect_any("name"));
-        // A VIA/VIARULE header line may carry extra words (e.g. DEFAULT,
+        // A VIARULE header line may carry extra words (e.g. DEFAULT,
         // GENERATE); skip_block scans for `END <name>` regardless.
         lx_.skip_block(name);
       } else if (t == "PROPERTYDEFINITIONS") {
@@ -430,6 +495,26 @@ class LefParser {
     }
   }
 
+  struct EolRule {
+    double spacing, below;  // for wires narrower than `below`
+    bool parallel;          // only next to a parallel edge
+  };
+
+  // "SPACING s ENDOFLINE w ... ; ..." of a LEF58_SPACING property.
+  static void parse_eol_property(std::string_view value, std::vector<EolRule>& eol) {
+    const auto w = property_words(value);
+    const auto num = [](std::string_view s, double& v) {
+      const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+      return ec == std::errc() && p == s.data() + s.size();
+    };
+    for (std::size_t i = 0; i < w.size(); ++i) {
+      EolRule r{0, 0, false};
+      const bool ok = w[i] == "SPACING" && i + 3 < w.size() && w[i + 2] == "ENDOFLINE" && num(w[i + 1], r.spacing) && num(w[i + 3], r.below);
+      for (; i < w.size() && w[i] != ";"; ++i) r.parallel |= w[i] == "PARALLELEDGE";
+      if (ok) eol.push_back(r);
+    }
+  }
+
   // LAYER name ... END name. Keeps TYPE ROUTING layers (direction, pitch,
   // offset, width, spacing, RC); other layer types and statements are skipped.
   void parse_layer() {
@@ -439,6 +524,7 @@ class LefParser {
     double pitch[2] = {0.0, 0.0}, offset[2] = {-1.0, -1.0};  // x, y
     double plain = 0.0, conditional = 0.0;                   // SPACING
     std::vector<std::pair<double, double>> table;            // SPACINGTABLE: wider than, spacing
+    std::vector<EolRule> eol;
     auto finish = [&] {
       if (lx_.peek() != ";") lx_.skip_statement(); else lx_.next();
     };
@@ -470,9 +556,25 @@ class LefParser {
         const double v = lx_.number("spacing");
         double& s = lx_.peek() == ";" ? plain : conditional;  // e.g. ... ENDOFLINE, RANGE
         if (s == 0.0) s = v;
+        if (lx_.peek() == "ENDOFLINE") {
+          lx_.next();
+          const double below = lx_.number("end-of-line width");
+          bool parallel = false;
+          while (lx_.peek() != ";") parallel |= lx_.expect_any(";") == "PARALLELEDGE";
+          eol.push_back({v, below, parallel});
+        }
         finish();
+      } else if (t == "AREA") {
+        l.min_area = lx_.number("area");
+        finish();
+      } else if (t == "PROPERTY") {
+        for (std::string_view name = lx_.expect_any(";"); name != ";"; name = lx_.expect_any(";")) {
+          const std::string_view value = lx_.expect_any("property value");
+          if (value == ";") break;
+          if (name == "LEF58_SPACING") parse_eol_property(value, eol);
+        }
       } else if (t == "SPACINGTABLE") {
-        parse_spacing_table(table);
+        parse_spacing_table(table, l);
       } else if (t == "RESISTANCE" || t == "CAPACITANCE") {
         // Per-cut values of cut layers have no keyword.
         double& v = t == "RESISTANCE" ? l.res_sq : l.cap_area;
@@ -496,18 +598,30 @@ class LefParser {
       if (l.width > wider_than) from_table = spacing;
     l.spacing = std::max(plain, from_table);
     if (l.spacing == 0.0) l.spacing = conditional;
+    double eol_parallel = 0.0;
+    for (const EolRule& r : eol)
+      if (l.width < r.below) (r.parallel ? eol_parallel : l.eol_spacing) = std::max(r.parallel ? eol_parallel : l.eol_spacing, r.spacing);
+    if (l.eol_spacing == 0.0) l.eol_spacing = eol_parallel;
     lib_.add_routing_layer(std::move(l));
   }
 
   // SPACINGTABLE PARALLELRUNLENGTH ... or TWOWIDTHS ...: per WIDTH row its
   // first spacing (zero run length, or next to the narrowest wire). Other
   // kinds (INFLUENCE) are skipped.
-  void parse_spacing_table(std::vector<std::pair<double, double>>& rows) {
+  // PARALLELRUNLENGTH also fills the layer's full table.
+  void parse_spacing_table(std::vector<std::pair<double, double>>& rows, LefLayer& l) {
     const std::string_view kind = lx_.expect_any("SPACINGTABLE kind");
     if (kind == ";") return;
     if (kind != "PARALLELRUNLENGTH" && kind != "TWOWIDTHS") {
       lx_.skip_statement();
       return;
+    }
+    const bool prl = kind == "PARALLELRUNLENGTH";
+    if (prl) {
+      l.table_widths.clear();
+      l.table_lengths.clear();
+      l.table_spacing.clear();
+      while (lx_.peek() != "WIDTH" && lx_.peek() != ";") l.table_lengths.push_back(lx_.number("run length"));
     }
     for (std::string_view t = lx_.expect_any(";"); t != ";"; t = lx_.expect_any(";")) {
       if (t != "WIDTH") continue;
@@ -516,7 +630,12 @@ class LefParser {
         lx_.next();
         lx_.number("run length");
       }
-      rows.emplace_back(w, lx_.number("spacing"));
+      const double first = lx_.number("spacing");
+      rows.emplace_back(w, first);
+      if (!prl) continue;
+      l.table_widths.push_back(w);
+      l.table_spacing.push_back(first);
+      for (std::size_t k = 1; k < l.table_lengths.size(); ++k) l.table_spacing.push_back(lx_.number("spacing"));
     }
   }
 
@@ -558,6 +677,39 @@ class LefParser {
       }
     }
     lib_.add_rule(std::move(r));
+  }
+
+  // VIA name [DEFAULT | GENERATED ...] ... END name.
+  void parse_via() {
+    LefVia v;
+    v.name = std::string(lx_.expect_any("via name"));
+    GeneratedVia gen;
+    std::string layer;
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END");
+      if (t == "END") {
+        lx_.expect(v.name);
+        break;
+      }
+      if (t == "LAYER") {
+        layer = std::string(lx_.expect_any("layer name"));
+        lx_.skip_statement();
+      } else if (t == "RECT" || t == "POLYGON") {
+        if (lx_.peek() == "MASK") {
+          lx_.next();
+          lx_.next();
+        }
+        std::vector<double> c;
+        while (lx_.peek() != ";") c.push_back(lx_.number("coordinate"));
+        lx_.next();
+        add_via_shape(v, layer, c, lx_);
+      } else if (!gen.option(lx_, t) && t != ";" && t != "DEFAULT" && t != "GENERATED" && t != "TOPOFSTACKONLY") {
+        lx_.skip_statement();
+      }
+    }
+    gen.add_shapes(v);
+    std::string key = v.name;
+    lib_.vias.insert_or_assign(std::move(key), std::move(v));
   }
 
   void parse_site() {
@@ -775,7 +927,11 @@ class DefParser {
         parse_nets();
       } else if (t == "NONDEFAULTRULES") {
         parse_rules();
-      } else if (t == "VIAS" || t == "SPECIALNETS" || t == "BLOCKAGES" ||
+      } else if (t == "VIAS") {
+        parse_vias();
+      } else if (t == "SPECIALNETS") {
+        parse_special_nets();
+      } else if (t == "BLOCKAGES" ||
                  t == "REGIONS" || t == "GROUPS" || t == "FILLS" ||
                  t == "SCANCHAINS" || t == "PINPROPERTIES" ||
                  t == "PROPERTYDEFINITIONS" || t == "STYLES" || t == "SLOTS" ||
@@ -999,13 +1155,14 @@ class DefParser {
   /// parse_chunk(lexer, out) fills one Out per chunk. Leaves the lexer
   /// after `END <name>`. Outputs are in file order.
   template <class Out, class F>
-  std::vector<Out> parse_section(std::string_view name, F&& parse_chunk) {
+  std::vector<Out> parse_section(std::string_view name, F&& parse_chunk,
+                                 bool (*is_start)(std::string_view) = &starts_record) {
     const std::size_t b = lx_.offset(), line0 = lx_.cur_line();
     const std::size_t e = find_section_end(name, b);
     const std::string_view body = lx_.text().substr(b, e - b);
     const std::size_t parts = std::min<std::size_t>(body.size() / (1 << 18) + 1,
                                                     static_cast<std::size_t>(par::num_threads()) * 4);
-    const auto cuts = split_lines(body, parts, 1 << 18, &starts_record);
+    const auto cuts = split_lines(body, parts, 1 << 18, is_start);
     const std::size_t n = cuts.size() - 1;
     std::vector<std::size_t> nl(n + 1, 0);
     par::parallel_for_each(0, n, [&](std::size_t i) {
@@ -1259,6 +1416,346 @@ class DefParser {
         g.abut_ok = g.abut_ok && g.min > 0;
       }
     design_.set_cell_edge_rules(std::move(e));
+  }
+
+  // --- VIAS and SPECIALNETS: power/ground metal ----------------------------
+
+  // VIAS n ; - name + RECT layer pt pt | + POLYGON layer pt ... | + VIARULE ... ;
+  void parse_vias() {
+    section_count();
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END VIAS");
+      if (t == "END") {
+        lx_.expect("VIAS");
+        return;
+      }
+      if (t != "-") lx_.fail("expected '-' to start a via, got '" + std::string(t) + "'");
+      LefVia v;
+      v.name = std::string(lx_.expect_any("via name"));
+      GeneratedVia gen;
+      for (std::string_view u = lx_.expect_any(";"); u != ";"; u = lx_.expect_any(";")) {
+        if (u != "+") continue;
+        u = lx_.expect_any("via option");
+        if (u == "RECT" || u == "POLYGON") {
+          const std::string layer(lx_.expect_any("layer name"));
+          std::vector<double> c;
+          for (const Point p : shape_points(lx_)) {
+            c.push_back(static_cast<double>(p.x));
+            c.push_back(static_cast<double>(p.y));
+          }
+          add_via_shape(v, layer, c, lx_);
+        } else {
+          gen.option(lx_, u);
+        }
+      }
+      gen.add_shapes(v);
+      std::string key = v.name;
+      def_vias_.insert_or_assign(std::move(key), std::move(v));
+    }
+  }
+
+  /// "[+ MASK n] ( x y ) ( x y ) ..." up to the next word that is no point.
+  static std::vector<Point> shape_points(Lexer& lx) {
+    if (lx.peek() == "+") {
+      lx.next();
+      lx.expect("MASK");
+    } else if (lx.peek() == "MASK") {
+      lx.next();
+    }
+    if (lx.peek() != "(") lx.next();  // The mask number.
+    std::vector<Point> v;
+    while (lx.peek() == "(") v.push_back(def_point(lx, v.empty() ? Point{} : v.back()));
+    if (v.size() < 2) lx.fail("a shape needs at least two points");
+    return v;
+  }
+
+  struct PgChunk {
+    // Net index within the chunk; -1 = the last net of the chunk before.
+    std::vector<std::string_view> nets;
+    std::vector<PgNetwork::Use> uses;
+    PgNetwork::Use carried_use = PgNetwork::Use::Other;  // a USE met while the net was -1
+    std::vector<PgNetwork::Wire> wires;
+    std::vector<PgNetwork::Via> vias;       // def = index into pg_via_list_
+    std::vector<std::pair<std::uint32_t, Orient>> turned;  // vias not in orientation N
+    std::vector<std::string_view> bad_layers, bad_vias;
+    std::size_t diagonal = 0;
+  };
+
+  /// The chunks of SPECIALNETS also start at NEW: a design has few special
+  /// nets, but each may have millions of shapes.
+  static bool starts_special(std::string_view line) {
+    if (starts_record(line)) return true;
+    std::size_t s = 0;
+    while (s < line.size() && Tokens::is_space(line[s])) ++s;
+    return line.substr(s, 3) == "NEW" && s + 3 < line.size() && Tokens::is_space(line[s + 3]);
+  }
+
+  void parse_special_nets() {
+    require_units();
+    section_count();
+    PhaseTimer pt(lg_def, std::string(lx_.source()) + " SPECIALNETS");
+    // Everything the chunks look up: layers, and the DEF's and LEF's vias
+    // (a DEF via replaces a LEF via of the same name).
+    std::unordered_map<std::string_view, std::int32_t> layers, vias;
+    for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i)
+      layers.emplace(lib_.routing_layers[i].name, static_cast<std::int32_t>(i));
+    std::vector<PgNetwork::ViaDef> defs;
+    const auto add_defs = [&](const StringMap<LefVia>& from, double scale) {
+      for (const auto& [name, v] : from) {
+        if (!vias.emplace(name, static_cast<std::int32_t>(defs.size())).second) continue;
+        PgNetwork::ViaDef& d = defs.emplace_back();
+        d.name = name;
+        for (const LefVia::Shape& s : v.shapes) {
+          const auto l = layers.find(s.layer);
+          if (l == layers.end()) continue;  // A cut layer.
+          d.pads.push_back({l->second, {to_dbu(s.xlo * scale), to_dbu(s.ylo * scale), to_dbu(s.xhi * scale), to_dbu(s.yhi * scale)}});
+        }
+      }
+    };
+    add_defs(def_vias_, 1.0);
+    add_defs(lib_.vias, dbu_);
+    auto chunks = parse_section<PgChunk>("SPECIALNETS", [&](Lexer& lx, PgChunk& c) {
+      parse_special_chunk(lx, c, layers, vias, defs);
+    }, &starts_special);
+    pt.lap("parse");
+
+    // Nets get global numbers; a chunk that starts inside a net continues
+    // the last one before it.
+    PgNetwork& pg = pg_;
+    std::vector<std::int32_t> base(chunks.size()), carry(chunks.size());
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+      base[i] = static_cast<std::int32_t>(pg.nets.size());
+      carry[i] = base[i] - 1;
+      if (chunks[i].carried_use != PgNetwork::Use::Other && carry[i] >= 0)
+        pg.nets[static_cast<std::size_t>(carry[i])].use = chunks[i].carried_use;
+      for (std::size_t k = 0; k < chunks[i].nets.size(); ++k)
+        pg.nets.push_back({std::string(chunks[i].nets[k]), chunks[i].uses[k]});
+    }
+    // Rotated vias get types of their own, unused types go.
+    std::vector<std::int32_t> used(defs.size(), -1);
+    std::map<std::pair<std::int32_t, Orient>, std::int32_t> turned;
+    for (PgChunk& c : chunks) {
+      std::size_t t = 0;
+      for (std::uint32_t k = 0; k < c.vias.size(); ++k) {
+        PgNetwork::Via& v = c.vias[k];
+        if (t < c.turned.size() && c.turned[t].first == k) {
+          const Orient o = c.turned[t++].second;
+          const auto [it, fresh] = turned.try_emplace({v.def, o}, static_cast<std::int32_t>(pg.via_defs.size()));
+          if (fresh) {
+            PgNetwork::ViaDef d = defs[static_cast<std::size_t>(v.def)];
+            for (auto& p : d.pads) {
+              const Point a = orient_about_origin({p.box.xlo, p.box.ylo}, o), b = orient_about_origin({p.box.xhi, p.box.yhi}, o);
+              p.box = {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
+            }
+            pg.via_defs.push_back(std::move(d));
+          }
+          v.def = it->second;
+          continue;
+        }
+        std::int32_t& u = used[static_cast<std::size_t>(v.def)];
+        if (u < 0) {
+          u = static_cast<std::int32_t>(pg.via_defs.size());
+          pg.via_defs.push_back(defs[static_cast<std::size_t>(v.def)]);
+        }
+        v.def = u;
+      }
+    }
+    par::parallel_for_each(0, chunks.size(), [&](std::size_t i) {
+      for (auto& w : chunks[i].wires) w.net = w.net < 0 ? carry[i] : base[i] + w.net;
+      for (auto& v : chunks[i].vias) v.net = v.net < 0 ? carry[i] : base[i] + v.net;
+    });
+    append_parts(pg.wires, chunks.size(), [&](std::size_t i) -> auto& { return chunks[i].wires; });
+    append_parts(pg.vias, chunks.size(), [&](std::size_t i) -> auto& { return chunks[i].vias; });
+    pt.lap("concat");
+
+    std::map<std::string_view, std::size_t> bad_layers, bad_vias;
+    std::size_t diagonal = 0;
+    for (const PgChunk& c : chunks) {
+      for (auto n : c.bad_layers) ++bad_layers[n];
+      for (auto n : c.bad_vias) ++bad_vias[n];
+      diagonal += c.diagonal;
+    }
+    for (const auto& [n, k] : bad_layers)
+      HERMES_DEF_WARN("DEF-0010", "SPECIALNETS: " + std::to_string(k) + " shapes on '" + std::string(n) + "', which is no routing layer of the LEF, are skipped");
+    for (const auto& [n, k] : bad_vias)
+      HERMES_DEF_WARN("DEF-0011", "SPECIALNETS: " + std::to_string(k) + " vias of unknown type '" + std::string(n) + "' are skipped");
+    if (diagonal)
+      HERMES_DEF_WARN("DEF-0012", "SPECIALNETS: " + std::to_string(diagonal) + " diagonal segments are skipped");
+  }
+
+  /// Rectangles covering a polygon given by its corners: slabs between its
+  /// y coordinates. Only for polygons with horizontal and vertical edges;
+  /// others become their bounding box.
+  static void polygon_rects(const std::vector<Point>& p, std::vector<Rect>& out) {
+    const std::size_t n = p.size();
+    bool straight = n >= 4;
+    std::vector<Dbu> ys;
+    Rect bb{p[0].x, p[0].y, p[0].x, p[0].y};
+    for (std::size_t i = 0; i < n; ++i) {
+      const Point a = p[i], b = p[(i + 1) % n];
+      straight = straight && (a.x == b.x || a.y == b.y);
+      ys.push_back(a.y);
+      bb = {std::min(bb.xlo, a.x), std::min(bb.ylo, a.y), std::max(bb.xhi, a.x), std::max(bb.yhi, a.y)};
+    }
+    if (!straight) {
+      out.push_back(bb);
+      return;
+    }
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    std::vector<Dbu> xs;
+    for (std::size_t k = 0; k + 1 < ys.size(); ++k) {
+      xs.clear();
+      for (std::size_t i = 0; i < n; ++i) {
+        const Point a = p[i], b = p[(i + 1) % n];
+        if (a.x == b.x && std::min(a.y, b.y) <= ys[k] && std::max(a.y, b.y) >= ys[k + 1]) xs.push_back(a.x);
+      }
+      std::sort(xs.begin(), xs.end());
+      for (std::size_t i = 0; i + 1 < xs.size(); i += 2) out.push_back({xs[i], ys[k], xs[i + 1], ys[k + 1]});
+    }
+  }
+
+  static void parse_special_chunk(Lexer& lx, PgChunk& c, const std::unordered_map<std::string_view, std::int32_t>& layers,
+                                  const std::unordered_map<std::string_view, std::int32_t>& vias,
+                                  const std::vector<PgNetwork::ViaDef>& defs) {
+    std::int32_t net = -1;
+    const auto layer_of = [&](std::string_view name) {
+      const auto it = layers.find(name);
+      if (it != layers.end()) return it->second;
+      c.bad_layers.push_back(name);
+      return std::int32_t{-1};
+    };
+    const auto add_wire = [&](std::int32_t layer, const Rect& r) {
+      if (layer >= 0 && r.xhi > r.xlo && r.yhi > r.ylo) c.wires.push_back({r, net, layer});
+    };
+    const auto via_id = [&](std::string_view name) {
+      const auto it = vias.find(name);
+      if (it != vias.end()) return it->second;
+      c.bad_vias.push_back(name);
+      return std::int32_t{-1};
+    };
+    const auto add_via = [&](std::int32_t id, Point at, Orient o) {
+      if (id < 0) return;
+      if (o != Orient::N) c.turned.emplace_back(static_cast<std::uint32_t>(c.vias.size()), o);
+      c.vias.push_back({at, id, net});
+    };
+    const auto opt_orient = [&] {
+      Orient o = Orient::N;
+      if (parse_orient(lx.peek(), o)) lx.next();
+      return o;
+    };
+
+    // layer width [+ SHAPE s] [+ STYLE n] [+ MASK n] ( x y [ext] ) ...
+    const auto path = [&] {
+      std::int32_t layer = layer_of(lx.expect_any("layer name"));
+      const Dbu width = to_dbu(lx.number("wire width"));
+      Point at;
+      Dbu ext = 0;
+      bool have = false;
+      for (;;) {
+        const std::string_view t = lx.peek();
+        if (t == "+") {
+          // SHAPE, STYLE and MASK belong to the path if points follow.
+          if (have) return;
+          lx.next();
+          lx.expect_any("wire option");
+          lx.expect_any("option value");
+        } else if (t == "MASK") {
+          lx.next();
+          lx.expect_any("mask number");
+        } else if (t == "(") {
+          lx.next();
+          Point p = at;
+          if (lx.peek() == "*") lx.next(); else p.x = to_dbu(lx.number("x"));
+          if (lx.peek() == "*") lx.next(); else p.y = to_dbu(lx.number("y"));
+          Dbu e = 0;
+          while (lx.peek() != ")") e = to_dbu(lx.number("wire extension"));
+          lx.next();
+          if (have && width > 0 && !(p == at)) {
+            const Dbu lo = width / 2, hi = width - lo;
+            // The extension belongs to its own point's end of the segment.
+            if (p.y == at.y) {
+              const bool right = p.x > at.x;
+              add_wire(layer, {std::min(at.x, p.x) - (right ? ext : e), p.y - lo, std::max(at.x, p.x) + (right ? e : ext), p.y + hi});
+            } else if (p.x == at.x) {
+              const bool up = p.y > at.y;
+              add_wire(layer, {p.x - lo, std::min(at.y, p.y) - (up ? ext : e), p.x + hi, std::max(at.y, p.y) + (up ? e : ext)});
+            } else {
+              ++c.diagonal;
+            }
+          }
+          at = p;
+          ext = e;
+          have = true;
+        } else if (t == "NEW" || t == ";" || t == "-" || t.empty()) {
+          return;
+        } else {
+          // viaName [orient] [DO nx BY ny STEP sx sy]
+          const std::int32_t id = via_id(lx.next());
+          const Orient o = opt_orient();
+          if (lx.peek() == "DO") {
+            lx.next();
+            const auto nx = static_cast<long>(lx.number("DO count"));
+            lx.expect("BY");
+            const auto ny = static_cast<long>(lx.number("BY count"));
+            lx.expect("STEP");
+            const Dbu sx = to_dbu(lx.number("STEP x")), sy = to_dbu(lx.number("STEP y"));
+            if (nx < 0 || ny < 0 || nx > 1000000 || ny > 1000000 || nx * ny > 10000000) lx.fail("bad via array size");
+            for (long j = 0; j < ny; ++j)
+              for (long i = 0; i < nx; ++i) add_via(id, {at.x + i * sx, at.y + j * sy}, o);
+          } else {
+            add_via(id, at, o);
+          }
+          // The path goes on on the via's other layer.
+          if (id >= 0) {
+            const auto& pads = defs[static_cast<std::size_t>(id)].pads;
+            const auto other = std::find_if(pads.begin(), pads.end(), [&](const auto& p) { return p.layer != layer; });
+            const bool here = std::any_of(pads.begin(), pads.end(), [&](const auto& p) { return p.layer == layer; });
+            if (here && other != pads.end()) layer = other->layer;
+          }
+        }
+      }
+    };
+
+    std::vector<Rect> rects;
+    for (std::string_view t = lx.next(); !t.empty(); t = lx.next()) {
+      if (t == "-") {
+        c.nets.push_back(lx.expect_any("net name"));
+        c.uses.push_back(PgNetwork::Use::Other);
+        net = static_cast<std::int32_t>(c.nets.size()) - 1;
+      } else if (t == "NEW") {
+        path();
+      } else if (t == "+") {
+        const std::string_view kw = lx.expect_any("net option");
+        if (kw == "ROUTED" || kw == "FIXED" || kw == "COVER" || kw == "SHIELD") {
+          if (kw == "SHIELD") lx.expect_any("shielded net name");
+          if (lx.peek() != "+") path();  // Else + SHAPE, + RECT, + VIA ... follow.
+        } else if (kw == "RECT" || kw == "POLYGON") {
+          const std::int32_t layer = layer_of(lx.expect_any("layer name"));
+          const std::vector<Point> p = shape_points(lx);
+          if (kw == "RECT") {
+            add_wire(layer, {std::min(p[0].x, p[1].x), std::min(p[0].y, p[1].y), std::max(p[0].x, p[1].x), std::max(p[0].y, p[1].y)});
+          } else {
+            rects.clear();
+            polygon_rects(p, rects);
+            for (const Rect& r : rects) add_wire(layer, r);
+          }
+        } else if (kw == "VIA") {
+          const std::int32_t id = via_id(lx.expect_any("via name"));
+          const Orient o = opt_orient();
+          Point p;
+          while (lx.peek() == "(") {
+            p = def_point(lx, p);
+            add_via(id, p, o);
+          }
+        } else if (kw == "USE") {
+          const std::string_view u = lx.expect_any("use");
+          const auto use = u == "POWER" ? PgNetwork::Use::Power : u == "GROUND" ? PgNetwork::Use::Ground : PgNetwork::Use::Other;
+          (net < 0 ? c.carried_use : c.uses[static_cast<std::size_t>(net)]) = use;
+        }
+        // Other options: their values are skipped word by word.
+      }
+    }
   }
 
   struct NetChunk {
@@ -1719,7 +2216,7 @@ class DefParser {
         const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * dbu_)); };
         layers.push_back({l.name, l.horizontal ? LayerDir::Horizontal : LayerDir::Vertical, dbu(l.pitch),
                           dbu(l.width), dbu(l.spacing), l.offset < 0 ? Dbu{-1} : dbu(l.offset), l.res_sq,
-                          l.cap_area, l.cap_edge});
+                          l.cap_area, l.cap_edge, dbu(l.eol_spacing), l.min_area * dbu_ * dbu_});
       }
       std::vector<TrackGrid> tracks;
       for (const DefTracks& t : def_tracks_)
@@ -1730,6 +2227,26 @@ class DefParser {
           }
       if (!tracks.empty()) design_.set_tracks(std::move(tracks));
       design_.set_routing_layers(std::move(layers));
+      for (const LefLayer& l : lib_.routing_layers) {
+        PgNetwork::SpacingTable& t = pg_.spacing.emplace_back();
+        for (double v : l.table_widths) t.widths.push_back(um(v));
+        for (double v : l.table_lengths) t.lengths.push_back(um(v));
+        for (double v : l.table_spacing) t.spacing.push_back(um(v));
+      }
+      if (!pg_.empty()) {
+        std::string no_eol, no_area;
+        for (const LefLayer& l : lib_.routing_layers) {
+          if (l.eol_spacing <= 0.0) no_eol += ' ' + l.name;
+          if (l.min_area <= 0.0) no_area += ' ' + l.name;
+        }
+        if (!no_eol.empty())
+          HERMES_DEF_WARN("DEF-0013", "the LEF has no end-of-line spacing for" + no_eol + ": gaps between PG shapes are checked with the default spacing there");
+        if (!no_area.empty())
+          HERMES_DEF_WARN("DEF-0014", "the LEF has no minimum area for" + no_area + ": the shortest wire there is taken to be as long as wide");
+      }
+      rep_.num_pg_wires = pg_.wires.size();
+      rep_.num_pg_vias = pg_.vias.size();
+      if (!pg_.empty()) design_.set_pg(std::make_shared<const PgNetwork>(std::move(pg_)));
     }
     build_edge_rules();
     design_.compact();
@@ -1762,6 +2279,8 @@ class DefParser {
     std::vector<Layer> layers;
   };
   std::vector<DefRule> def_rules_;
+  StringMap<LefVia> def_vias_;  // DBU
+  PgNetwork pg_;
   struct DefTracks {
     TrackGrid grid;  // layer not set yet
     std::vector<std::string> layers;
@@ -1779,9 +2298,9 @@ Design read_def_string(std::string_view text, const LefLibrary& lib, DefReadRepo
   rep = {};
   Design d = DefParser(text, source, lib, rep, opts).parse();
   HLOG_INFO(lg_def, "read DEF {}: {} components ({} macros, {} fixed, {} unplaced), {} I/O pins, "
-            "{} nets, {} pins, {} rows, {} warnings",
+            "{} nets, {} pins, {} rows, {} PG wires, {} PG vias, {} warnings",
             source, rep.num_components, rep.num_macros, rep.num_fixed, rep.num_unplaced,
-            rep.num_io_pins, rep.num_nets, rep.num_pins, rep.num_rows, rep.num_warnings);
+            rep.num_io_pins, rep.num_nets, rep.num_pins, rep.num_rows, rep.num_pg_wires, rep.num_pg_vias, rep.num_warnings);
   return d;
 }
 

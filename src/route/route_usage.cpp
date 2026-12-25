@@ -8,6 +8,7 @@
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
+#include "route/pg_capacity.hpp"
 
 namespace hermes {
 
@@ -110,8 +111,12 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
   std::vector<std::vector<float>> capacity(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
   // Blocked fraction per gcell and layer.
   std::vector<std::vector<float>> blocked(static_cast<std::size_t>(L));
+  // PG shapes index the LEF's layers.
+  const PgNetwork* pg = stack.source == "lef" ? d.pg().get() : nullptr;
+  std::vector<std::vector<Rect>> block_rects(static_cast<std::size_t>(L));  // Only needed with PG shapes.
   auto block = [&](const Rect& bb, int layer) {
     if (layer < 0 || layer >= L) return;
+    if (pg) block_rects[static_cast<std::size_t>(layer)].push_back(bb);
     auto& b = blocked[static_cast<std::size_t>(layer)];
     if (b.empty()) b.assign(ng, 0.0f);
     g.for_each_bin(bb, [&](int ix, int iy) {
@@ -134,6 +139,13 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
       for (int l = 0; l < nb; ++l) block(c.bbox(), l);
     }
   }
+  const auto reserve = [&](std::size_t l) {
+    if (pg || o.pg_reserve.empty()) return 0.0;
+    const double r = o.pg_reserve.size() == 1 ? o.pg_reserve[0] : l < o.pg_reserve.size() ? o.pg_reserve[l] : 0.0;
+    return std::clamp(r, 0.0, 1.0);
+  };
+  if (pg && std::any_of(o.pg_reserve.begin(), o.pg_reserve.end(), [](double r) { return r > 0; }))
+    HLOG_WARN(log_usage, "the PG reserve is ignored: this design has its own power/ground shapes");
   std::atomic<std::size_t> snapped{0};
   par::parallel_for_each(0, static_cast<std::size_t>(L), [&](std::size_t l) {
     const LayerInfo& li = stack.layers[l];
@@ -144,6 +156,9 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
       file_tracks = l < cap.size() ? cap[l] / static_cast<double>(std::max<Dbu>(1, li.pitch)) : 0.0;
     }
     std::size_t sn = 0;
+    const double keep = 1.0 - reserve(l);
+    const std::vector<float> pg_taken =
+        pg ? pg_blocked_share(d, *pg, li, static_cast<int>(l), g, block_rects[l], o.pg_mar_factor) : std::vector<float>{};
     for (int iy = 0; iy < ny; ++iy)
       for (int ix = 0; ix < nx; ++ix) {
         const Rect br = g.bin_rect(ix, iy);
@@ -151,6 +166,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
                        ? file_tracks
                        : static_cast<double>(li.dir == LayerDir::Horizontal ? br.height() : br.width()) /
                              static_cast<double>(li.pitch);
+        const double all = t;
         if (!blocked[l].empty()) {
           // Overlapping macros can sum past 1, and float sums of a fully
           // covered GCell land just below 1 (e.g. 0.99999994): that left a
@@ -163,6 +179,8 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
             t *= 1.0 - bf;
           }
         }
+        if (!pg_taken.empty()) t -= all * static_cast<double>(pg_taken[g.index(ix, iy)]);
+        t *= keep;
         if (t < 1e-3) t = 0.0;
         capacity[l][g.index(ix, iy)] = static_cast<float>(t);
       }

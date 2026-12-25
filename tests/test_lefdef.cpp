@@ -276,6 +276,75 @@ void test_cell_edge_rules() {
   CHECK(read_def(kData + "/sample.def", sample_lib()).cell_edge_rules().empty());
 }
 
+/// PG metal of SPECIALNETS: wires, shapes, vias, layer rules, .hdb round trip.
+void test_pg_network() {
+  const LefLibrary lib = sample_lib();
+  const std::string def =
+      "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 2000 ;\nDIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+      "VIAS 2 ;\n- big + RECT metal1 ( -300 -200 ) ( 300 200 ) + RECT metal2 ( -200 -400 ) ( 200 400 ) ;\n"
+      "- gen + VIARULE r + CUTSIZE 100 100 + LAYERS metal1 via1 metal2 + CUTSPACING 100 100\n"
+      "  + ENCLOSURE 50 20 10 60 + ROWCOL 2 3 ;\nEND VIAS\n"
+      "SPECIALNETS 2 ;\n"
+      "- VDD ( * VDD ) + USE POWER\n"
+      "  + ROUTED metal1 400 + SHAPE FOLLOWPIN ( 0 4000 ) ( 50000 * )\n"
+      "    NEW metal2 1000 + SHAPE STRIPE ( 8000 0 ) ( * 60000 )\n"
+      "    NEW metal1 0 + SHAPE STRIPE ( 8000 4000 ) big\n"
+      "    NEW metal1 0 ( 20000 4000 ) gen\n"
+      "  + RECT metal2 ( 100 200 ) ( 300 400 ) ;\n"
+      "- VSS + USE GROUND + ROUTED metal1 0 ( 8000 9000 ) via12 DO 3 BY 2 STEP 1000 2000 ;\n"
+      "END SPECIALNETS\nEND DESIGN\n";
+  DefReadReport rep;
+  Design d = read_def_string(def, lib, &rep, {}, "pg.def");
+  CHECK(rep.num_warnings == 0);
+  const auto pg = d.pg();
+  CHECK(pg != nullptr);
+  if (!pg) return;
+  CHECK(pg->nets.size() == 2 && rep.num_pg_wires == 3 && rep.num_pg_vias == 8);
+  const auto wire = [&](const Rect& r, int layer) {
+    int n = 0;
+    for (const auto& w : pg->wires) n += w.box.xlo == r.xlo && w.box.ylo == r.ylo && w.box.xhi == r.xhi && w.box.yhi == r.yhi && w.layer == layer;
+    return n;
+  };
+  CHECK(wire({0, 3800, 50000, 4200}, 0) == 1);
+  CHECK(wire({7500, 0, 8500, 60000}, 1) == 1);
+  CHECK(wire({100, 200, 300, 400}, 1) == 1);
+  const auto pad = [&](const char* via, int layer) {
+    for (const auto& v : pg->via_defs)
+      if (v.name == via)
+        for (const auto& p : v.pads)
+          if (p.layer == layer) return p.box;
+    return Rect{};
+  };
+  const auto same = [](const Rect& a, const Rect& b) { return a.xlo == b.xlo && a.ylo == b.ylo && a.xhi == b.xhi && a.yhi == b.yhi; };
+  CHECK(same(pad("big", 1), {-200, -400, 200, 400}));
+  CHECK(same(pad("gen", 0), {-300, -170, 300, 170}));  // 3 x 2 cuts of 100, 100 apart, enclosure 50 / 20.
+  CHECK(same(pad("gen", 1), {-260, -210, 260, 210}));
+  int vss = 0;
+  for (const auto& v : pg->vias) vss += pg->nets[static_cast<std::size_t>(v.net)].name == "VSS" && v.at.x >= 8000 && v.at.x <= 10000 && (v.at.y == 9000 || v.at.y == 11000);
+  CHECK(vss == 6);
+  // Rules: the plain ENDOFLINE wins over the PARALLELEDGE one.
+  const auto& L = d.routing_layers();
+  CHECK(L[0].eol_spacing == 240 && L[1].eol_spacing == 260);
+  CHECK(std::abs(L[0].min_area - 80000.0) < 1e-3 && L[0].min_wire_length(200) == 400);
+
+  // Copies share it; a design file keeps it.
+  const Design copy = d;
+  CHECK(copy.pg() == pg);
+  const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_pg.hdb").string();
+  save_design(d, path);
+  const Design e = load_design(path);
+  std::filesystem::remove(path);
+  CHECK(e.pg() && e.pg()->wires.size() == 3 && e.pg()->vias.size() == 8 && e.pg()->nets.size() == 2);
+  CHECK(e.pg() && same(e.pg()->wires[0].box, pg->wires[0].box) && e.pg()->via_defs.size() == pg->via_defs.size());
+  CHECK(e.routing_layers()[1].eol_spacing == 260 && e.routing_layers()[0].min_area == L[0].min_area);
+
+  // Missing rules are reported.
+  LefLibrary bare;
+  read_lef_string("UNITS DATABASE MICRONS 2000 ; END UNITS\nLAYER metal1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ; END metal1\n", bare, "bare.lef");
+  read_def_string("DESIGN t ;\nUNITS DISTANCE MICRONS 2000 ;\nDIEAREA ( 0 0 ) ( 100 100 ) ;\nSPECIALNETS 1 ;\n- VDD + ROUTED metal1 400 ( 0 0 ) ( 100 * ) ;\nEND SPECIALNETS\nEND DESIGN\n", bare, &rep);
+  CHECK(rep.num_warnings == 2);
+}
+
 void test_flow_on_sample() {
   const LefLibrary lib = sample_lib();
   Design d = read_def(kData + "/sample.def", lib);
@@ -389,6 +458,7 @@ int main() {
       {"orient_offset", test_orient_offset_roundtrip},
       {"errors", test_errors},
       {"cell_edge_rules", test_cell_edge_rules},
+      {"pg_network", test_pg_network},
       {"flow_on_sample", test_flow_on_sample},
       {"big_design", test_big_design},
   };

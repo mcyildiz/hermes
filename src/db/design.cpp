@@ -74,6 +74,7 @@ Design::Design(const Design& o)
       tracks_(o.tracks_),
       route_rules_(o.route_rules_),
       cell_edge_rules_(o.cell_edge_rules_),
+      pg_(o.pg_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
       tracking_(o.tracking_),
@@ -113,6 +114,7 @@ Design::Design(Design&& o) noexcept
       tracks_(std::move(o.tracks_)),
       route_rules_(std::move(o.route_rules_)),
       cell_edge_rules_(std::move(o.cell_edge_rules_)),
+      pg_(std::move(o.pg_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
       tracking_(o.tracking_),
@@ -149,6 +151,7 @@ Design& Design::operator=(Design&& o) noexcept {
   tracks_ = std::move(o.tracks_);
   route_rules_ = std::move(o.route_rules_);
   cell_edge_rules_ = std::move(o.cell_edge_rules_);
+  pg_ = std::move(o.pg_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
   tracking_ = o.tracking_;
@@ -241,6 +244,23 @@ void Design::set_cell_edge_rules(CellEdgeRules rules) {
     for (std::int32_t c : *v) ok = ok && c >= 0 && static_cast<std::size_t>(c) < std::max<std::size_t>(n, 1);
   if (!ok) throw std::invalid_argument("Design: inconsistent cell edge rules");
   cell_edge_rules_ = std::move(rules);
+  pending_.floorplan = true;
+}
+
+void Design::set_pg(std::shared_ptr<const PgNetwork> pg) {
+  if (pg && pg->empty()) pg.reset();
+  if (pg) {
+    const auto in = [](std::int32_t i, std::size_t n) { return i >= 0 && static_cast<std::size_t>(i) < n; };
+    const std::size_t nl = routing_layers_.size(), nn = pg->nets.size(), nv = pg->via_defs.size();
+    bool ok = true;
+    for (const auto& w : pg->wires) ok = ok && in(w.layer, nl) && in(w.net, nn);
+    for (const auto& v : pg->vias) ok = ok && in(v.def, nv) && in(v.net, nn);
+    for (const auto& v : pg->via_defs)
+      for (const auto& p : v.pads) ok = ok && in(p.layer, nl);
+    for (const auto& t : pg->spacing) ok = ok && t.spacing.size() == t.widths.size() * t.lengths.size();
+    if (!ok) throw std::invalid_argument("Design: inconsistent power/ground shapes");
+  }
+  pg_ = std::move(pg);
   pending_.floorplan = true;
 }
 
@@ -477,7 +497,7 @@ std::size_t Design::memory_bytes() const {
          pins_.capacity() * sizeof(Pin) + net_pins_.memory_bytes() + cell_pins_.memory_bytes() +
          io_pins_.capacity() * sizeof(Id) + name_memory_bytes() + pending_.cells.memory_bytes() +
          pending_.nets.memory_bytes() + pending_.pins.memory_bytes() +
-         undo_.capacity() * sizeof(UndoRecord);
+         undo_.capacity() * sizeof(UndoRecord) + (pg_ ? pg_->memory_bytes() : 0);
 }
 
 // ---------------------------------------------------------------------------

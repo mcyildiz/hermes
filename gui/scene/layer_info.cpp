@@ -11,6 +11,7 @@ namespace hermes::gui {
 void add_layer_rules(TechInfo& t, const Design& d) {
   const std::size_t n = t.stack.layers.size();
   t.die = d.die();
+  t.pg = t.stack.source == "lef" ? d.pg() : nullptr;
   t.rules.assign(n, {});
   if (t.stack.source == "lef") {
     t.rules.assign(d.routing_layers().begin(), d.routing_layers().end());

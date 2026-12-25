@@ -226,6 +226,44 @@ void test_detail_window() {
   CHECK(small_det->truncated && small_det->wires.size() == 10);
 }
 
+// PG shapes: off by default, drawn per visible metal layer, inside the window.
+void test_pg_layer() {
+  LayerSet ls;
+  int pg_layer = -1;
+  for (int i = 0; i < ls.size(); ++i)
+    if (ls[i].name == "PG") pg_layer = i;
+  CHECK(pg_layer == LayerSet::kPg && !ls.visible(pg_layer));
+
+  Design d = small(300);
+  RoutingLayer m;
+  m.name = "M1";
+  m.pitch = 200;
+  m.width = m.spacing = 100;
+  std::vector<RoutingLayer> rl{m, m};
+  rl[1].name = "M2";
+  rl[1].dir = LayerDir::Vertical;
+  d.set_routing_layers(rl);
+  const Rect die = d.die();
+  auto pg = std::make_shared<PgNetwork>();
+  pg->nets.push_back({"VDD", PgNetwork::Use::Power});
+  pg->via_defs.push_back({"v", {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}}});
+  pg->wires.push_back({{die.xlo, die.ylo, die.xhi, die.ylo + 400}, 0, 0});
+  pg->vias.push_back({{die.xlo + 1000, die.ylo + 200}, 0, 0});
+  d.set_pg(pg);
+  const auto snap = snap_of(d);
+  auto sc = build_scene(snap);
+  DetailOptions o;
+  o.window = die;
+  o.pg = make_tech_info(d)->pg;
+  CHECK(o.pg == d.pg());
+  o.layer_mask = ~0u;
+  CHECK(build_detail(*sc, o)->pg.size() == 3);
+  o.layer_mask = 1u << (LayerSet::kFirstMetal + 1);
+  CHECK(build_detail(*sc, o)->pg.size() == 1);
+  o.pg = nullptr;
+  CHECK(build_detail(*sc, o)->pg.empty());
+}
+
 // The layer report marks what the input does not give, and tracks come from
 // the design's TRACKS or else from the pitch.
 void test_layer_info() {
@@ -747,6 +785,7 @@ int main() {
       {"scene_holds_every_cell", test_scene_holds_every_cell},
       {"scene_identical_across_threads", test_scene_identical_across_threads},
       {"detail_window", test_detail_window},
+      {"pg_layer", test_pg_layer},
       {"layer_info", test_layer_info},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},

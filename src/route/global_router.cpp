@@ -852,6 +852,8 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   u.grid_y = g.ny();
   u.first_routing_layer = o.first_routing_layer;
   u.macro_blocked_layers = o.macro_blocked_layers;
+  u.pg_reserve = o.pg_reserve;
+  u.pg_mar_factor = o.pg_mar_factor;
   return u;
 }
 std::uint64_t macro_key(const Design& d) {
@@ -2056,6 +2058,26 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
 const OptionArea<GlobalRouterOptions> kModelOptions("db.model", "Design modeling", 30, [](auto& o) {
   using R = GlobalRouterOptions;
   o.user("macro_blocked_layers", &R::macro_blocked_layers, "Routing layers that macros block, from the bottom", at_least(0));
+  o.user("pg_mar_factor", &R::pg_mar_factor,
+         "Gap between PG shapes used only from 2 x end-of-line spacing + this x the shortest legal wire", at_least(0))
+      .shorts({"pg_mar_factor"});
+  o.custom(OptionLevel::User, "pg_reserve", "list",
+           [](R& r, const OptionValue& v) {
+             std::vector<double> shares;
+             for (const std::string& t : v.as_items()) {
+               const double x = OptionValue::number(t);
+               OptionRange{0, 100}.check(x, t);
+               shares.push_back(x / 100.0);
+             }
+             r.pg_reserve = std::move(shares);
+           },
+           [](const R& r) {
+             std::string s;
+             for (double x : r.pg_reserve) s += std::format("{}{:.6g}", s.empty() ? "" : ", ", x * 100.0);
+             return "[" + s + "]";
+           },
+           "Percent of tracks kept free for power/ground without PG shapes: one number, or one per layer from the bottom")
+      .shorts({"pg_reserve"});
   o.priv("capacity_per_gcell", &R::capacity_per_gcell, "Placer's congestion map: one capacity for all GCells (DBU of wire); 0 = from the layers", at_least(0));
   o.priv("macro_blockage", &R::macro_blockage, "Share of that capacity macros block", OptionRange{0, 1});
 });

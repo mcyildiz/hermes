@@ -283,7 +283,7 @@ CommandRegistry::CommandRegistry() {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp",
-                                "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor"},
+                                "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
          const FlowOptions f = flow_options(st.cfg, dbu_per_um(c.session));
@@ -381,14 +381,14 @@ CommandRegistry::CommandRegistry() {
          return ok("legalization started in the background");
        }});
 
-  add({"global_route", "[mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N]",
+  add({"global_route", "[mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns): reroute only there. "
-       "New router options force a full route and stay set",
+       "New router options force a full route and stay set. pg_reserve, pg_mar_factor: see 'options pg_'",
        false, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"grid", "gcell_rows", "rrr_iters", "layer_assignment"}, {"gr", "db.model"},
+         if (!parse_step(c, a, {"grid", "gcell_rows", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor"}, {"gr", "db.model"},
                          {"mode", "region"}, st, &why))
            return fail(why);
          RouteMode mode = RouteMode::Auto;

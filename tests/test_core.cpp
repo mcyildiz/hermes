@@ -1049,7 +1049,23 @@ void test_place_region() {
   sparse.target_density = 0.4;
   d = start;
   const RegionPlaceResult q = run(d, 2, sparse);
-  CHECK(q.density > 0.4 && q.density < 1.0 && q.restored.empty() && legal(d, 100));
+  CHECK(q.density > 0.4 && q.density < 1.0 && q.density_raised && q.restored.empty() && legal(d, 100));
+  CHECK(!run(d, 2, {}).density_raised);
+  // Only whole rows inside the region count as room: with fewer of them it is
+  // fuller, and without any nothing moves.
+  const auto keep_rows = [&](Dbu from, Dbu to) {  // drops the rows in [from, to)
+    std::vector<Row> rows;
+    for (const Row& w : start.rows())
+      if (w.origin.y < from || w.origin.y >= to) rows.push_back(w);
+    Design g = start;
+    g.set_rows(rows);
+    return g;
+  };
+  Design all = start, gap = keep_rows(1500, 1700), none = keep_rows(1000, 3100);
+  const double u_all = run(all, 2, {}).utilization, u_gap = run(gap, 2, {}).utilization;
+  CHECK(u_gap > 1.05 * u_all);
+  const RegionPlaceResult n = run(none, 2, {});
+  CHECK(!n.restored.empty() && n.iterations == 0 && locations(none) == locations(start));
 }
 
 void test_legalize_region() {
@@ -1180,6 +1196,48 @@ void test_gp_fixed_macro_is_avoided() {
     if (!c.fixed) over += static_cast<double>(c.bbox().overlap_area(bb));
   CHECK(over < 0.05 * static_cast<double>(bb.area()));
   CHECK(d.cell(blk).loc == (Point{150, 150}));
+}
+
+// Only area on rows is room for cells: the die outside them, and gaps between
+// them, stay empty. Cells that need more than the target density still settle.
+void test_gp_uses_rows_only() {
+  auto run = [](Dbu row_len, double* outside) {
+    Design d = random_design(1000, 10, 10, 1000, 8, 23);  // cell area 100000, die 1000000
+    std::vector<Row> rows;
+    const auto add = [&](Dbu x, Dbu y, Dbu len) {
+      Row r;
+      r.origin = {x, y};
+      r.site_width = r.site_step = 1;
+      r.site_height = 10;
+      r.num_sites = static_cast<std::int32_t>(len);
+      rows.push_back(r);
+    };
+    for (Dbu y = 100; y < 500; y += 10) {
+      if (y >= 280 && y < 320) continue;  // a gap of four rows
+      add(100, y, row_len);
+      add(100, y, row_len / 2);  // overlaps the first: counts once
+    }
+    d.set_rows(rows);
+    PlacerOptions o = gp_only();
+    o.padding_sites = 0;
+    const PlacementResult r = MixedSizePlacer(o).run(d, nullptr, nullptr);
+    double out = 0.0;
+    for (const Cell& c : d.cells()) {
+      if (c.fixed) continue;
+      const Rect b = c.bbox();
+      out += static_cast<double>(b.area() - b.overlap_area({100, 100, 100 + row_len, 280}) -
+                                 b.overlap_area({100, 320, 100 + row_len, 500}));
+    }
+    *outside = out / 1e5;
+    return r;
+  };
+  double outside = 0.0;
+  const PlacementResult roomy = run(450, &outside);  // 62% of the rows
+  CHECK(roomy.density_overflow < PlacerOptions{}.stop_overflow);
+  CHECK(outside < 0.05);
+  const PlacementResult full = run(290, &outside);  // 96%, more than the target 85%
+  CHECK(full.density_overflow < PlacerOptions{}.stop_overflow);
+  CHECK(outside < 0.05);
 }
 
 void test_gp_deterministic() {
@@ -1347,6 +1405,7 @@ int main() {
       {"gp_chain_between_pads", test_gp_chain_between_pads},
       {"gp_macro_in_density_field", test_gp_macro_in_density_field},
       {"gp_fixed_macro_is_avoided", test_gp_fixed_macro_is_avoided},
+      {"gp_uses_rows_only", test_gp_uses_rows_only},
       {"gp_deterministic", test_gp_deterministic},
       {"gp_inflation_feeds_density", test_gp_inflation_feeds_density},
   };

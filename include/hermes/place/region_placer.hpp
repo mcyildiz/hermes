@@ -35,8 +35,9 @@ struct RegionPlaceResult {
   std::size_t across = 0;       ///< Std cells that stayed because they cross the border.
   std::size_t macros = 0;       ///< Movable macros that stayed.
   int iterations = 0;
-  double utilization = 0.0;     ///< Cell area over the free area of the region.
+  double utilization = 0.0;     ///< Cell area over the free area on the region's whole rows.
   double density = 0.0;         ///< Target density used.
+  bool density_raised = false;  ///< The cells needed more than placer.target_density.
   double density_overflow = 0.0;
   double hpwl_before = 0.0, hpwl_after = 0.0;  ///< Of the nets on the region's cells.
   CellLegalizeResult legalize;

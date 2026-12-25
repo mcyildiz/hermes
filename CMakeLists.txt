@@ -55,6 +55,7 @@ add_library(hermes_core
   src/timing/sta.cpp
   src/place/congestion.cpp
   src/place/electrostatics.cpp
+  src/place/row_area.cpp
   src/place/placer.cpp
   src/place/placement_options.cpp
   src/place/legalizer.cpp

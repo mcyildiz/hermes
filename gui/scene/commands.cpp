@@ -228,7 +228,7 @@ std::string region_place_text(const RegionPlaceResult& r, double s) {
                                      r.cells, r.iterations, um_text(r.hpwl_before, s), um_text(r.hpwl_after, s),
                                      r.hpwl_before > 0 ? 100.0 * (r.hpwl_after / r.hpwl_before - 1.0) : 0.0, r.density_overflow);
   t += r.legalize.legalized > 0 ? ", legal" : ", not legalized";
-  if (r.utilization > 0 && r.density >= 1.02 * r.utilization - 1e-9 && r.density <= 1.02 * r.utilization + 1e-9)
+  if (r.density_raised)
     t += std::format("\n  density {:.2f}: the cells there need more than the target density", r.density);
   if (r.across > 0) t += std::format("\n  {} cells cross the border and stayed", r.across);
   if (r.macros > 0) t += std::format("\n  {} movable macros stayed", r.macros);

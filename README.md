@@ -263,7 +263,10 @@ print(report.placement.hpwl, report.global_route.total_overflow)
 ## Whitespace control
 
 * **Target density** (`density=`, default 0.85): how full global placement
-  lets each part of the die get.
+  lets each part of the die get. Only area on placement rows counts, less
+  fixed cells; the rest of the die stays empty. If the cells fill more of the
+  rows than the target, global placement warns (PLC-0006) and uses what they
+  need plus 2 points.
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
 * **Cell padding** (`padding=`, default 1 site): free sites between
@@ -376,8 +379,9 @@ report = job.result()
   - Std cells wholly inside move. Cells across the border and macros (movable
     ones too) stay and are obstacles. Nets that leave the region pull on their
     cells from where their other pins are.
-  - If the cells need more than the target density, the region gets just the
-    density they need. If they do not fit, or the job is cancelled, every cell
+  - Room is the area on whole rows inside the region, less the obstacles. If
+    the cells need more of it than the target density, the region gets what
+    they need plus 2 points. If they do not fit, or the job is cancelled, every cell
     goes back where it was.
   - `place` looks at the timing and congestion of the whole design once, at
     the start (`timing=0 routability=0`: not at all).

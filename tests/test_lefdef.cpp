@@ -276,6 +276,21 @@ void test_cell_edge_rules() {
   CHECK(read_def(kData + "/sample.def", sample_lib()).cell_edge_rules().empty());
 }
 
+/// Placed I/O pads and ring corners are fixed even if the DEF says PLACED.
+void test_pad_ring_is_fixed() {
+  LefLibrary lib;
+  read_lef_string(
+      "MACRO IO\n CLASS PAD POWER ;\n SIZE 5 BY 20 ;\nEND IO\n"
+      "MACRO CORNER\n CLASS ENDCAP BOTTOMLEFT ;\n SIZE 20 BY 20 ;\nEND CORNER\n"
+      "MACRO CAP\n CLASS ENDCAP PRE ;\n SIZE 1 BY 2 ;\nEND CAP\nEND LIBRARY\n", lib);
+  const Design d = read_def_string(
+      "DESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 90000 90000 ) ;\n"
+      "COMPONENTS 4 ;\n- a IO + PLACED ( 30000 0 ) N ;\n- b CORNER + PLACED ( 0 0 ) N ;\n"
+      "- c CAP + PLACED ( 40000 40000 ) N ;\n- u IO ;\nEND COMPONENTS\nEND DESIGN\n", lib);
+  CHECK(d.cell(find_cell(d, "a")).fixed && d.cell(find_cell(d, "b")).fixed);
+  CHECK(!d.cell(find_cell(d, "c")).fixed && !d.cell(find_cell(d, "u")).fixed);
+}
+
 /// PG metal of SPECIALNETS: wires, shapes, vias, layer rules, .hdb round trip.
 void test_pg_network() {
   const LefLibrary lib = sample_lib();
@@ -494,6 +509,7 @@ int main() {
       {"orient_offset", test_orient_offset_roundtrip},
       {"errors", test_errors},
       {"cell_edge_rules", test_cell_edge_rules},
+      {"pad_ring_is_fixed", test_pad_ring_is_fixed},
       {"pg_network", test_pg_network},
       {"flow_on_sample", test_flow_on_sample},
       {"big_design", test_big_design},

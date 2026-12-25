@@ -1903,11 +1903,12 @@ class DefParser {
             c.is_macro = m && m->is_block();
             c.loc = r.loc;
             c.orient = r.orient;
-            c.fixed = r.fixed;
+            // Tools often write the pad ring as PLACED; no placer may move it.
+            c.fixed = r.fixed || (r.placed && m && m->is_io_ring());
             c.placed = r.placed;
             cells[i] = c;
             k.macros += c.is_macro;
-            k.fixed += r.fixed;
+            k.fixed += c.fixed;
             k.unplaced += !r.placed;
             k.unknown += m == nullptr;
           }

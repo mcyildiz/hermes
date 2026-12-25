@@ -21,6 +21,8 @@ struct PlacerOptions {
   int max_iterations = 1000;        ///< Upper bound; usually stops on stop_overflow.
   /// Target bin utilization. Filler cells make up the difference so the
   /// electrostatic equilibrium spreads cells to this density, not to 100%.
+  /// Only area on placement rows counts. Where the cells fill more of it than
+  /// this, global placement warns and uses the fullness they need.
   double target_density = 0.85;
   /// Optional local limits below target_density (none by default). Where
   /// regions overlap the lowest limit counts.
@@ -76,7 +78,7 @@ struct PlacerOptions {
   /// it moves cells away from where global placement put them.
   bool detailed_placement = false;
   /// Start cells with Cell::placed (DEF PLACED/FIXED, a placed .pl, a saved
-  /// result) at their current location instead of the die center.
+  /// result) at their current location instead of the center of the rows.
   bool keep_placed = true;
 };
 

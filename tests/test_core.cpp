@@ -1240,6 +1240,24 @@ void test_gp_uses_rows_only() {
   CHECK(outside < 0.05);
 }
 
+// One movable macro as large as all std cells together settles. (On newblue1
+// such a macro once swung across the die; this small design never showed it.)
+void test_gp_large_movable_macro() {
+  Design d = random_design(3000, 10, 10, 1000, 40, 29);
+  const Id m = d.add_cell("big", 550, 550, /*is_macro=*/true);
+  std::mt19937 rng(3);
+  std::uniform_int_distribution<Id> pick(40, 3039);
+  std::uniform_int_distribution<Dbu> off(0, 549);
+  for (int i = 0; i < 200; ++i) {
+    const Id n = d.add_net("m" + std::to_string(i));
+    d.connect(m, n, "D" + std::to_string(i), {off(rng), off(rng)}, PinDir::Output);
+    d.connect(pick(rng), n, "M" + std::to_string(i), {5, 5});
+  }
+  const PlacementResult r = MixedSizePlacer(gp_only()).run(d, nullptr, nullptr);
+  CHECK(!r.diverged);
+  CHECK(r.density_overflow < PlacerOptions{}.stop_overflow);
+}
+
 void test_gp_deterministic() {
   Design a = random_design(300, 10, 10, 300, 4, 17);
   Design b = random_design(300, 10, 10, 300, 4, 17);
@@ -1406,6 +1424,7 @@ int main() {
       {"gp_macro_in_density_field", test_gp_macro_in_density_field},
       {"gp_fixed_macro_is_avoided", test_gp_fixed_macro_is_avoided},
       {"gp_uses_rows_only", test_gp_uses_rows_only},
+      {"gp_large_movable_macro", test_gp_large_movable_macro},
       {"gp_deterministic", test_gp_deterministic},
       {"gp_inflation_feeds_density", test_gp_inflation_feeds_density},
   };

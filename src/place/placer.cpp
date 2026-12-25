@@ -573,7 +573,7 @@ class NesterovPlacer {
     wirelength_gradient(p, gw_);
     density_gradient(p, gd_);
     g.resize(2 * num_);
-    be_.precondition(gw_, gd_, pin_weight_, q_, lambda_, g);
+    be_.precondition(gw_, gd_, pin_weight_, q_, lambda_, gamma_, g);
   }
 
   void start() {
@@ -688,6 +688,39 @@ HERMES_LOG_CHANNEL(log_td, "place.timing");
 HERMES_LOG_CHANNEL(log_lg, "place.legalize");
 }  // namespace
 
+namespace {
+
+/// Notices a global placement that runs away: while cells spread, HPWL grows
+/// as the density overflow falls; here HPWL grows and the overflow stays.
+class DivergenceCheck {
+ public:
+  void add(int it, double hpwl, double overflow) {
+    const std::size_t slot = static_cast<std::size_t>(it) % kWindow;
+    const Sample old = past_[slot];
+    past_[slot] = {hpwl, overflow};
+    // Early on, piled-up cells move apart long before the overflow shows it.
+    if (found() || it <= kWindow || old.overflow > 0.5) return;
+    if (hpwl > 1.3 * old.hpwl && overflow > 0.9 * old.overflow) {
+      iteration_ = it;
+      growth_ = hpwl / old.hpwl;
+    }
+  }
+  bool found() const { return iteration_ > 0; }
+  int iteration() const { return iteration_; }
+  double growth() const { return growth_; }
+
+ private:
+  static constexpr int kWindow = 50;
+  struct Sample {
+    double hpwl = 0.0, overflow = 0.0;
+  };
+  Sample past_[kWindow];
+  int iteration_ = 0;
+  double growth_ = 1.0;
+};
+
+}  // namespace
+
 PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
                                      const GlobalRouter* router, RunControl* ctl) {
   par::StageClock clock("global placement");
@@ -727,6 +760,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   }
   if (!gp.empty()) {
     double gp_done = 0.0;
+    DivergenceCheck diverged;
     for (int it = 1; it <= opts_.max_iterations; ++it) {
       if (ctl && ctl->cancelled()) {
         res.cancelled = true;
@@ -752,6 +786,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
         track::metric("gp.hpwl", it, gp.hpwl());
         track::metric("gp.overflow", it, gp.overflow());
       }
+      diverged.add(it, gp.hpwl(), gp.overflow());
       bool changed = false;
       if (sta && opts_.timing_interval > 0 && it % opts_.timing_interval == 0) {
         clock.stage("timing feedback");
@@ -789,6 +824,13 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
       }
     }
     res.density_overflow = gp.overflow();
+    res.diverged = diverged.found();
+    if (res.diverged) {
+      HLOG_WARN_ID(log_gp, "PLC-0007",
+                   "global placement diverged: around iteration {} the wires grew {:.1f}x without spreading the "
+                   "cells. Expect a poor result",
+                   diverged.iteration(), diverged.growth());
+    }
     design.flush();
   }
   res.global_hpwl = total_hpwl(design);

@@ -469,7 +469,9 @@ Every run ends with a quality report, printed and written to
   the enclosures of the LEF/DEF via types) takes tracks from the capacity. Each
   track is tested by itself: metal closer to it than half a wire plus the
   spacing blocks it, plus the end-of-line (EOL) spacing at both ends.
-  Overlapping metal counts once. A gap left along a track is closed when it is
+  Overlapping metal counts once. No wire passes a blocked spot, but one can
+  end before it, so a track is lost for each half of a GCell in which it is
+  blocked. A gap left along a track is closed when it is
   below `2 x EOL + pg_mar_factor x (minimum area / width)`; the factor
   (default 2) is there because a gap that just fits the shortest legal wire is
   hard to hit. Without EOL or AREA in the LEF, the default spacing and one wire

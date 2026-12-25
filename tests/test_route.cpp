@@ -195,7 +195,7 @@ void test_capacity_snaps_blocked_gcells() {
 }
 
 /// 10 GCells of 1000 along M2, each with 10 tracks (50, 150, ... 950). M2:
-/// width 50, spacing 50, end-of-line spacing 60, shortest wire 200.
+/// width 50, spacing 50, end-of-line spacing 60, shortest wire 400.
 Design pg_design(std::vector<Rect> m2, bool with_tracks = true) {
   Design d("pg");
   d.set_die({0, 0, 10000, 1000});
@@ -206,8 +206,10 @@ Design pg_design(std::vector<Rect> m2, bool with_tracks = true) {
   m.pitch = 100;
   m.width = m.spacing = 50;
   m.eol_spacing = 60;
-  m.min_area = 50 * 200;
-  std::vector<RoutingLayer> layers{m, m};
+  m.min_area = 50 * 400;
+  std::vector<RoutingLayer> layers{m, m, m, m};
+  layers[2].name = "M3";
+  layers[3].name = "M4";
   layers[1].name = "M2";
   layers[1].dir = LayerDir::Horizontal;
   d.set_routing_layers(layers);
@@ -238,9 +240,13 @@ void test_pg_blocks_tracks() {
   const Rect rail{0, 475, 10000, 525};
   CHECK(near(m2_capacity(pg_design({rail}))[1], 8));
   CHECK(near(m2_capacity(pg_design({rail, rail, {1200, 480, 1400, 520}}))[1], 8));
-  // An enclosure sticking out blocks 350 and 650 as well, over its length
-  // plus the end-of-line spacing on both sides.
-  CHECK(near(m2_capacity(pg_design({rail, {1200, 400, 1300, 600}}))[1], 8 - 2 * 0.22));
+  // An enclosure sticking out blocks 350 and 650 as well, for the half GCell
+  // it is in: a wire from the other side can still end before it.
+  const auto cap = m2_capacity(pg_design({rail, {1200, 400, 1300, 600}}));
+  CHECK(near(cap[0], 8) && near(cap[1], 8 - 2 * 0.5) && near(cap[2], 8));
+  // In the middle it cuts both halves; two in one half cut it once.
+  CHECK(near(m2_capacity(pg_design({{1450, 540, 1550, 560}}))[1], 9));
+  CHECK(near(m2_capacity(pg_design({{1100, 540, 1150, 560}, {1300, 540, 1350, 560}}))[1], 9.5));
   // Exactly minimum spacing to a track is legal: 50 / 2 + 50 = 75.
   CHECK(near(m2_capacity(pg_design({{0, 525, 10000, 575}}))[1], 9));
   CHECK(near(m2_capacity(pg_design({{0, 524, 10000, 576}}))[1], 7));
@@ -253,31 +259,28 @@ void test_pg_blocks_tracks() {
 }
 
 void test_pg_gaps_along_tracks() {
-  // Two via enclosures on the track at 550.
-  const auto two = [](Dbu gap) { return pg_design({{1000, 540, 1100, 560}, {1100 + gap, 540, 1200 + gap, 560}}); };
+  // Via enclosures on the track at 550, in the first halves of GCells 1 and
+  // 2. The gap between them has the second half of GCell 1.
+  const auto two = [](Dbu gap) { return pg_design({{1190, 540, 1290, 560}, {1290 + gap, 540, 1390 + gap, 560}}); };
   RouteUsageOptions o;
   CHECK(o.pg_mar_factor == 2.0 && GlobalRouterOptions{}.pg_mar_factor == 2.0);
-  // Default: closed below 2 * 60 + 2 * 200 = 520.
-  CHECK(near(m2_capacity(two(519), o)[1], 10 - 0.779));
-  CHECK(near(m2_capacity(two(520), o)[1], 10 - 0.380));
-  CHECK(near(m2_capacity(two(520), o)[0], 10 - 0.060));
-  // The factor scales the wire length only: 2 * 60 + 1 * 200 = 320.
-  o.pg_mar_factor = 1.0;
-  CHECK(near(m2_capacity(two(319), o)[1], 10 - 0.579));
-  CHECK(near(m2_capacity(two(320), o)[1], 10 - 0.380));
-  // Across a GCell border too.
-  const Design b = pg_design({{1700, 540, 1800, 560}, {2200, 540, 2300, 560}});
+  // Default: closed below 2 * 60 + 2 * 400 = 920.
+  CHECK(near(m2_capacity(two(919), o)[1], 9) && near(m2_capacity(two(919), o)[2], 9.5));
+  CHECK(near(m2_capacity(two(920), o)[1], 9.5) && near(m2_capacity(two(920), o)[2], 9.5));
+  // The factor scales the wire length only: 2 * 60 + 1.75 * 400 = 820.
+  o.pg_mar_factor = 1.75;
+  CHECK(near(m2_capacity(two(819), o)[1], 9));
+  CHECK(near(m2_capacity(two(820), o)[1], 9.5));
   o.pg_mar_factor = 2.0;
-  CHECK(near(m2_capacity(b, o)[1], 10 - 0.360) && near(m2_capacity(b, o)[2], 10 - 0.360));
   // PG metal over a macro that blocks the layer is not counted twice.
+  // The macro covers GCell 0 and the first half of GCell 1.
   Design m = pg_design({{0, 475, 10000, 525}});
-  const Id c = m.add_cell("ram", 3000, 1000, true);
+  const Id c = m.add_cell("ram", 1500, 1000, true);
   m.move_cell(c, {0, 0});
   m.flush();
-  o.macro_blocked_layers = 4;
+  o.macro_blocked_layers = 2;
   const auto cap = m2_capacity(m, o);
-  const auto plain = m2_capacity(pg_design({{0, 475, 10000, 525}}), o);
-  CHECK(cap[5] == plain[5] && cap[1] >= 0.0f);
+  CHECK(cap[0] == 0.0f && near(cap[1], 5 - 2 * 0.5) && near(cap[2], 8));
 }
 
 void test_pg_reserve() {

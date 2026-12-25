@@ -7,6 +7,8 @@
 //                              [--repair-iters N] [--skip-sweep]
 //                              [--full-only] [--iters N] [--stall N]
 //                              [--first-layer L]   (higher = fewer tracks, a more congested case)
+//                              [--overlap W]   (choose L shapes together; W = weight of congestion, default 0; -1 = one by one)
+//                              [--steiner]     (the full route's steps on Steiner trees)
 //
 // <input> is anything hermes reads (Bookshelf dir/.aux, LEF/DEF dir, .hdb).
 // Without a placement in the input (or with --place) it runs the placer
@@ -69,7 +71,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s <input> [--place] [--save out.hdb] [--gcell-rows R] [--threads 1,4,0] [--seed S]\n"
                  "       [--inc-penalty P] [--repair-iters N] [--skip-sweep]\n"
-                 "       [--full-only] [--iters N] [--stall N] [--first-layer L]\n",
+                 "       [--full-only] [--iters N] [--stall N] [--first-layer L]\n"
+                 "       [--overlap W] [--steiner]\n",
                  argv[0]);
     return 2;
   }
@@ -82,6 +85,8 @@ int main(int argc, char** argv) {
   unsigned seed = 5;
   double inc_penalty = -1.0;
   int repair_iters = -1;
+  double overlap = 0.0;
+  bool steiner = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--place")) place = true;
     else if (!std::strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
@@ -91,6 +96,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--inc-penalty") && i + 1 < argc) inc_penalty = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--repair-iters") && i + 1 < argc) repair_iters = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--skip-sweep")) skip_sweep = true;
+    else if (!std::strcmp(argv[i], "--overlap") && i + 1 < argc) overlap = std::atof(argv[++i]);
+    else if (!std::strcmp(argv[i], "--steiner")) steiner = true;
     else if (!std::strcmp(argv[i], "--full-only")) full_only = true;
     else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--stall") && i + 1 < argc) stall = std::atoi(argv[++i]);
@@ -125,6 +132,8 @@ int main(int argc, char** argv) {
   if (inc_penalty >= 0) ro.incremental_penalty = inc_penalty;
   if (repair_iters >= 0) ro.repair_iterations = repair_iters;
 
+  ro.pattern_overlap = overlap >= 0;
+  ro.pattern_congestion = std::max(overlap, 0.0);
   if (iters >= 0) ro.max_iterations = iters;
   if (stall >= 0) ro.stall_iterations = stall;
   if (first_layer >= 0) ro.first_routing_layer = first_layer;
@@ -138,7 +147,20 @@ int main(int argc, char** argv) {
     par::set_num_threads(t);
     GlobalRouter r(ro);
     t0 = Clock::now();
-    const GlobalRouteResult res = r.route(d);
+    GlobalRouteResult res;
+    if (!steiner) {
+      res = r.route(d);
+    } else {
+      const GlobalRouteResult tree = r.run_stage(d, RouteStage::Steiner), pat = r.run_stage(d, RouteStage::Pattern);
+      const GlobalRouteResult rrr = r.run_stage(d, RouteStage::RipupReroute);
+      res = r.run_stage(d, RouteStage::LayerAssign);
+      res.iterations = rrr.iterations;
+      res.stages.insert(res.stages.end(), pat.stages.begin(), pat.stages.end());
+      res.stages.insert(res.stages.end(), rrr.stages.begin(), rrr.stages.end());
+      std::printf("  trees: length %.6g, spanning %.6g; %zu points, %zu moved, %zu dropped (blocked); pattern: %zu moved, %zu dropped\n",
+                  tree.wirelength, tree.spanning_length, tree.steiner_points, tree.steiner_moved, tree.steiner_dropped,
+                  pat.steiner_moved, pat.steiner_dropped);
+    }
     const double ms = ms_since(t0);
     auto sec = [&](const char* k) {
       for (const par::StageTime& s : res.stages)

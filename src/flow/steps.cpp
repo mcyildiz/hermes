@@ -102,7 +102,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
 RouteStepResult global_route_design(const Design& design, FlowEngines& eng, RouteMode mode, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
-  const bool have = eng.router.routed();
+  const bool have = eng.router.complete();
   if (mode == RouteMode::Full || !have) {
     r.stats = eng.router.route(design, ctl);
     r.runtime = route_runtime("global route", r.stats.nets_routed, r.stats.stages, r.stats.cancelled);
@@ -121,10 +121,23 @@ RouteStepResult global_route_design(const Design& design, FlowEngines& eng, Rout
   return r;
 }
 
+RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng, RouteStage stage, RunControl* ctl) {
+  const auto t0 = std::chrono::steady_clock::now();
+  RouteStepResult r;
+  r.stage = stage;
+  r.stats = eng.router.run_stage(design, stage, ctl);
+  r.runtime = route_runtime((std::string("global route ") + route_stage_name(stage)).c_str(), r.stats.nets_routed,
+                            r.stats.stages, r.stats.cancelled);
+  if (stage != RouteStage::Steiner && !r.stats.cancelled) eng.routed_version = design.version();
+  r.seconds = seconds_since(t0);
+  log_runtime(r.runtime);
+  return r;
+}
+
 RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, const Rect& area, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
-  if (!eng.router.routed()) {
+  if (!eng.router.complete()) {
     HLOG_INFO(log_step, "no routes yet: routing the whole design first");
     eng.router.route(design, ctl);
     if (ctl && ctl->cancelled()) {

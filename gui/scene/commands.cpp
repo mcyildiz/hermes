@@ -213,6 +213,24 @@ std::string placement_text(const PlacementResult& r, bool legalized, double dbu_
 
 std::string route_text(const RouteStepResult& r, double dbu_per_um) {
   const GlobalRouteResult& g = r.stats;
+  if (r.stage) {
+    const std::string name = std::format("global_route {}{}", route_stage_name(*r.stage), g.cancelled ? " (cancelled)" : "");
+    if (*r.stage == RouteStage::Steiner)
+      return std::format("{}: {} nets, tree length {} (spanning trees {}, {:+.2f}%), {} Steiner points, {} moved off "
+                         "blocked GCells, {} dropped, {:.3f} s. The next 'global_route pattern' uses these trees",
+                         name, g.nets_routed, um_text(g.wirelength, dbu_per_um), um_text(g.spanning_length, dbu_per_um),
+                         g.spanning_length > 0 ? 100.0 * (g.wirelength / g.spanning_length - 1.0) : 0.0, g.steiner_points,
+                         g.steiner_moved, g.steiner_dropped, r.seconds);
+    std::string t = std::format("{}: WL {}, overflow {:.4g} on {} edges, max util {:.2f}", name, um_text(g.wirelength, dbu_per_um),
+                                g.total_overflow, g.overflow_edges, g.max_utilization);
+    if (*r.stage == RouteStage::Pattern)
+      t += g.steiner_points > 0 ? std::format(", on Steiner trees ({} points, {} moved off full or blocked GCells, {} dropped)",
+                                              g.steiner_points, g.steiner_moved, g.steiner_dropped)
+                                : std::string(", on spanning trees");
+    if (*r.stage == RouteStage::RipupReroute) t += std::format(", {} iterations", g.iterations);
+    if (*r.stage == RouteStage::LayerAssign) t += std::format(", {} vias", g.vias);
+    return t + std::format(", {:.3f} s", r.seconds);
+  }
   std::string head = r.incremental ? std::format("global route (incremental, {} nets rerouted, {} repaired)",
                                                  r.reroute.nets_rerouted, r.reroute.nets_repaired)
                                    : std::format("global route ({} nets, {} RRR iterations)", g.nets_routed, g.iterations);
@@ -381,13 +399,24 @@ CommandRegistry::CommandRegistry() {
          return ok("legalization started in the background");
        }});
 
-  add({"global_route", "[mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
+  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns): reroute only there. "
+       "One step alone: steiner makes Steiner trees for the next pattern step (a plain global_route always uses spanning "
+       "trees), pattern makes new L and Z routes, ripup_reroute resolves overflow from the current routes (repeat it for "
+       "more), layer_assign puts them on layers, which the GUI needs to draw them. "
        "New router options force a full route and stay set. pg_reserve, pg_mar_factor: see 'options pg_'",
-       false, [](CommandContext& c, const std::vector<std::string>& a) {
+       false, [](CommandContext& c, const std::vector<std::string>& args) {
          StepArgs st;
          std::string why;
+         std::vector<std::string> a = args;
+         std::optional<RouteStage> stage;
+         if (a.size() > 1 && a[1].find('=') == std::string::npos) {
+           for (RouteStage x : {RouteStage::Steiner, RouteStage::Pattern, RouteStage::RipupReroute, RouteStage::LayerAssign})
+             if (a[1] == route_stage_name(x)) stage = x;
+           if (!stage) return fail("no step '" + a[1] + "' (steiner, pattern, ripup_reroute, layer_assign)");
+           a.erase(a.begin() + 1);
+         }
          if (!parse_step(c, a, {"grid", "gcell_rows", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor"}, {"gr", "db.model"},
                          {"mode", "region"}, st, &why))
            return fail(why);
@@ -401,6 +430,21 @@ CommandRegistry::CommandRegistry() {
          const double s = dbu_per_um(c.session);
          if (!step_region(st, s, region, &why)) return fail(why);
          const bool has_region = st.has("region");
+         if (stage && (has_region || st.has("mode"))) return fail("mode and region do not go with a single step");
+         if (stage) {
+           const std::string name = std::string("global_route ") + route_stage_name(*stage);
+           if (!c.session.start_task(
+                   name,
+                   [gr = st.cfg.of<GlobalRouterOptions>(), stage = *stage, name, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                     eng.router.set_options(gr);
+                     ctl.begin_stage(name, 0.0, 1.0);
+                     out.route = global_route_stage_design(d, eng, stage, &ctl);
+                     out.summary = route_text(*out.route, s);
+                   },
+                   false, &why))
+             return fail(why);
+           return ok(name + " started in the background" + keep_options(c, st));
+         }
          if (!c.session.start_task(
                  "global route",
                  [gr = st.cfg.of<GlobalRouterOptions>(), given = st.router, mode, region, has_region, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {

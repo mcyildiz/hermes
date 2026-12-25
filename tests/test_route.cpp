@@ -19,6 +19,7 @@
 #include "hermes/place/placer.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
+#include "../src/route/net_tree.hpp"
 
 using namespace hermes;
 
@@ -195,7 +196,7 @@ void test_capacity_snaps_blocked_gcells() {
 }
 
 /// 10 GCells of 1000 along M2, each with 10 tracks (50, 150, ... 950). M2:
-/// width 50, spacing 50, end-of-line spacing 60, shortest wire 200.
+/// width 50, spacing 50, end-of-line spacing 60, shortest wire 400.
 Design pg_design(std::vector<Rect> m2, bool with_tracks = true) {
   Design d("pg");
   d.set_die({0, 0, 10000, 1000});
@@ -206,8 +207,10 @@ Design pg_design(std::vector<Rect> m2, bool with_tracks = true) {
   m.pitch = 100;
   m.width = m.spacing = 50;
   m.eol_spacing = 60;
-  m.min_area = 50 * 200;
-  std::vector<RoutingLayer> layers{m, m};
+  m.min_area = 50 * 400;
+  std::vector<RoutingLayer> layers{m, m, m, m};
+  layers[2].name = "M3";
+  layers[3].name = "M4";
   layers[1].name = "M2";
   layers[1].dir = LayerDir::Horizontal;
   d.set_routing_layers(layers);
@@ -238,9 +241,13 @@ void test_pg_blocks_tracks() {
   const Rect rail{0, 475, 10000, 525};
   CHECK(near(m2_capacity(pg_design({rail}))[1], 8));
   CHECK(near(m2_capacity(pg_design({rail, rail, {1200, 480, 1400, 520}}))[1], 8));
-  // An enclosure sticking out blocks 350 and 650 as well, over its length
-  // plus the end-of-line spacing on both sides.
-  CHECK(near(m2_capacity(pg_design({rail, {1200, 400, 1300, 600}}))[1], 8 - 2 * 0.22));
+  // An enclosure sticking out blocks 350 and 650 as well, for the half GCell
+  // it is in: a wire from the other side can still end before it.
+  const auto cap = m2_capacity(pg_design({rail, {1200, 400, 1300, 600}}));
+  CHECK(near(cap[0], 8) && near(cap[1], 8 - 2 * 0.5) && near(cap[2], 8));
+  // In the middle it cuts both halves; two in one half cut it once.
+  CHECK(near(m2_capacity(pg_design({{1450, 540, 1550, 560}}))[1], 9));
+  CHECK(near(m2_capacity(pg_design({{1100, 540, 1150, 560}, {1300, 540, 1350, 560}}))[1], 9.5));
   // Exactly minimum spacing to a track is legal: 50 / 2 + 50 = 75.
   CHECK(near(m2_capacity(pg_design({{0, 525, 10000, 575}}))[1], 9));
   CHECK(near(m2_capacity(pg_design({{0, 524, 10000, 576}}))[1], 7));
@@ -253,31 +260,28 @@ void test_pg_blocks_tracks() {
 }
 
 void test_pg_gaps_along_tracks() {
-  // Two via enclosures on the track at 550.
-  const auto two = [](Dbu gap) { return pg_design({{1000, 540, 1100, 560}, {1100 + gap, 540, 1200 + gap, 560}}); };
+  // Via enclosures on the track at 550, in the first halves of GCells 1 and
+  // 2. The gap between them has the second half of GCell 1.
+  const auto two = [](Dbu gap) { return pg_design({{1190, 540, 1290, 560}, {1290 + gap, 540, 1390 + gap, 560}}); };
   RouteUsageOptions o;
   CHECK(o.pg_mar_factor == 2.0 && GlobalRouterOptions{}.pg_mar_factor == 2.0);
-  // Default: closed below 2 * 60 + 2 * 200 = 520.
-  CHECK(near(m2_capacity(two(519), o)[1], 10 - 0.779));
-  CHECK(near(m2_capacity(two(520), o)[1], 10 - 0.380));
-  CHECK(near(m2_capacity(two(520), o)[0], 10 - 0.060));
-  // The factor scales the wire length only: 2 * 60 + 1 * 200 = 320.
-  o.pg_mar_factor = 1.0;
-  CHECK(near(m2_capacity(two(319), o)[1], 10 - 0.579));
-  CHECK(near(m2_capacity(two(320), o)[1], 10 - 0.380));
-  // Across a GCell border too.
-  const Design b = pg_design({{1700, 540, 1800, 560}, {2200, 540, 2300, 560}});
+  // Default: closed below 2 * 60 + 2 * 400 = 920.
+  CHECK(near(m2_capacity(two(919), o)[1], 9) && near(m2_capacity(two(919), o)[2], 9.5));
+  CHECK(near(m2_capacity(two(920), o)[1], 9.5) && near(m2_capacity(two(920), o)[2], 9.5));
+  // The factor scales the wire length only: 2 * 60 + 1.75 * 400 = 820.
+  o.pg_mar_factor = 1.75;
+  CHECK(near(m2_capacity(two(819), o)[1], 9));
+  CHECK(near(m2_capacity(two(820), o)[1], 9.5));
   o.pg_mar_factor = 2.0;
-  CHECK(near(m2_capacity(b, o)[1], 10 - 0.360) && near(m2_capacity(b, o)[2], 10 - 0.360));
   // PG metal over a macro that blocks the layer is not counted twice.
+  // The macro covers GCell 0 and the first half of GCell 1.
   Design m = pg_design({{0, 475, 10000, 525}});
-  const Id c = m.add_cell("ram", 3000, 1000, true);
+  const Id c = m.add_cell("ram", 1500, 1000, true);
   m.move_cell(c, {0, 0});
   m.flush();
-  o.macro_blocked_layers = 4;
+  o.macro_blocked_layers = 2;
   const auto cap = m2_capacity(m, o);
-  const auto plain = m2_capacity(pg_design({{0, 475, 10000, 525}}), o);
-  CHECK(cap[5] == plain[5] && cap[1] >= 0.0f);
+  CHECK(cap[0] == 0.0f && near(cap[1], 5 - 2 * 0.5) && near(cap[2], 8));
 }
 
 void test_pg_reserve() {
@@ -757,6 +761,213 @@ void test_routability_feedback_on_track_map() {
   CHECK(std::count_if(infl.begin(), infl.end(), [](double f) { return f > 1.0; }) > 0);
 }
 
+// --- Trees and L shapes -----------------------------------------------------
+
+std::vector<TreePoint> random_pins(std::mt19937& rng, int n, int side) {
+  std::vector<TreePoint> p;
+  while (static_cast<int>(p.size()) < n) {
+    const TreePoint q{static_cast<int>(rng() % static_cast<unsigned>(side)), static_cast<int>(rng() % static_cast<unsigned>(side))};
+    if (std::find(p.begin(), p.end(), q) == p.end()) p.push_back(q);
+  }
+  return p;
+}
+
+bool is_tree(const NetTree& t) {
+  if (t.edges.size() + 1 != t.pts.size()) return false;
+  std::vector<int> uf(t.pts.size());
+  std::iota(uf.begin(), uf.end(), 0);
+  auto find = [&](int a) {
+    while (uf[static_cast<std::size_t>(a)] != a) a = uf[static_cast<std::size_t>(a)];
+    return a;
+  };
+  for (const auto& [a, b] : t.edges) {
+    if (find(a) == find(b)) return false;
+    uf[static_cast<std::size_t>(find(a))] = find(b);
+  }
+  return true;
+}
+
+/// Length of the shortest Steiner tree: Dreyfus-Wagner on the Hanan grid.
+int optimal_length(const std::vector<TreePoint>& p) {
+  std::vector<int> xs, ys;
+  for (TreePoint q : p) xs.push_back(q.x), ys.push_back(q.y);
+  std::vector<TreePoint> g;
+  for (int x : xs)
+    for (int y : ys)
+      if (std::find(g.begin(), g.end(), TreePoint{x, y}) == g.end()) g.push_back({x, y});
+  const std::size_t k = p.size(), n = g.size();
+  std::vector<std::vector<int>> dp(std::size_t{1} << k, std::vector<int>(n, 1 << 28));
+  for (std::size_t s = 1; s < dp.size(); ++s) {
+    std::vector<int> join(n, 1 << 28);
+    for (std::size_t v = 0; v < n; ++v) {
+      for (std::size_t i = 0; i < k; ++i)
+        if (s == std::size_t{1} << i) join[v] = tree_dist(p[i], g[v]);
+      for (std::size_t a = (s - 1) & s; a > 0; a = (a - 1) & s) join[v] = std::min(join[v], dp[a][v] + dp[s ^ a][v]);
+    }
+    for (std::size_t v = 0; v < n; ++v)
+      for (std::size_t u = 0; u < n; ++u) dp[s][v] = std::min(dp[s][v], join[u] + tree_dist(g[u], g[v]));
+  }
+  return *std::min_element(dp.back().begin(), dp.back().end());
+}
+
+void test_steiner_trees() {
+  std::mt19937 rng(3);
+  double sum = 0, best = 0;
+  for (int i = 0; i < 400; ++i) {
+    const int n = 3 + i % 5;  // 3..7
+    const auto p = random_pins(rng, n, 30);
+    const NetTree t = steiner_tree(p);
+    CHECK(is_tree(t) && t.pins == n);
+    const int o = optimal_length(p);
+    CHECK(t.length() >= o && t.length() <= spanning_tree(p).length());
+    if (n <= 4) CHECK(t.length() == o);
+    sum += static_cast<double>(t.length());
+    best += o;
+  }
+  std::fprintf(stderr, "  3-7 pins: %.3f%% above optimal\n", 100.0 * (sum / best - 1.0));
+  CHECK(sum < 1.01 * best);
+  double st = 0, mst = 0;
+  for (int n : {10, 12, 20, 40, 100, 300}) {
+    const auto p = random_pins(rng, n, 200);
+    const NetTree t = steiner_tree(p);
+    CHECK(is_tree(t));
+    std::vector<int> deg(t.pts.size(), 0);
+    for (const auto& [a, b] : t.edges) ++deg[static_cast<std::size_t>(a)], ++deg[static_cast<std::size_t>(b)];
+    for (std::size_t s = static_cast<std::size_t>(t.pins); s < deg.size(); ++s) CHECK(deg[s] >= 3);
+    CHECK(t.length() <= spanning_tree(p).length());
+    st += static_cast<double>(t.length());
+    mst += static_cast<double>(spanning_tree(p).length());
+  }
+  std::fprintf(stderr, "  10-300 pins: %.1f%% shorter than spanning trees\n", 100.0 * (1.0 - st / mst));
+  CHECK(st < 0.92 * mst);
+}
+
+void test_steiner_points_avoid_bad_gcells() {
+  const std::vector<TreePoint> p{{0, 0}, {10, 0}, {5, 8}};
+  const NetTree good = steiner_tree(p);
+  CHECK(good.steiner_points() == 1 && good.pts[3] == (TreePoint{5, 0}) && good.length() == 18);
+  // Blocked: next to it, at the lowest cost.
+  NetTree t = good;
+  SteinerFix f = fix_steiner_points(t, 6, [](TreePoint q, int) { return q != TreePoint{5, 0}; });
+  CHECK(f.moved == 1 && f.dropped == 0 && is_tree(t) && t.length() == 19);
+  // Nothing free nearby: direct connections, a spanning tree again.
+  t = good;
+  f = fix_steiner_points(t, 6, [](TreePoint, int) { return false; });
+  CHECK(f.moved == 0 && f.dropped == 1 && t.steiner_points() == 0 && is_tree(t));
+  CHECK(t.length() == spanning_tree(p).length());
+}
+
+void test_l_shapes_share_wire() {
+  // From (5, 0) up to (0, 6) and up to (10, 6): both go up first and share
+  // the vertical wire. Chosen one by one, ties go to the horizontal leg.
+  NetTree t;
+  t.pts = {{5, 0}, {0, 6}, {10, 6}};
+  t.pins = 3;
+  t.edges = {{0, 1}, {2, 0}};
+  std::vector<char> v;
+  choose_l_shapes(t, [](std::size_t, bool) { return 0.0; }, v);
+  CHECK(v[0] == 1 && v[1] == 0);  // the second edge starts at its far end
+  // Against all choices on random trees: the most shared wire at the points.
+  std::mt19937 rng(7);
+  for (int i = 0; i < 300; ++i) {
+    const NetTree m = spanning_tree(random_pins(rng, 2 + i % 7, 12));
+    std::vector<double> c(2 * m.edges.size());
+    for (double& x : c) x = static_cast<double>(rng() % 4);
+    auto value = [&](const std::vector<char>& s) {
+      double sum = 0;
+      for (std::size_t e = 0; e < s.size(); ++e) sum += c[2 * e + static_cast<std::size_t>(s[e])];
+      for (int p = 0; p < static_cast<int>(m.pts.size()); ++p) {
+        int far[4] = {0, 0, 0, 0};
+        for (std::size_t e = 0; e < s.size(); ++e) {
+          const auto [a, b] = m.edges[e];
+          if (a != p && b != p) continue;
+          const TreePoint from = m.pts[static_cast<std::size_t>(p)], to = m.pts[static_cast<std::size_t>(a == p ? b : a)];
+          const auto [d, l] = detail::first_leg(from, to, (a == p) == (s[e] != 0));
+          sum -= std::min(far[d], l);
+          far[d] = std::max(far[d], l);
+        }
+      }
+      return sum;
+    };
+    choose_l_shapes(m, [&](std::size_t e, bool vert) { return c[2 * e + vert]; }, v);
+    double best = 1e9;
+    for (unsigned k = 0; k < 1u << m.edges.size(); ++k) {
+      std::vector<char> s(m.edges.size());
+      for (std::size_t e = 0; e < s.size(); ++e) s[e] = static_cast<char>(k >> e & 1u);
+      best = std::min(best, value(s));
+    }
+    CHECK(std::abs(value(v) - best) < 1e-9);
+  }
+}
+
+bool same_routes(const Design& d, const GlobalRouter& a, const GlobalRouter& b) {
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+    if (!std::ranges::equal(a.net_edges(n), b.net_edges(n)) || !std::ranges::equal(a.net_layers(n), b.net_layers(n))) return false;
+  return true;
+}
+
+void test_pattern_overlap_shortens_wires() {
+  const Design d = make(3000);
+  GlobalRouterOptions o = opts();
+  GlobalRouter joint(o);
+  o.pattern_overlap = false;
+  GlobalRouter single(o);
+  const auto a = joint.run_stage(d, RouteStage::Pattern), b = single.run_stage(d, RouteStage::Pattern);
+  CHECK(a.wirelength < b.wirelength);
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) CHECK(connected(d, joint, n));
+}
+
+void test_route_stages() {
+  Design d = make(3000, 1300);
+  GlobalRouter full(opts()), r(opts());
+  full.route(d);
+  bool threw = false;
+  try {
+    r.run_stage(d, RouteStage::RipupReroute);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && !r.complete());
+  // The steps one by one give the full route.
+  const auto p = r.run_stage(d, RouteStage::Pattern);
+  CHECK(p.steiner_points == 0 && r.routes_current(d) && !r.complete());
+  const auto q = r.run_stage(d, RouteStage::RipupReroute);
+  CHECK(q.total_overflow <= p.total_overflow);
+  r.run_stage(d, RouteStage::LayerAssign);
+  CHECK(r.complete() && same_routes(d, r, full));
+  // More rip-up and reroute on routes with layers keeps the layers.
+  r.run_stage(d, RouteStage::RipupReroute);
+  CHECK(r.complete() && r.shapes(d) != nullptr);
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) CHECK(connected(d, r, n));
+
+  // Steiner trees: routes stay until the next pattern step; the same result
+  // for any thread count; a plain route goes back to spanning trees.
+  const int threads = par::num_threads();
+  std::vector<GlobalRouter> rs;
+  for (int t : {1, 3, 8}) {
+    par::set_num_threads(t);
+    GlobalRouter s = full;
+    const auto tr = s.run_stage(d, RouteStage::Steiner);
+    CHECK(tr.steiner_points > 0 && tr.wirelength < tr.spanning_length);
+    CHECK(s.has_steiner_trees() && same_routes(d, s, full));
+    CHECK(s.run_stage(d, RouteStage::Pattern).steiner_points > 0);
+    s.run_stage(d, RouteStage::RipupReroute);
+    s.run_stage(d, RouteStage::LayerAssign);
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) CHECK(connected(d, s, n));
+    rs.push_back(std::move(s));
+  }
+  par::set_num_threads(threads);
+  CHECK(same_routes(d, rs[0], rs[1]) && same_routes(d, rs[0], rs[2]) && !same_routes(d, rs[0], full));
+  rs[0].route(d);
+  CHECK(!rs[0].has_steiner_trees() && same_routes(d, rs[0], full));
+
+  // Moved cells: the routes no longer fit.
+  const Rect die = d.die();
+  for (Id c = 0; c < 50; ++c) d.move_cell(c, {die.xhi - d.cell(c).loc.x - 2000, d.cell(c).loc.y});
+  d.flush();
+  CHECK(!r.routes_current(d));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -778,6 +989,11 @@ int main(int argc, char** argv) {
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},
       {"update_follows_design_changes", test_update_follows_design_changes},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
+      {"steiner_trees", test_steiner_trees},
+      {"steiner_points_avoid_bad_gcells", test_steiner_points_avoid_bad_gcells},
+      {"l_shapes_share_wire", test_l_shapes_share_wire},
+      {"pattern_overlap_shortens_wires", test_pattern_overlap_shortens_wires},
+      {"route_stages", test_route_stages},
       {"cancel_leaves_consistent_state", test_cancel_leaves_consistent_state},
       {"route_usage_matches_stats", test_route_usage_matches_stats},
       {"wire_widths", test_wire_widths},

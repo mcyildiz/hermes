@@ -90,6 +90,7 @@ struct PlacementResult {
   double overflow = 0.0;             ///< Routing (congestion map) overflow.
   double max_utilization = 0.0;
   double density_overflow = 0.0;     ///< Global-placement density overflow at exit.
+  bool diverged = false;             ///< Global placement ran away (warning PLC-0007): HPWL is far too long.
   double global_hpwl = 0.0;          ///< HPWL right after global placement.
   /// Fraction of std-cell area on (legalized) macros before refinement, and
   /// the refinement iterations run (0 = skipped).

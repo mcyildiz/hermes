@@ -607,7 +607,22 @@ net already has costs nothing. `gr.debug.pattern_overlap = false` goes back to
 choosing connection by connection; `gr.private.pattern_congestion` gives
 congestion a weight in the shared choice.
 
-**Steiner trees** are made on request only, for a pattern step run by hand:
+**Nets inside one GCell** have no edge in the GCell graph. They get a Steiner
+tree on their real pin positions, with L shapes that share wire, on the lowest
+routing layer of each direction, and take no tracks from the graph.
+
+**Pin connections.** For longer nets the graph's route only says which GCells a
+wire runs through. The real wires follow from it: each straight wire goes where
+it makes the net shortest inside its row or column of GCells, and each pin joins
+the nearest wire of its net, whether that is a passing wire or one that joins
+another pin. This changes neither the route nor the overflow. Wirelength, vias,
+the QoR report and the GUI all use the real wires; `gcell_wirelength` is the old
+length from GCell center to GCell center. When a cell moves inside its GCells,
+`update()` redoes only these wires. Route files for the ISPD 2008 script keep
+the center-to-center routes and leave out nets inside one GCell: that format has
+only tile-to-tile routes, for every router.
+
+**Steiner trees** for longer nets are made on request only, for a pattern step run by hand:
 
 ```
 global_route steiner         # trees, with their length against the MST
@@ -864,12 +879,12 @@ ones to see (**All layers** / **No layers**; console: `layer M3 on`,
 wires in the whole design.
 
 When a routing job ends, `GlobalRouter::shapes` makes an immutable copy of all
-routes (`RouteShapes`, 10 bytes per wire), so drawing never touches the router.
+routes (`RouteShapes`, 16 bytes per wire), so drawing never touches the router.
 After an edit the old wires stay, with a note to route again; a new placement
-drops them. A global route goes from GCell center to GCell center and has no
-track, so the GUI shifts each net as a whole by less than half a GCell: nets stay
-in their GCells and can be told apart and clicked. A net whose pins are all in
-one GCell has no global route and no wire.
+drops them. Wires are drawn at their real positions and end on the pins. They
+have no track yet, so wires of different nets may lie on each other. Selecting a
+net whose cells moved since the route adds a thin line from each such pin to the
+nearest wire.
 
 Every wire has a width (`WireSegment::width`, database units) and is drawn at
 that width, but never thinner than a visible line. The width comes from the

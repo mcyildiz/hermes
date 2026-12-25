@@ -174,11 +174,13 @@ void write_ispd_routes(const Design& d, const GlobalRouter& router, const std::s
     };
     for (std::size_t n = b * per; n < std::min(nn, (b + 1) * per); ++n) {
       const Id net = static_cast<Id>(n);
-      if (d.net(net).removed) continue;
+      // Nets inside one tile do not belong in the file: the contest's format
+      // only has routes from tile to tile.
+      if (d.net(net).removed || router.net_edges(net).empty()) continue;
       wires.clear();
       vias.clear();
-      router.net_shapes(d, net, wires, &vias);
-      if (wires.empty()) continue;  // All pins in one tile, or not routed.
+      router.net_gcell_shapes(d, net, wires, &vias);
+      if (wires.empty()) continue;
       out += d.net_name(net);
       out += ' ';
       put_int(out, net);

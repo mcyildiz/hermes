@@ -5,9 +5,8 @@
 //
 // RouteShapes is an immutable copy of every net's route (GlobalRouter::
 // shapes()), so it can be read from any thread while the router works on.
-// Global routes run from GCell center to GCell center; they have a layer but
-// no track inside the GCell. Coordinates are therefore stored as GCell
-// indices (10 bytes per wire, 6 per via).
+// Wires connect the pins at their real positions. They have a layer but no
+// track: wires of different nets may lie on each other.
 
 #include <cstdint>
 #include <span>
@@ -33,17 +32,21 @@ struct ViaShape {
 
 class RouteShapes {
  public:
-  /// A straight wire from GCell (x0, y0) to (x1, y1), x0 <= x1, y0 <= y1.
+  /// A straight wire, in DBU from the lower left corner of grid().region().
   struct Wire {
-    std::uint16_t x0, y0, x1, y1;
+    std::int32_t x, y;        ///< Its left or lower end.
+    std::int32_t length;      ///< Upwards if vertical, else to the right.
     std::uint16_t layer;      ///< Index into stack().layers.
+    std::uint16_t vertical;
+    std::int32_t x1() const { return vertical ? x : x + length; }
+    std::int32_t y1() const { return vertical ? y + length : y; }
   };
-  /// Vias at GCell (x, y) from layer lo up to layer hi.
+  /// Vias at (x, y) from layer lo up to layer hi.
   struct Via {
-    std::uint16_t x, y;
-    std::uint8_t lo, hi;
+    std::int32_t x, y;
+    std::uint16_t lo, hi;
   };
-  static_assert(sizeof(Wire) == 10 && sizeof(Via) == 6);
+  static_assert(sizeof(Wire) == 16 && sizeof(Via) == 12);
 
   const LayerStack& stack() const { return stack_; }
   const BinGrid& grid() const { return grid_; }
@@ -53,7 +56,7 @@ class RouteShapes {
   /// Wires of the whole design on one layer.
   std::size_t wires_on(int layer) const { return per_layer_[static_cast<std::size_t>(layer)]; }
 
-  /// Empty for a net the router does not know, or one inside a single GCell.
+  /// Empty for a net without a route.
   std::span<const Wire> wires(Id net) const { return slice(wires_, wire_begin_, net); }
   std::span<const Via> vias(Id net) const { return slice(vias_, via_begin_, net); }
 

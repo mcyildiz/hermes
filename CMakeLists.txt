@@ -64,6 +64,7 @@ add_library(hermes_core
   src/route/route_usage.cpp
   src/route/pg_capacity.cpp
   src/route/route_graph.cpp
+  src/route/net_tree.cpp
   src/qor/qor.cpp
   src/track/run_tracker.cpp
   src/track/http_post.cpp

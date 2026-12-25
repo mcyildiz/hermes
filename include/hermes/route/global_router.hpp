@@ -16,8 +16,11 @@
 // neighbouring GCells, its capacity the sum over the layers of that
 // direction of the tracks crossing it (layer_capacity(), the same numbers
 // the QoR report uses). Nets are decomposed into two-pin connections by a
-// rectilinear MST over their pin GCells (TODO: RSMT/FLUTE). The initial
-// route picks the cheapest L or Z pattern per connection, in rounds that
+// rectilinear MST over their pin GCells. The initial route chooses the L
+// shapes of all connections of a net together, so that those leaving a pin on
+// the same side share wire; connections that share none take the cheapest L or
+// Z, where wire the net already has is free. Congestion only breaks ties in
+// the shared choice: rip-up and reroute resolves it. Nets go in rounds that
 // read a frozen usage (deterministic, parallel). Rip-up and reroute then
 // repeats, while edges overflow: raise history cost on overflowed edges,
 // rip up the nets that use them and reroute them with A* in their box plus a
@@ -90,6 +93,14 @@ struct GlobalRouterOptions {
 
   // --- Routing --------------------------------------------------------------
   int initial_rounds = 8;           ///< Pattern-route rounds (each reads the usage of the previous ones).
+  /// Pattern route: choose the L shapes of a net's connections together, so
+  /// that connections leaving a pin on the same side share their wire; off:
+  /// one by one, each sharing only with those before it.
+  bool pattern_overlap = true;
+  /// Weight of congestion against shared wire in that choice. 1: as much as
+  /// in the other pattern costs. 0: congestion only decides between choices
+  /// of equal length (rip-up and reroute resolves it later).
+  double pattern_congestion = 0.0;
   int max_iterations = 60;          ///< Rip-up and reroute iterations (full route).
   int maze_margin = 8;              ///< GCells added around a connection's box for the A* search.
   /// Rip-up and reroute only the part of a net around its overflowed edges
@@ -139,7 +150,23 @@ struct GlobalRouteResult {
   std::size_t nets_routed = 0;
   bool cancelled = false;
   std::vector<par::StageTime> stages;  ///< Time per stage of a full route, in order.
+  // Steiner trees (RouteStage::Steiner, and Pattern on them):
+  std::size_t steiner_points = 0;
+  std::size_t steiner_moved = 0;    ///< Moved off blocked or full GCells.
+  std::size_t steiner_dropped = 0;  ///< No good GCell nearby: neighbours joined directly.
+  double spanning_length = 0.0;     ///< RouteStage::Steiner: spanning trees of the same nets, DBU (wirelength: the Steiner trees).
 };
+
+/// The steps of a full route, to run one at a time (run_stage()).
+enum class RouteStage {
+  /// Steiner trees for all nets, kept for the next Pattern. Not part of a
+  /// full route, which splits nets by spanning trees. Routes stay as they are.
+  Steiner,
+  Pattern,       ///< New L and Z routes for all nets, on the Steiner trees if there are any.
+  RipupReroute,  ///< Resolves overflow, continuing from the current routes, costs and penalty.
+  LayerAssign,   ///< Puts the routes on layers.
+};
+const char* route_stage_name(RouteStage s);
 
 /// An incremental request. `nets` are ripped up (inside `fence`) and
 /// rerouted; then, with `repair`, the overflow they caused nearby (on edges
@@ -202,6 +229,17 @@ class GlobalRouter {
   /// route(), then fills `map` (rebuilt with make_map() if its grid differs)
   /// with the routed 2-D demand, in the map's units.
   GlobalRouteResult route(const Design& design, CongestionMap& map, RunControl* ctl = nullptr);
+
+  /// One step of a full route. RipupReroute and LayerAssign throw
+  /// std::runtime_error without routes for the design as it is now. A
+  /// Steiner point never binds later steps: rip-up and reroute connects pins.
+  GlobalRouteResult run_stage(const Design& design, RouteStage stage, RunControl* ctl = nullptr);
+  /// Routes exist and have layers: not left halfway by run_stage() or a cancel.
+  bool complete() const;
+  /// The routes match the design's pins and macros, and the options that make
+  /// the grid and its capacity.
+  bool routes_current(const Design& design) const;
+  bool has_steiner_trees() const;
 
   // --- Incremental ------------------------------------------------------------
   RerouteResult reroute(const Design& design, const RerouteRequest& req, RunControl* ctl = nullptr);

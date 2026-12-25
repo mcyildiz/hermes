@@ -43,6 +43,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `global_place [...]` | Global placement only |
 | `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted (see Congestion) |
+| `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [clock=PS]` | STA on the current placement: WNS / TNS |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
 | `flow` | `place` + `global_route` + `timing` + `qor` in one job |
@@ -523,6 +524,41 @@ io.save_design(d, "run.hdb", note="after GP", extra={"state": b"..."})
 d2, extra = io.load_design("run.hdb")
 io.write_design(d, "out.def")                       # or .pl, .aux, .hdb
 ```
+
+## Net trees
+
+A net is split into two-pin connections by a rectilinear minimum spanning tree
+(MST) over the GCells of its pins. Every connection then ends at pins, never at
+a made-up point that could sit on a blockage.
+
+**Shared wire.** The pattern step picks the L shapes of all connections of a
+net together (dynamic programming over the tree), so that connections leaving a
+pin on the same side run on one wire as far as they can. Congestion only
+decides between choices of equal length; rip-up and reroute resolves overflow
+later. Connections that share nothing take the cheapest L or Z, where wire the
+net already has costs nothing. `gr.debug.pattern_overlap = false` goes back to
+choosing connection by connection; `gr.private.pattern_congestion` gives
+congestion a weight in the shared choice.
+
+**Steiner trees** are made on request only, for a pattern step run by hand:
+
+```
+global_route steiner         # trees, with their length against the MST
+global_route pattern         # L and Z routes on them
+global_route ripup_reroute   # repeat for more iterations
+global_route layer_assign
+```
+
+Up to 9 pin GCells: iterated 1-Steiner on the Hanan grid (optimal up to 4).
+Above: edge substitution (Borah, Owens, Irwin) from the MST. FLUTE is not used.
+A Steiner point needs a free track on as many sides as it has connections (at
+most 4). If it does not have them, because of a blockage or of nets routed
+before, it moves to the GCell within 6 that keeps the net shortest. If none is
+shorter than doing without the point, the point is removed and its neighbours
+are joined directly, as in an MST. Rip-up and reroute connects pins and does
+not hold on to Steiner points.
+
+A plain `global_route` drops the Steiner trees and uses the MST.
 
 ## QoR report
 

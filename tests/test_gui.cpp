@@ -632,6 +632,22 @@ void test_step_commands() {
   run_script(sr, ctx, reg);
   CHECK(!s.last_route()->incremental);
 
+  // One routing step at a time.
+  CHECK(!reg.run(ctx, "global_route sideways").ok);
+  CHECK(!reg.run(ctx, "global_route pattern mode=full").ok);
+  sr.push("global_route steiner");
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && s.last_route()->stage == RouteStage::Steiner && s.routes());
+  sr.push("global_route pattern");
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && !s.routes());  // no layers yet, nothing to draw
+  sr.add({"global_route ripup_reroute rrr_iters=5", "global_route layer_assign"});
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && s.routes() && !s.routes_stale());
+  sr.add({"global_route pattern", "global_route"});  // left halfway: a full route
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && !s.last_route()->incremental && !s.last_route()->stage && s.routes());
+
   // A failing command stops the script; the rest does not run.
   std::vector<std::string> seen;
   sr = ScriptRunner{};

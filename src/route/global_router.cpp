@@ -11,6 +11,7 @@
 #include <numeric>
 #include <queue>
 
+#include "hermes/config/declare.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
@@ -2021,5 +2022,65 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
   u.layers_estimated = any_unassigned;
   return u;
 }
+
+// --- Options -------------------------------------------------------------------
+
+namespace {
+const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, [](auto& o) {
+  using R = GlobalRouterOptions;
+  o.user("grid_x", &R::grid_x, "GCells across; 0 = automatic", at_least(0)).shorts({"grid"});
+  o.user("grid_y", &R::grid_y, "GCells up; 0 = automatic", at_least(0)).shorts({"grid"});
+  o.user("gcell_rows", &R::gcell_rows, "Automatic grid: GCell side in row heights", above(0)).shorts({"gcell_rows"});
+  o.user("first_routing_layer", &R::first_routing_layer, "Lowest layer used for routing; 0 = the bottom one", at_least(0));
+  o.user("max_iterations", &R::max_iterations, "Most rip-up and reroute iterations of a full route", at_least(0)).shorts({"rrr_iters"});
+  o.user("stall_iterations", &R::stall_iterations, "Stop when this many iterations gain too little; 0 = never", at_least(0));
+  o.user("stall_min_gain", &R::stall_min_gain, "The overflow reduction those iterations must reach (0.03 = 3%)", at_least(0));
+  o.user("repair_iterations", &R::repair_iterations, "Most repair iterations after an incremental route", at_least(0));
+  o.debug("layer_assignment", &R::layer_assignment, "Put wires on layers; false = no layers, no wires in the GUI").shorts({"layer_assignment"});
+  o.debug("local_rrr", &R::local_rrr, "Reroute only the part of a net near overflow, not the whole net");
+  o.debug("max_grid", &R::max_grid, "Automatic grid: most GCells per side", at_least(1));
+  o.priv("initial_rounds", &R::initial_rounds, "Pattern routing rounds", at_least(1));
+  o.priv("maze_margin", &R::maze_margin, "GCells searched around a connection", at_least(0));
+  o.priv("rrr_margin", &R::rrr_margin, "GCells rerouted around overflow (local_rrr)", at_least(0));
+  o.priv("history_increment", &R::history_increment, "History cost per overflowed track and iteration", at_least(0));
+  o.priv("overflow_penalty", &R::overflow_penalty, "First penalty per overflowed track", at_least(0));
+  o.priv("penalty_growth", &R::penalty_growth, "Penalty factor per iteration", above(0));
+  o.priv("max_penalty", &R::max_penalty, "Largest penalty", at_least(0));
+  o.priv("incremental_penalty", &R::incremental_penalty, "Penalty for incremental routes; 0 = that of the last full route", at_least(0));
+  o.priv("chunk_nets", &R::chunk_nets, "Nets rerouted at once; changes the result and the run time", at_least(1));
+  o.priv("max_retries", &R::max_retries, "Conflicts after which a net's route is taken anyway", at_least(0));
+  o.priv("bend_cost", &R::bend_cost, "Pattern routing cost per bend", at_least(0));
+  o.priv("big_net_pins", &R::big_net_pins, "Nets with more pins search from one pin only", at_least(0));
+  o.priv("repair_margin", &R::repair_margin, "GCells around rerouted nets checked for overflow", at_least(0));
+});
+
+// How the design is turned into routing capacity.
+const OptionArea<GlobalRouterOptions> kModelOptions("db.model", "Design modeling", 30, [](auto& o) {
+  using R = GlobalRouterOptions;
+  o.user("macro_blocked_layers", &R::macro_blocked_layers, "Routing layers that macros block, from the bottom", at_least(0));
+  o.user("pg_mar_factor", &R::pg_mar_factor,
+         "Gap between PG shapes used only from 2 x end-of-line spacing + this x the shortest legal wire", at_least(0))
+      .shorts({"pg_mar_factor"});
+  o.custom(OptionLevel::User, "pg_reserve", "list",
+           [](R& r, const OptionValue& v) {
+             std::vector<double> shares;
+             for (const std::string& t : v.as_items()) {
+               const double x = OptionValue::number(t);
+               OptionRange{0, 100}.check(x, t);
+               shares.push_back(x / 100.0);
+             }
+             r.pg_reserve = std::move(shares);
+           },
+           [](const R& r) {
+             std::string s;
+             for (double x : r.pg_reserve) s += std::format("{}{:.6g}", s.empty() ? "" : ", ", x * 100.0);
+             return "[" + s + "]";
+           },
+           "Percent of tracks kept free for power/ground without PG shapes: one number, or one per layer from the bottom")
+      .shorts({"pg_reserve"});
+  o.priv("capacity_per_gcell", &R::capacity_per_gcell, "Placer's congestion map: one capacity for all GCells (DBU of wire); 0 = from the layers", at_least(0));
+  o.priv("macro_blockage", &R::macro_blockage, "Share of that capacity macros block", OptionRange{0, 1});
+});
+}  // namespace
 
 }  // namespace hermes

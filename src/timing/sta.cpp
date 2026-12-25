@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "hermes/config/declare.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/par/parallel.hpp"
 
@@ -52,5 +53,15 @@ double WireDelaySta::net_criticality(Id net) const {
   if (net < 0 || net >= static_cast<Id>(criticality_.size())) return 0.0;
   return criticality_[net];
 }
+
+// --- Options -------------------------------------------------------------------
+
+namespace {
+const OptionArea<TimingOptions> kTimingOptions("sta", "Timing", 40, [](auto& o) {
+  o.user("clock_period_ps", &TimingOptions::clock_period_ps, "Clock period, ps", above(0)).shorts({"clock"});
+  o.user("wire_delay_ps_per_dbu", &TimingOptions::wire_delay_ps_per_dbu, "Wire delay, ps per database unit", at_least(0))
+      .shorts({"wire_delay"});
+});
+}  // namespace
 
 }  // namespace hermes

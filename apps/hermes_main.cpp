@@ -8,7 +8,8 @@
 //   hermes shell [<input>]            same as --no-gui without commands
 //   hermes mcp [<input>]              MCP server for AI assistants (Claude Code, ...)
 //
-// Log options (--log, --log-file, -q, ...) may appear anywhere on the line.
+// Everything else is an option in a file (hermes.cfg, or --config FILE):
+// hermes/config/config.hpp. `hermes config` lists them all.
 
 #include "apps/assist_cli.hpp"
 
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -29,11 +31,13 @@
 #include "assist/tools.hpp"
 #include "gui/scene/commands.hpp"
 #include "gui/scene/session.hpp"
+#include "hermes/config/config.hpp"
 #include "hermes/core/json.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/io/registry.hpp"
 #include "hermes/log/log.hpp"
+#include "hermes/log/log_options.hpp"
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/qor/qor.hpp"
@@ -59,14 +63,15 @@ void usage() {
       "  hermes <input> -s flow.cmd       ... then run a command file (one command per line)\n"
       "  hermes <input> --no-gui -s flow.cmd   batch: no window; run the commands, then exit\n"
       "  hermes <input> --no-gui          interactive console without a window (same commands)\n"
-      "  hermes load <input> [--opt K=V]              read only: summary + load time\n"
-      "  hermes convert <input> <output>... [--opt K=V]   write .hdb .def .pl or .aux\n"
+      "  hermes config [FILE] [--debug] [--all]       write an option file with every option explained\n"
+      "  hermes load <input>                          read only: summary + load time\n"
+      "  hermes convert <input> <output>...           write .hdb .def .pl or .aux\n"
       "  hermes detect <input>                        show which files would be read\n"
       "  hermes info <file.hdb>                       design-file header and sections\n"
-      "  hermes formats                               list readers and writers\n"
+      "  hermes formats | log-channels                list readers and writers | log channels\n"
       "  hermes mcp [<input>] [--allow-edits]         MCP server on stdio for AI assistants (read-only by default)\n"
       "  hermes ai init|status|privacy|mcp-config     set up the optional AI assistant\n"
-      "  hermes --log-channels | --version | --help\n"
+      "  hermes --version | --help\n"
       "\n"
       "input: a directory, a manifest file (hermes.inputs), or a .def / .aux / .hdb file.\n"
       "  In a directory, a 'hermes.inputs' manifest decides what is read, e.g.\n"
@@ -87,35 +92,21 @@ void usage() {
       "  Steps run as background jobs (the GUI stays usable). In a command file each step waits\n"
       "  for the previous one; in the GUI console a step typed while a job runs is queued.\n"
       "\n"
-      "options:\n"
+      "options (one dash works too: -config, -no-gui):\n"
+      "  --config FILE        option file; without it, hermes.cfg in the current directory if there is one\n"
+      "  --set NAME=VALUE     set one option for this run, e.g. --set pl.user.density=0.7; repeatable\n"
       "  -c, --commands \"A; B\"  commands to run after the design is loaded; repeatable\n"
       "  -s, --script FILE    command file to run (after the design is loaded); repeatable\n"
       "  --no-gui             no window: with commands, run them and exit (batch, exit code 1 on\n"
       "                       a failed command); without, an interactive console\n"
       "  --exit               GUI: quit when the commands are done\n"
-      "  --opt K=V            reader option, e.g. bookshelf.scale=10, def.allow_unknown_macros=1\n"
-      "  --threads N          worker threads (default: all; env HERMES_THREADS)\n"
-      "  --synth N[:ordered|random|unplaced]  start from a synthetic design instead of an input\n"
-      "  --size WxH, --hidden, --screenshot FILE   GUI window options (as hermes_gui)\n"
-      "  Long options also work with one dash (-script, -no-gui, -exit), as in other EDA tools.\n"
+      "  --threads N          worker threads (default: all)\n"
+      "  -q, --quiet          console shows warnings and errors only\n"
       "\n"
-      "run tracking (batch runs are recorded; see tools/hermes_dashboard.py):\n"
-      "  --track-db PATH    run database (default ~/.hermes/runs.db; env HERMES_RUNS_DB)\n"
-      "  --no-track         do not record this run\n"
-      "  --track-server URL also push the run live to a dashboard server, e.g. http://host:8765\n"
-      "                     (env HERMES_TRACK_SERVER; token: --track-token or HERMES_TRACK_TOKEN)\n"
-      "  --run-name NAME    label shown in the dashboard\n"
-      "  --tag TAG          tag for filtering/comparing runs; repeatable\n"
-      "\n"
-      "log options (anywhere on the line; also: environment variable HERMES_LOG=SPEC):\n"
-      "  --log SPEC        levels, e.g. 'warn,place=info,place.gp=debug,route.tree=trace'\n"
-      "                    (off error warn info verbose debug trace; CHAN=inherit clears)\n"
-      "  --log-msg ID=V    message control: V = on | off | N (print at most N times)\n"
-      "                    | unlimited; ID '*' sets the default cap for all ids\n"
-      "  --log-file PATH   also write a text log (all enabled levels, with timestamps)\n"
-      "  --log-json PATH   also write JSON lines (one object per message)\n"
-      "  --log-time        prefix console lines with elapsed time and thread\n"
-      "  -q, --quiet       console shows warnings and errors only");
+      "Everything else (placement, routing, GUI, log, run tracking, ...) is set in the option file:\n"
+      "  hermes config hermes.cfg     writes one with every option, its default and what it does\n"
+      "While hermes runs, 'options' lists them, 'set NAME VALUE' and 'reset NAME' change them.\n"
+      "Batch runs are recorded; tools/dashboard/hermes_dashboard.py shows them.");
 }
 
 namespace fs = std::filesystem;
@@ -132,12 +123,13 @@ struct RunArgs {
   std::string input;
   std::vector<std::string> lefs;
   std::string def;
-  io::Options opts;
+  io::Options opts;  ///< io.* options.
 };
 
 /// Arguments of load/convert. `positional` collects bare words.
-RunArgs parse_run_args(int argc, char** argv, int i, std::vector<std::string>* positional) {
+RunArgs parse_run_args(const Config& cfg, int argc, char** argv, int i, std::vector<std::string>* positional) {
   RunArgs a;
+  a.opts = cfg.of<io::Options>();
   for (; i < argc; ++i) {
     const std::string_view s = argv[i];
     const auto value = [&]() -> std::string {
@@ -146,8 +138,6 @@ RunArgs parse_run_args(int argc, char** argv, int i, std::vector<std::string>* p
     };
     if (s == "--lef") a.lefs.push_back(value());
     else if (s == "--def") a.def = value();
-    else if (s == "--opt") a.opts.set(value());
-    else if (s == "--threads") par::set_num_threads(std::stoi(value()));
     else if (!s.empty() && s[0] == '-') throw std::invalid_argument("unknown option " + std::string(s));
     else if (positional) positional->push_back(std::string(s));
     else if (a.input.empty()) a.input = std::string(s);
@@ -200,9 +190,9 @@ int cmd_load(const RunArgs& a) {
   return 0;
 }
 
-int cmd_convert(int argc, char** argv, int i) {
+int cmd_convert(const Config& cfg, int argc, char** argv, int i) {
   std::vector<std::string> pos;
-  RunArgs a = parse_run_args(argc, argv, i, &pos);
+  RunArgs a = parse_run_args(cfg, argc, argv, i, &pos);
   if (a.def.empty()) {
     if (pos.size() < 2) throw std::invalid_argument("convert needs an input and at least one output");
     a.input = pos[0];
@@ -269,24 +259,18 @@ std::string env_or(const char* name, const std::string& v) {
 
 struct SessionArgs {
   std::string input;
-  std::string synth;
-  io::Options opts;
+  Config config;
+  std::string config_file;
   std::vector<std::string> commands;  ///< From -c and -s, in order.
   bool no_gui = false;
   bool exit_after = false;
-  int threads = 0;
-  // GUI window.
-  int width = 1600, height = 1000;
-  bool hidden = false;
-  std::string screenshot;
-  // Run tracking (batch).
-  bool track = true;
-  std::string track_db, track_server, track_token, run_name;
-  std::vector<std::string> tags;
 };
 
-SessionArgs parse_session_args(const std::vector<std::string>& args) {
+SessionArgs parse_session_args(const CommandLine& cl) {
+  const std::vector<std::string>& args = cl.rest;
   SessionArgs a;
+  a.config = cl.config;
+  a.config_file = cl.config_file;
   for (std::size_t i = 0; i < args.size(); ++i) {
     std::string s = args[i];
     const auto value = [&]() -> std::string {
@@ -307,32 +291,8 @@ SessionArgs parse_session_args(const std::vector<std::string>& args) {
       a.no_gui = false;
     } else if (s == "--exit") {
       a.exit_after = true;
-    } else if (s == "--opt") {
-      a.opts.set(value());
-    } else if (s == "--threads") {
-      a.threads = std::stoi(value());
-      par::set_num_threads(a.threads);
-    } else if (s == "--synth") {
-      a.synth = value();
-    } else if (s == "--size") {
-      const std::string v = value();
-      if (std::sscanf(v.c_str(), "%dx%d", &a.width, &a.height) != 2) throw std::invalid_argument("--size WxH");
-    } else if (s == "--hidden") {
-      a.hidden = true;
     } else if (s == "--screenshot") {
-      a.screenshot = value();
-    } else if (s == "--no-track") {
-      a.track = false;
-    } else if (s == "--track-db") {
-      a.track_db = value();
-    } else if (s == "--track-server") {
-      a.track_server = value();
-    } else if (s == "--track-token") {
-      a.track_token = value();
-    } else if (s == "--run-name") {
-      a.run_name = value();
-    } else if (s == "--tag") {
-      a.tags.push_back(value());
+      throw std::invalid_argument("--screenshot is gone; use the command: -c \"screenshot " + value() + "\" --exit");
     } else if (s == "--place-only" || s == "--out" || s == "--write" || s == "--checkpoint" || s == "--no-save" ||
                s == "--clock-period" || s == "--no-qor") {
       throw std::invalid_argument(
@@ -346,21 +306,29 @@ SessionArgs parse_session_args(const std::vector<std::string>& args) {
       throw std::invalid_argument("more than one input: " + args[i]);
     }
   }
-  if (!a.input.empty() && !a.synth.empty()) throw std::invalid_argument("give an input or --synth, not both");
   return a;
 }
 
 std::string quoted(const std::string& s) { return "\"" + s + "\""; }
 
 std::string open_line(const SessionArgs& a) {
-  if (!a.synth.empty()) {
-    const auto colon = a.synth.find(':');
-    return "synth " + a.synth.substr(0, colon) + (colon == std::string::npos ? "" : " " + a.synth.substr(colon + 1));
-  }
-  if (a.input.empty()) return {};
-  std::string l = "open " + quoted(a.input);
-  for (const auto& [k, v] : a.opts.all()) l += " " + k + "=" + v;
-  return l;
+  return a.input.empty() ? std::string() : "open " + quoted(a.input);
+}
+
+/// Which option file was read, and the private options in use.
+void log_options(const Config& cfg, const std::string& file) {
+  if (!file.empty()) HLOG_INFO(log_app, "options from {}", file);
+  for (const auto& w : cfg.warnings()) HLOG_WARN(log_app, "{}", w);
+}
+
+/// The run server's token, from $HERMES_TRACK_TOKEN or track.user.token_file.
+std::string track_token(const std::string& file) {
+  if (file.empty()) return env_or("HERMES_TRACK_TOKEN", "");
+  std::ifstream f(file);
+  std::string t;
+  if (!std::getline(f, t)) throw std::invalid_argument("cannot read a token from track.user.token_file " + file);
+  while (!t.empty() && (t.back() == '\r' || t.back() == ' ')) t.pop_back();
+  return t;
 }
 
 std::atomic<int> g_interrupts{0};
@@ -371,32 +339,26 @@ extern "C" void on_batch_sigint(int) {
 }
 
 std::unique_ptr<track::RunTracker> start_tracking(const SessionArgs& a) {
-  if (!a.track) return nullptr;
+  const auto& t_opts = a.config.of<track::TrackOptions>();
+  if (!t_opts.enabled) return nullptr;
   track::RunInfo info;
-  info.name = a.run_name;
-  info.input = a.input.empty() ? (a.synth.empty() ? "" : "synthetic " + a.synth) : a.input;
+  info.name = t_opts.run_name;
+  info.input = a.input;
   info.command = g_cmdline;
-  info.tags = a.tags;
+  info.tags = t_opts.tags;
   std::string cmds = "[";
   for (const auto& c : a.commands) {
     if (cmds.size() > 1) cmds += ",";
     json_escape(cmds, c);
   }
   cmds += "]";
-  std::string io = "{";
-  for (const auto& [k, v] : a.opts.all()) {
-    std::string kv;
-    json_escape(kv, k);
-    kv += ':';
-    json_escape(kv, v);
-    io += (io.size() > 1 ? "," : "") + kv;
-  }
-  io += "}";
-  info.settings_json = "{\"commands\":" + cmds + ",\"io\":" + io + "}";
+  std::string file;
+  json_escape(file, a.config_file);
+  info.settings_json = "{\"commands\":" + cmds + ",\"option_file\":" + file + ",\"options\":" + a.config.to_json() + "}";
   track::TrackerOptions to;
-  to.db_path = a.track_db;
-  to.server_url = env_or("HERMES_TRACK_SERVER", a.track_server);
-  to.token = env_or("HERMES_TRACK_TOKEN", a.track_token);
+  to.db_path = t_opts.db;
+  to.server_url = env_or("HERMES_TRACK_SERVER", t_opts.server);
+  to.token = track_token(t_opts.token_file);
   auto t = std::make_unique<track::RunTracker>(std::move(info), std::move(to));
   t->attach_log();
   HLOG_INFO(log_app, "run {} recorded in {}{}", t->run_id(), t->db_ok() ? t->db_path() : "(no local database)",
@@ -408,7 +370,7 @@ std::unique_ptr<track::RunTracker> start_tracking(const SessionArgs& a) {
 /// on the same session engine as the GUI; each waits for the previous one.
 int run_batch(const SessionArgs& a) {
   gui::Session s;
-  if (a.threads > 0) s.set_job_threads(a.threads);
+  s.set_config(a.config);
   assist::HeadlessView v(s);
   gui::CommandRegistry reg;
   gui::CommandContext ctx{s, v};
@@ -484,22 +446,17 @@ int run_batch(const SessionArgs& a) {
 }
 
 int run_session(const SessionArgs& a) {
+  log_options(a.config, a.config_file);
   if (a.no_gui) {
     if (!a.commands.empty()) return run_batch(a);
   } else {
 #if HERMES_HAVE_GUI
-    if (gui::display_available() || a.hidden) {
+    if (gui::display_available() || a.config.of<gui::GuiOptions>().hidden) {
       gui::GuiLaunch L;
       L.input = a.input;
-      for (const auto& [k, v] : a.opts.all()) L.reader_opts.push_back(k + "=" + v);
-      L.synth = a.synth;
+      L.config = a.config;
       L.commands = a.commands;
       L.exit_after = a.exit_after;
-      L.screenshot = a.screenshot;
-      L.width = a.width;
-      L.height = a.height;
-      L.hidden = a.hidden;
-      L.threads = a.threads;
       const int rc = gui::run_gui(L);
       if (rc != gui::kGuiUnavailable) return rc;
     }
@@ -511,9 +468,7 @@ int run_session(const SessionArgs& a) {
   }
   cli::ShellArgs sh;
   sh.input = a.input;
-  sh.opts = a.opts;
-  sh.threads = a.threads;
-  if (!a.synth.empty()) sh.startup.push_back(open_line(a));
+  sh.config = a.config;
   return cli::run_shell(sh);
 }
 
@@ -526,26 +481,32 @@ int list_channels() {
   return 0;
 }
 
-/// Takes the log options out of the command line, wherever they are, and
-/// applies them. Returns the rest; *list is set by --log-channels.
-std::vector<std::string> take_log_options(int argc, char** argv, bool* list) {
-  std::vector<std::string> rest;
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view a = argv[i];
-    const auto value = [&]() -> std::string {
-      if (i + 1 >= argc) throw std::invalid_argument(std::string(a) + " needs a value");
-      return argv[++i];
-    };
-    if (a == "--log" || a == "-log") log::configure(value());
-    else if (a == "--log-msg" || a == "-log-msg") log::configure("msg:" + value());
-    else if (a == "--log-file" || a == "-log-file") log::add_sink(std::make_shared<log::TextSink>(value()));
-    else if (a == "--log-json" || a == "-log-json") log::add_sink(std::make_shared<log::JsonLinesSink>(value()));
-    else if (a == "--log-time" || a == "-log-time") log::console_sink()->set_format({true, true, false});
-    else if (a == "-q" || a == "--quiet") log::console_sink()->set_level(log::Level::Warn);
-    else if (a == "--log-channels") *list = true;
-    else rest.emplace_back(a);
+/// hermes config [FILE] [--debug] [--all]: an option file with every option.
+/// With --config OLD or --set, those values are in it.
+int cmd_config(const CommandLine& cl) {
+  std::string out;
+  bool debug = false, all = false;
+  for (std::size_t i = 1; i < cl.rest.size(); ++i) {
+    const std::string& a = cl.rest[i];
+    if (a == "--debug" || a == "-debug") debug = true;
+    else if (a == "--all" || a == "-all") all = true;
+    else if (a.starts_with("-") || !out.empty()) throw std::invalid_argument("usage: hermes config [FILE] [--debug] [--all]");
+    else out = a;
   }
-  return rest;
+  const std::string text = cl.config.to_file(debug || all, all);
+  if (out.empty()) {
+    std::fputs(text.c_str(), stdout);
+    return 0;
+  }
+  std::error_code ec;
+  if (fs::exists(out, ec)) throw std::invalid_argument(out + " exists; not overwritten");
+  std::ofstream f(out);
+  f << text;
+  f.close();
+  if (!f) throw std::invalid_argument("cannot write " + out);
+  std::printf("wrote %s%s\n", out.c_str(),
+              out == kConfigFileName ? " (hermes reads it when started from this directory)" : "");
+  return 0;
 }
 
 }  // namespace
@@ -556,15 +517,20 @@ int main(int argc, char** argv) {
     const bool quote = w.empty() || w.find_first_of(" \t\"'") != std::string_view::npos;
     g_cmdline += (k ? " " : "") + (quote ? "'" + std::string(w) + "'" : std::string(w));
   }
-  std::vector<std::string> args;
-  bool list = false;
+  CommandLine cl;
+  // These must work with a broken option file, too. "hermes config" takes
+  // values only from a file it is given.
+  const std::string_view first = argc > 1 ? argv[1] : "";
+  const bool find_file = first != "config" && first != "--help" && first != "-h" && first != "-help" &&
+                         first != "--version" && first != "-version";
   try {
-    args = take_log_options(argc, argv, &list);
+    cl = read_command_line(argc, argv, find_file);
+    log::apply_options(cl.config);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "hermes: %s\n", e.what());
     return 2;
   }
-  if (list) return list_channels();
+  std::vector<std::string>& args = cl.rest;
   if (!args.empty() && (args[0] == "--help" || args[0] == "-h" || args[0] == "-help")) {
     usage();
     return 0;
@@ -573,7 +539,7 @@ int main(int argc, char** argv) {
     std::puts("hermes 0.2.0");
     return 0;
   }
-  // Subcommands take argc/argv: rebuild them without the log options.
+  // Subcommands take argc/argv: rebuild them from what is left.
   std::vector<char*> av{argv[0]};
   for (auto& a : args) av.push_back(a.data());
   av.push_back(nullptr);
@@ -581,12 +547,14 @@ int main(int argc, char** argv) {
   char** v = av.data();
   const std::string cmd = args.empty() ? std::string() : args[0];
   try {
+    if (cmd == "config") return cmd_config(cl);
     if (cmd == "formats") return cmd_formats();
-    if (cmd == "shell") return cli::cmd_shell(ac, v, 2);
-    if (cmd == "mcp") return cli::cmd_mcp(ac, v, 2);
+    if (cmd == "log-channels") return list_channels();
+    if (cmd == "shell") return cli::cmd_shell(cl.config, ac, v, 2);
+    if (cmd == "mcp") return cli::cmd_mcp(cl.config, ac, v, 2);
     if (cmd == "ai") return cli::cmd_ai(ac, v, 2);
-    if (cmd == "load") return cmd_load(parse_run_args(ac, v, 2, nullptr));
-    if (cmd == "convert") return cmd_convert(ac, v, 2);
+    if (cmd == "load") return cmd_load(parse_run_args(cl.config, ac, v, 2, nullptr));
+    if (cmd == "convert") return cmd_convert(cl.config, ac, v, 2);
     if (cmd == "detect" || cmd == "info") {
       if (ac < 3) throw std::invalid_argument(cmd + " needs a path");
       return cmd == "detect" ? cmd_detect(v[2]) : cmd_info(v[2]);
@@ -596,11 +564,11 @@ int main(int argc, char** argv) {
                    "hermes: '%s' is gone: hermes no longer runs a flow on its own. Open the design and give commands:\n"
                    "  hermes <input>                              GUI; type 'flow' or 'place' in the console\n"
                    "  hermes <input> --no-gui -c \"flow\"           batch\n"
-                   "  hermes --synth 20000 --no-gui -c \"flow\"     a synthetic design (was 'hermes demo')\n",
+                   "  hermes --no-gui -c \"synth 20000; flow\"     a synthetic design (was 'hermes demo')\n",
                    cmd.c_str());
       return 2;
     }
-    const SessionArgs sa = parse_session_args(args);
+    const SessionArgs sa = parse_session_args(cl);
     if (!sa.input.empty()) {
       std::error_code ec;
       if (!fs::exists(sa.input, ec)) {

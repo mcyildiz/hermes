@@ -22,6 +22,7 @@
 #include <sys/sysctl.h>
 #endif
 
+#include "hermes/config/declare.hpp"
 #include "hermes/core/json.hpp"
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/parallel.hpp"
@@ -757,5 +758,19 @@ void RunTracker::sync() {
 
 std::size_t RunTracker::dropped() const { return impl_->dropped.load(); }
 std::size_t RunTracker::push_failures() const { return impl_->push_fail.load(); }
+
+// --- Options -------------------------------------------------------------------
+
+namespace {
+const OptionArea<TrackOptions> kTrackOptions("track", "Run tracking (batch runs)", 90, [](auto& o) {
+  using T = TrackOptions;
+  o.user("enabled", &T::enabled, "Record batch runs for the dashboard").startup_only();
+  o.user("db", &T::db, "Run database; empty = $HERMES_RUNS_DB, else ~/.hermes/runs.db").startup_only();
+  o.user("server", &T::server, "Also send runs to this dashboard, e.g. http://host:8765; empty = $HERMES_TRACK_SERVER").startup_only();
+  o.user("token_file", &T::token_file, "File with the server's token; empty = $HERMES_TRACK_TOKEN").startup_only();
+  o.user("run_name", &T::run_name, "Name shown in the dashboard").startup_only();
+  o.user("tags", &T::tags, "Tags to filter and compare runs, e.g. [\"sweep\"]").startup_only();
+});
+}  // namespace
 
 }  // namespace hermes::track

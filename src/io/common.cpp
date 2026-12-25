@@ -24,11 +24,14 @@ namespace hermes::io {
 
 void Options::set(std::string_view kv) {
   const std::size_t eq = kv.find('=');
-  if (eq == std::string_view::npos) {
-    kv_[std::string(kv)] = "1";
-  } else {
-    kv_[std::string(kv.substr(0, eq))] = std::string(kv.substr(eq + 1));
-  }
+  if (eq == std::string_view::npos) set(std::string(kv), "1");
+  else set(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1)));
+}
+
+void Options::set(std::string key, std::string value) {
+  for (const std::string_view p : {"io.user.", "io.debug.", "io.private."})
+    if (key.starts_with(p)) key.erase(0, p.size());
+  kv_[std::move(key)] = std::move(value);
 }
 
 std::string Options::get(std::string_view key, std::string_view def) const {

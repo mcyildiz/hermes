@@ -41,6 +41,7 @@ set(HERMES_LOG_MAX_LEVEL "" CACHE STRING "Highest compiled-in log level (0-6, em
 add_library(hermes_core
   src/log/log.cpp
   src/log/sinks.cpp
+  src/log/log_options.cpp
   src/par/thread_pool.cpp
   src/par/job.cpp
   src/par/stage_clock.cpp
@@ -55,6 +56,7 @@ add_library(hermes_core
   src/place/congestion.cpp
   src/place/electrostatics.cpp
   src/place/placer.cpp
+  src/place/placement_options.cpp
   src/place/legalizer.cpp
   src/place/wirelength.cpp
   src/route/global_router.cpp
@@ -69,6 +71,7 @@ add_library(hermes_core
   src/flow/steps.cpp
   src/flow/runtime_report.cpp
   src/region/region.cpp
+  src/config/config.cpp
   src/io/common.cpp
   src/io/lefdef.cpp
   src/io/bookshelf.cpp
@@ -348,6 +351,10 @@ if(HERMES_BUILD_TESTS)
     target_compile_definitions(hermes_assist_tests PRIVATE HERMES_HAVE_SQLITE=1)
   endif()
   add_test(NAME hermes_assist_tests COMMAND hermes_assist_tests)
+
+  add_executable(hermes_config_tests tests/test_config.cpp)
+  target_link_libraries(hermes_config_tests PRIVATE hermes_gui_scene)
+  add_test(NAME hermes_config_tests COMMAND hermes_config_tests)
 
   add_executable(hermes_log_tests tests/test_log.cpp)
   target_link_libraries(hermes_log_tests PRIVATE hermes::core)

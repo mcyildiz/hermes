@@ -67,14 +67,92 @@ never in `Design`. Steps that move most cells drop the routes; small edits
 keep them, and the next `global_route` is incremental.
 
 Without a display (or a hermes built without GLFW), `hermes <design>` falls
-back to the headless console. Log options (`--log`, `-q`, ...) can be given
-anywhere on the line. Long options also take one dash (`-script`, `-no-gui`).
+back to the headless console.
+
+The command line has only the basics; everything else is an option in a file
+(next section). Long options also take one dash (`-script`, `-no-gui`).
+
+| Command line | |
+|---|---|
+| `<input>` | Design directory, manifest, or a `.def` / `.aux` / `.hdb` file |
+| `--config FILE` | Option file; without it, `hermes.cfg` in the current directory if there is one |
+| `--set NAME=VALUE` | One option for this run (repeatable) |
+| `-c "A; B"`, `-s FILE` / `--script FILE` | Commands, or a command file, to run after loading |
+| `--no-gui`, `--exit` | No window; quit the GUI when the commands are done |
+| `--threads N`, `-q` | Short for `run.user.threads` and `log.user.quiet` |
+| `--help`, `--version` | |
+
+## Options
+
+Options live in `hermes.cfg`, read once at startup:
+
+```toml
+# name = value; lines that start with # are comments
+pl.user.density = 0.8
+pl.user.density_regions = [[0, 0, 100, 100, 0.6]]   # x0, y0, x1, y1, limit (microns)
+sta.user.clock_period_ps = 800
+log.user.levels = "warn,place=info"
+
+[gr.user]                 # the names below start with gr.user.
+max_iterations = 100
+gcell_rows = 10
+```
+
+`hermes config hermes.cfg` writes a file with every user option, its default
+and what it does, all commented out (`--debug` adds the debug options, `--all`
+the private ones too; an existing file is never overwritten).
+
+A name is `<area>.<level>.<option>`. The area is the tool or topic: `pl`
+placement, `gr` global router, `dr` detailed router (no options yet),
+`db.model` design modeling, `sta`, `flow`, `qor`, `gui`, `log`, `track` run
+tracking, `io` readers and writers, `run` threads. The level says who it is for:
+
+| Level | |
+|---|---|
+| `user` | For running designs |
+| `debug` | For looking into a problem; listed only on request |
+| `private` | Algorithm constants. Setting one gives a warning: it can change or go away |
+
+An unknown name, a bad value or an option set twice stops hermes at startup
+with the file and line, and the closest valid name.
+
+What counts, from weakest to strongest: the defaults; environment variables
+(`HERMES_LOG`, `HERMES_THREADS`, ...) and the `option` lines of a design's
+`hermes.inputs`; the option file; `--set`, `--threads` and `-q`; `set` in the
+running tool. What is given to a step (`place density=0.7`) wins for that step
+only. Router, modeling and clock values given to a step stay set, and the
+command says so.
+
+While hermes runs (GUI console, headless console, command files):
+
+| Command | What it does |
+|---|---|
+| `options`, `options all`, `options changed`, `options gr` | List options with value, default and where the value came from |
+| `set pl.user.density 0.8`, `set pl.user.density` | Change an option; show it |
+| `reset pl.user.density`, `reset all` | Back to the default |
+| `read_options FILE`, `write_options FILE` | Read an option file; write the current values to a new one |
+
+A step works with the options it started with, so a change made while one runs
+counts from the next step (hermes says so). A few options, such as the window
+size and log files, are read at startup only.
+
+`hermes.inputs` says what a design's files are, `hermes.cfg` how to run. The AI
+assistant keeps its own `~/.hermes/assistant.conf`; API keys and tokens never go
+into an option file.
+
+In the code, each tool has a plain struct with its options (`GlobalRouterOptions`,
+`PlacementOptions`, ...) and declares their names, levels and ranges next to it
+with `OptionArea<T>` (`hermes/config/declare.hpp`). `Config`
+(`hermes/config/config.hpp`) reads the file once and hands the filled structs to
+the tools; engines never read a file or look up a name.
 
 ## Layout
 
 ```
 include/hermes/
   core/types.hpp            Point, Rect, DBU, orientations
+  config/config.hpp         Options: file, command line, console; typed structs per tool
+  config/declare.hpp        How a tool declares its options
   log/log.hpp               Hierarchical logging: channels, levels, message ids/caps, HLOG_* macros
   log/sinks.hpp             Log sinks: console/text file, JSON lines, memory, callback
   db/design.hpp             Core Design: flat cells/nets/pins, editing ops, change tracking, Transaction
@@ -142,7 +220,7 @@ APIs; without it the MCP server and the offline mock assistant still work.
 cmake -S . -B build
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/hermes --synth 20000 --no-gui -c "flow; results"
+./build/hermes --no-gui -c "synth 20000; flow; results"
 ```
 
 ### Python
@@ -303,7 +381,7 @@ report = job.result()
 ### Runtime report
 
 Placement, legalization and routing steps end with a table (log channel
-`flow.runtime`; `--log flow.runtime=off` hides it): wall and CPU time per
+`flow.runtime`; `log.user.levels = "flow.runtime=off"` hides it): wall and CPU time per
 stage, in seconds and in seconds per 1 million instances (placement: movable
 cells and macros) or nets (routing: nets routed), scaled from this run's size.
 It also gives the CPU threads used, and CPU time / wall time, the average number
@@ -375,19 +453,21 @@ Nothing is written unless a command says so: `save out/design.hdb`,
 `hermes convert <input> out.hdb out.def out.pl` converts without running.
 
 Kept from the input: DEF `PLACED`/`FIXED` locations and orientations are
-the initial placement (`place.keep_placed=1` is the default; unplaced cells
+the initial placement (`pl.user.keep_placed = true` is the default; unplaced cells
 start from the usual initial placement), rows with their sites, LEF master
 names (written back into DEF), net weights (DEF `+ WEIGHT`, Bookshelf `.wts`),
 DBU per micron, and the Bookshelf `.route` grid.
 
-Options (`--opt K=V`, or `option` lines in a manifest; the command line wins):
+Reader options go in the option file, or in the manifest without the `io.user.`
+in front (the option file wins):
 
 | Option | Meaning |
 |---|---|
-| `bookshelf.scale=N` | Bookshelf units to DBU (default 1); the writers divide by it again |
-| `bookshelf.pl_placed=0/1` | Treat .pl locations of movable cells as placed (auto: a .pl written by hermes says so) |
-| `def.allow_unknown_macros=1` | Warn instead of failing on a COMPONENT without a LEF macro |
-| `place.keep_placed=0` | Ignore input locations and place from scratch |
+| `io.user.bookshelf.scale` | Bookshelf units to DBU (default 1); the writers divide by it again |
+| `io.user.bookshelf.pl_placed` | Treat .pl locations of movable cells as placed (auto: a .pl written by hermes says so) |
+| `io.user.def.allow_unknown_macros` | Warn instead of failing on a COMPONENT without a LEF macro |
+
+`hermes config --all` lists them all.
 
 Malformed input throws `ParseError` with `file:line: message`.
 
@@ -432,7 +512,7 @@ on a 4-core cloud machine (times in seconds):
 
 Uncompressed `.hdb` (232 MB) loads in 0.22 s. Writing DEF takes 0.27 s,
 the full Bookshelf set 0.52 s and a `.pl` alone 0.08 s. Use
-`--log io=debug` to see the time of each reader phase.
+`--set log.user.levels=io=debug` to see the time of each reader phase.
 
 From Python:
 
@@ -478,8 +558,9 @@ Every run ends with a quality report, printed and written to
   width are used, with a warning. The shapes stay as read (GUI layer `PG`, off
   by default; `.hdb` keeps them, the DEF writer does not write them). DEF
   BLOCKAGES are not read. Designs without PG shapes (Bookshelf) can keep a
-  share of the tracks free: `global_route pg_reserve=20`, or one percentage per
-  layer from the bottom, `pg_reserve=0,0,10,10,20,20`.
+  share of the tracks free: `db.model.user.pg_reserve = 20`, or one percentage per
+  layer from the bottom, `[0, 0, 10, 10, 20, 20]`. The factor is
+  `db.model.user.pg_mar_factor`; `global_route` takes both by their short names.
 * **Wirelength (3-D)**: HPWL (and weighted), routed length per layer, vias
   per cut layer.
 * **Maps** for heatmaps (GUI, dashboard): `density.util`,
@@ -517,8 +598,8 @@ accumulation; same report for any thread count, tested).
 ## Run tracking and dashboard
 
 Every batch run (`hermes <design> --no-gui -c ...` or `-s file`) is registered in a local SQLite
-database, `~/.hermes/runs.db` (`--track-db PATH`, env `HERMES_RUNS_DB`,
-`--no-track` to skip): settings, input, command line, source version (`git
+database, `~/.hermes/runs.db` (`track.user.db`, env `HERMES_RUNS_DB`;
+`track.user.enabled = false` to skip): settings, options that differ from the defaults, input, command line, source version (`git
 describe`, or a hash of the sources), host, OS, CPU, cores, memory, threads,
 live progress and stage, stage timings, metrics (global placement HPWL and
 overflow per iteration), log messages (info and up), the QoR report and its
@@ -527,7 +608,7 @@ shows as "lost" once its heartbeat stops. Ctrl-C cancels at the next safe
 point and records the run as cancelled.
 
 ```bash
-hermes design_dir --no-gui -c flow --run-name "td 0.65" --tag sweep --tag adaptec2
+hermes design_dir --no-gui -c flow --set track.user.run_name="td 0.65" --set track.user.tags=sweep,adaptec2
 python3 tools/dashboard/hermes_dashboard.py           # http://localhost:8765
 ```
 
@@ -545,8 +626,9 @@ Watching remotely:
   through an SSH tunnel (`ssh -L 8765:localhost:8765 mac-mini`, then
   `http://localhost:8765`).
 * **Several machines**: run one dashboard as the central server and start
-  engines with `--track-server http://server:8765 --track-token SECRET` (env
-  `HERMES_TRACK_SERVER`, `HERMES_TRACK_TOKEN`). Each engine keeps its local
+  engines with `track.user.server = "http://server:8765"` (or env
+  `HERMES_TRACK_SERVER`) and the token in env `HERMES_TRACK_TOKEN` or in a file
+  named by `track.user.token_file`. Each engine keeps its local
   database and also pushes the run live; an unreachable server only costs a
   warning and retries.
 
@@ -580,10 +662,10 @@ cmake -S . -B build && cmake --build build -j --target hermes_gui
 
 ./build/hermes_gui                                  # empty window: open or generate a design
 ./build/hermes_gui path/to/design_dir               # anything `hermes <path>` reads (.hdb is fastest)
-./build/hermes_gui --synth 1000000                  # synthetic 1M-cell design
+./build/hermes_gui -c "synth 1000000"               # synthetic 1M-cell design
 ./build/hermes_gui d.hdb -c "flow; heatmap density" # console commands after start (same as `hermes d.hdb -c ...`)
 ./build/hermes_gui --bench                          # frame-time benchmark on 1M cells (writes hermes_gui_bench.json)
-./build/hermes_gui d.hdb --screenshot view.png      # render once, save a PNG, quit (add --hidden for no window)
+./build/hermes_gui d.hdb --screenshot view.png      # render once, save a PNG, quit (--set gui.debug.hidden=true: no window)
 ```
 
 The keyboard follows the mouse, no click needed: over the canvas the keys below
@@ -808,8 +890,9 @@ on macOS), or any MCP client that launches stdio servers:
 
 The server speaks MCP over stdio (protocol 2025-06-18; also accepts
 2025-03-26 and 2024-11-05). stdout carries protocol messages only; hermes logs
-go to stderr. Options: `--opt K=V` (reader options), `--threads N`,
-`--runs-db PATH`. Without a design argument, the model can load one with
+go to stderr. It reads the option file like the rest of hermes (`--config`,
+`--set`, `--threads`; clients start it in their own directory, so name the file
+with `--config`). Without a design argument, the model can load one with
 `load_design` (needs `--allow-edits`). What the client's model sees is
 whatever the tools return; nothing else leaves the machine.
 
@@ -916,11 +999,14 @@ if (HLOG_ENABLED(log_tree, Debug)) { /* work done only for the log */ }
 Control it from the CLI, the environment, C++ or Python:
 
 ```bash
-./build/hermes --log "warn,place.gp=verbose,route=debug" --log-msg DEF-0002=5 \
-               --log-file run.log --log-json run.jsonl --synth 20000 --no-gui -c flow
+./build/hermes design --no-gui -c flow --set log.user.levels="warn,place.gp=verbose,route=debug"
 HERMES_LOG="info,io.def=off,msg:*=20" ./build/hermes design --no-gui -c flow   # msg:*=N caps every id
-./build/hermes --log-channels                                # list channels
+./build/hermes log-channels                                  # list channels
 ```
+
+In the option file: `log.user.levels`, `log.user.messages = ["DEF-0002=5"]`,
+`log.user.file`, `log.user.json_file`, `log.user.timestamps`, `log.user.quiet`.
+`set log.user.levels ...` changes the levels while hermes runs.
 
 ```python
 import hermes.log as hl

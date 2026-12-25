@@ -1,11 +1,13 @@
 #include "hermes/io/registry.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <sstream>
 
+#include "hermes/config/declare.hpp"
 #include "hermes/io/bookshelf.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/io/lefdef.hpp"
@@ -585,5 +587,53 @@ void write_design(const Design& d, const std::string& path, std::string_view for
   }
   w->write(d, path, opts);
 }
+
+// --- Options -------------------------------------------------------------------
+
+// They are kept as text under the readers' own names, and only when they were
+// set, so that a manifest's options count where the user gave none.
+namespace {
+
+enum class Kind { Bool, Int, Number, Text };
+
+void io_option(OptionArea<Options>& o, const char* key, Kind kind, const char* def, const char* help, OptionRange r = {}) {
+  OptionDef& d = o.custom(
+      OptionLevel::User, key,
+      kind == Kind::Bool ? "true/false" : kind == Kind::Int ? "whole number" : kind == Kind::Number ? "number" : "text",
+      [key, kind, r](Options& x, const OptionValue& v) {
+        std::string t = v.as_text();
+        if (kind == Kind::Bool) {
+          t = v.as_bool() ? "true" : "false";
+        } else if (kind != Kind::Text) {
+          const double n = v.as_number();
+          r.check(n, t);
+          if (kind == Kind::Int) {
+            if (n != std::floor(n) || n > 1e15) throw ConfigError("expected a whole number, got '" + t + "'");
+            t = std::to_string(static_cast<long long>(n));
+          }
+        }
+        x.set(std::string(key), t);
+      },
+      [key, kind, def](const Options& x) {
+        const std::string t = x.get(key, def);
+        return kind == Kind::Text ? quote_option(t) : t;
+      },
+      help);
+  d.info.range = r.text();
+}
+
+const OptionArea<Options> kIoOptions("io", "Reading and writing designs", 100, [](auto& o) {
+  io_option(o, "def.allow_unknown_macros", Kind::Bool, "false", "Warn, not fail, on a component without a LEF macro");
+  io_option(o, "def.max_warnings", Kind::Int, "50", "Most warnings kept per DEF", at_least(0));
+  io_option(o, "def.nets", Kind::Bool, "true", "Write nets into DEF; false = placement only");
+  io_option(o, "bookshelf.scale", Kind::Number, "1", "Bookshelf units to database units; writing divides by it", above(0));
+  io_option(o, "bookshelf.pl_placed", Kind::Bool, "false",
+            "Take .pl locations of movable cells as placed (default: only from a .pl hermes wrote)");
+  io_option(o, "hdb.verify", Kind::Bool, "true", "Check .hdb checksums when loading");
+  io_option(o, "hdb.compress", Kind::Bool, "true", "Compress .hdb files");
+  io_option(o, "hdb.note", Kind::Text, "", "Text stored in saved .hdb files");
+});
+
+}  // namespace
 
 }  // namespace hermes::io

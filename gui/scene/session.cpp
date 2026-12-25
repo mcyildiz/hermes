@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <format>
 
+#include "hermes/config/declare.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/io/registry.hpp"
 #include "hermes/log/log.hpp"
@@ -91,6 +92,11 @@ bool Session::busy() const { return job_.valid() && job_.running(); }
 
 JobProgress Session::job_progress() const { return job_.valid() ? job_.progress() : JobProgress{}; }
 
+void Session::set_config(Config c) {
+  if (const int n = c.of<RunOptions>().threads; n != config_.of<RunOptions>().threads) job_threads_ = n;
+  config_ = std::move(c);
+}
+
 int Session::job_threads() const {
   if (job_threads_ > 0) return job_threads_;
   return std::max(1, par::hardware_threads() - 1);
@@ -121,19 +127,23 @@ void Session::install(std::unique_ptr<Loaded> l) {
   routes_.reset();
   usage_.reset();
   routes_version_ = 0;
-  engines_ = std::make_unique<FlowEngines>();
+  engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
+  engines_->clock_period_ps = config_.of<TimingOptions>().clock_period_ps;
+  engines_->wire_delay_ps_per_dbu = config_.of<TimingOptions>().wire_delay_ps_per_dbu;
   undo_.clear();
   ++generation_;
 }
 
-bool Session::open(const std::string& path, const io::Options& opts, std::string* why) {
+bool Session::open(const std::string& path, const io::Options& given, std::string* why) {
   if (!check_free(why)) return false;
+  io::Options opts = given;
+  opts.merge_defaults(config_.of<io::Options>());
   job_kind_ = "load";
   JobOptions jo;
   jo.max_threads = job_threads();
   job_ = start_job(
       "load " + path,
-      [this, path, opts](RunControl& ctl) {
+      [this, path, opts, gr = config_.of<GlobalRouterOptions>()](RunControl& ctl) {
         const double t0 = now_s();
         try {
           ctl.begin_stage("read", 0.0, 0.8);
@@ -144,7 +154,7 @@ bool Session::open(const std::string& path, const io::Options& opts, std::string
           auto l = std::make_unique<Loaded>();
           l->design = std::make_unique<Design>(std::move(d));
           l->design->set_tracking(true);
-          l->tech = make_tech_info(*l->design);
+          l->tech = make_tech_info(*l->design, gr);
           l->pub = std::make_unique<SnapshotPublisher>(*l->design);
           l->source = path;
           l->seconds = now_s() - t0;
@@ -171,13 +181,13 @@ bool Session::open_synthetic(const SyntheticOptions& o, std::string* why) {
   jo.max_threads = job_threads();
   job_ = start_job(
       "synthetic",
-      [this, o](RunControl& ctl) {
+      [this, o, gr = config_.of<GlobalRouterOptions>()](RunControl& ctl) {
         const double t0 = now_s();
         ctl.begin_stage("generate", 0.0, 0.9);
         auto l = std::make_unique<Loaded>();
         l->design = std::make_unique<Design>(make_synthetic_design(o));
         l->design->set_tracking(true);
-        l->tech = make_tech_info(*l->design);
+        l->tech = make_tech_info(*l->design, gr);
         l->pub = std::make_unique<SnapshotPublisher>(*l->design);
         l->source = "synthetic " + std::to_string(o.cells);
         l->seconds = now_s() - t0;
@@ -195,7 +205,7 @@ void Session::adopt(Design design, std::string source) {
   auto l = std::make_unique<Loaded>();
   l->design = std::make_unique<Design>(std::move(design));
   l->design->set_tracking(true);
-  l->tech = make_tech_info(*l->design);
+  l->tech = make_tech_info(*l->design, config_.of<GlobalRouterOptions>());
   l->pub = std::make_unique<SnapshotPublisher>(*l->design);
   l->source = std::move(source);
   install(std::move(l));
@@ -276,23 +286,29 @@ bool Session::start_flow(const FlowOptions& opts, std::string* why) {
       true, why);
 }
 
-bool Session::start_qor(std::string* why, QorOptions opts) {
+bool Session::start_qor(std::string* why) {
   return start_task(
       "qor",
-      [opts](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+      [opts = qor_options(config_), gr = config_.of<GlobalRouterOptions>()](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
         ctl.begin_stage("qor", 0.0, 1.0);
+        if (!eng.router.routed()) eng.router.set_options(gr);  // Else the report is about the routes there are.
         out.qor = std::make_shared<QorReport>(qor_design(d, eng, opts));  // Reads the design only.
         out.summary = "QoR report ready ('report' prints it)";
       },
       false, why);
 }
 
-bool Session::save(const std::string& path, std::string* why, const io::Options& opts) {
+bool Session::save(const std::string& path, std::string* why, const io::Options& given) {
+  io::Options opts = given;
+  opts.merge_defaults(config_.of<io::Options>());
   return start_task(
       "save",
       [path, opts](Design& d, FlowEngines&, RunControl&, TaskOutput& out) {
         if (std::filesystem::path(path).extension() == ".hdb") {
-          const auto r = io::save_design(d, path);
+          io::SaveOptions so;
+          so.compress = opts.get_bool("hdb.compress", true);
+          so.note = opts.get("hdb.note");
+          const auto r = io::save_design(d, path, so);
           out.summary = std::format("saved {} ({:.1f} MB) in {:.3f} s", path, static_cast<double>(r.file_bytes) / 1e6,
                                     r.seconds);
         } else {
@@ -399,5 +415,39 @@ bool Session::undo(std::string* why) {
   design_->flush();
   return true;
 }
+
+// --- Options -------------------------------------------------------------------
+
+namespace {
+
+void set_window_size(GuiOptions& o, const OptionValue& v) {
+  OptionValue w = v;
+  std::replace(w.text.begin(), w.text.end(), 'x', ',');  // 1600x1000
+  w.quoted = false;
+  const auto t = w.as_items();
+  if (t.size() != 2) throw ConfigError("expected width and height, e.g. [1600, 1000]");
+  const double x = OptionValue::number(t[0]), y = OptionValue::number(t[1]);
+  if (x < 100 || y < 100 || x > 20000 || y > 20000 || x != static_cast<int>(x) || y != static_cast<int>(y))
+    throw ConfigError("width and height must be whole numbers from 100 to 20000");
+  o.width = static_cast<int>(x);
+  o.height = static_cast<int>(y);
+}
+
+const OptionArea<GuiOptions> kGuiOptions("gui", "GUI", 70, [](auto& o) {
+  using G = GuiOptions;
+  o.custom(OptionLevel::User, "window_size", "list", set_window_size,
+           [](const G& x) { return std::format("[{}, {}]", x.width, x.height); }, "Width and height of the window")
+      .startup_only();
+  o.user("show_layers", &G::show_layers, "Layers panel open at start").startup_only();
+  o.user("show_inspector", &G::show_inspector, "Inspector open at start").startup_only();
+  o.user("show_console", &G::show_console, "Console open at start").startup_only();
+  o.user("show_assistant", &G::show_assistant, "Assistant panel open at start").startup_only();
+  o.user("heatmap_opacity", &G::heatmap_opacity, "Heatmap opacity at start", OptionRange{0.05, 1}).startup_only();
+  o.debug("show_stats", &G::show_stats, "Frame statistics open at start").startup_only();
+  o.debug("vsync", &G::vsync, "Wait for the display; false = draw as fast as possible").startup_only();
+  o.debug("hidden", &G::hidden, "No visible window (screenshots from scripts)").startup_only();
+});
+
+}  // namespace
 
 }  // namespace hermes::gui

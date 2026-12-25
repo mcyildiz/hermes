@@ -28,6 +28,7 @@
 #include "hermes/log/log.hpp"
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/track/run_tracker.hpp"
 
 namespace fs = std::filesystem;
 
@@ -42,25 +43,14 @@ extern "C" void on_shell_sigint(int) { g_interrupts.fetch_add(1); }
 
 struct Common {
   std::string input;
-  io::Options opts;
   bool allow_edits = false;
-  std::string runs_db;
-  std::string config;
 };
 
 Common parse_common(int argc, char** argv, int i, bool mcp) {
   Common c;
   for (; i < argc; ++i) {
     const std::string a = argv[i];
-    auto value = [&]() -> std::string {
-      if (i + 1 >= argc) throw std::invalid_argument(a + " needs a value");
-      return argv[++i];
-    };
-    if (a == "--opt") c.opts.set(value());
-    else if (a == "--threads") par::set_num_threads(std::stoi(value()));
-    else if (a == "--runs-db" || a == "--track-db") c.runs_db = value();
-    else if (a == "--ai-config") c.config = value();
-    else if (mcp && a == "--allow-edits") c.allow_edits = true;
+    if (mcp && a == "--allow-edits") c.allow_edits = true;
     else if (!a.empty() && a[0] == '-') throw std::invalid_argument("unknown option " + a);
     else if (c.input.empty()) c.input = a;
     else throw std::invalid_argument("more than one input: " + a);
@@ -71,7 +61,7 @@ Common parse_common(int argc, char** argv, int i, bool mcp) {
 bool load(gui::Session& s, const Common& c) {
   if (c.input.empty()) return true;
   std::string why;
-  if (!s.open(c.input, c.opts, &why)) {
+  if (!s.open(c.input, {}, &why)) {
     std::fprintf(stderr, "hermes: %s\n", why.c_str());
     return false;
   }
@@ -129,23 +119,21 @@ void drive(AiHost& ai, gui::Session& s, gui::ViewApi& v, std::size_t& shown) {
 
 }  // namespace
 
-int cmd_shell(int argc, char** argv, int i) {
+int cmd_shell(const Config& cfg, int argc, char** argv, int i) {
   Common c = parse_common(argc, argv, i, false);
   ShellArgs a;
   a.input = c.input;
-  a.opts = c.opts;
-  a.runs_db = c.runs_db;
-  a.ai_config = c.config;
+  a.config = cfg;
   return run_shell(a);
 }
 
 int run_shell(const ShellArgs& args) {
   gui::Session s;
-  if (args.threads > 0) s.set_job_threads(args.threads);
+  s.set_config(args.config);
   HeadlessView v(s);
   gui::CommandRegistry reg;
-  AiHost ai(load_assistant_config(args.ai_config));
-  if (!args.runs_db.empty()) ai.config().runs_db = args.runs_db;
+  AiHost ai(load_assistant_config());
+  if (const auto& db = args.config.of<track::TrackOptions>().db; !db.empty()) ai.config().runs_db = db;
   ai.register_commands(reg);
   std::signal(SIGINT, on_shell_sigint);
   const bool tty = isatty(0);
@@ -186,12 +174,7 @@ int run_shell(const ShellArgs& args) {
     }
     s.poll();
   };
-  if (!args.input.empty()) {
-    std::string line = "open \"" + args.input + "\"";
-    for (const auto& [k, val] : args.opts.all()) line += " " + k + "=" + val;
-    sr.push(line);
-  }
-  sr.add(args.startup);
+  if (!args.input.empty()) sr.push("open \"" + args.input + "\"");
   pump(true);
   if (tty)
     std::printf("hermes shell. 'help' lists commands; steps run in the background and the next step waits for "
@@ -231,7 +214,7 @@ int run_shell(const ShellArgs& args) {
   return e && e->state == JobState::Failed ? 1 : 0;
 }
 
-int cmd_mcp(int argc, char** argv, int i) {
+int cmd_mcp(const Config& cfg, int argc, char** argv, int i) {
   // stdout is the protocol channel: all log output goes to stderr.
   log::remove_sink(log::kConsoleSinkId);
   auto err = std::make_shared<log::TextSink>(stderr);
@@ -239,11 +222,12 @@ int cmd_mcp(int argc, char** argv, int i) {
   log::add_sink(err);
   Common c = parse_common(argc, argv, i, true);
   gui::Session s;
+  s.set_config(cfg);
   HeadlessView v(s);
   gui::CommandRegistry reg;
   ToolRegistry tools;
   if (!c.input.empty() && !load(s, c)) std::fprintf(stderr, "hermes mcp: serving without a design\n");
-  ToolContext ctx{s, v, reg, c.runs_db};
+  ToolContext ctx{s, v, reg, cfg.of<track::TrackOptions>().db};
   McpOptions o;
   o.edits = c.allow_edits ? EditPolicy::Allow : EditPolicy::ReadOnly;
   McpServer server(tools, ctx, o);

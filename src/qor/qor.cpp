@@ -7,6 +7,7 @@
 #include <cmath>
 #include <format>
 
+#include "hermes/config/declare.hpp"
 #include "hermes/core/json.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
@@ -763,5 +764,16 @@ std::string qor_maps_to_json(const QorReport& q, int max_side) {
   j.end_array();
   return j.take();
 }
+
+// --- Options -------------------------------------------------------------------
+
+namespace {
+const OptionArea<QorOptions> kQorOptions("qor", "QoR report", 60, [](auto& o) {
+  o.user("bin_rows", &QorOptions::bin_rows, "Side of a density bin, in row heights", at_least(1));
+  o.user("worst_spots", &QorOptions::worst_spots, "Hot spots listed", at_least(0));
+  o.priv("max_bins_per_side", &QorOptions::max_bins_per_side, "Most density bins per side", at_least(1));
+  o.priv("min_free_fraction", &QorOptions::min_free_fraction, "Bins with less free area do not count for peak and evenness", OptionRange{0, 1});
+});
+}  // namespace
 
 }  // namespace hermes

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "gui/scene/scene.hpp"
+#include "hermes/config/config.hpp"
 #include "hermes/db/design.hpp"
 #include "hermes/db/snapshot.hpp"
 #include "hermes/db/synthetic.hpp"
@@ -36,8 +37,17 @@
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/qor/qor.hpp"
+#include "hermes/timing/sta.hpp"
 
 namespace hermes::gui {
+
+/// How the GUI starts (option area "gui").
+struct GuiOptions {
+  int width = 1600, height = 1000;
+  bool show_layers = true, show_inspector = true, show_console = false, show_assistant = false, show_stats = false;
+  double heatmap_opacity = 0.65;
+  bool vsync = true, hidden = false;
+};
 
 struct LogLine {
   log::Level level = log::Level::Info;
@@ -84,6 +94,12 @@ class Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
+  // --- Options (UI thread) ----------------------------------------------------
+  /// The options every step starts from (hermes/config/config.hpp). A job
+  /// works on the copy it started with.
+  const Config& config() const { return config_; }
+  void set_config(Config c);
+
   // --- Design lifecycle (UI thread) -----------------------------------------
   /// Loads a directory or file (anything `hermes <path>` reads) in the
   /// background. False (and *why) if a job is running.
@@ -112,7 +128,8 @@ class Session {
   bool start_task(std::string kind, SessionTask task, bool edits, std::string* why = nullptr);
   /// The full flow (place, route, timing, QoR) on the session's engines.
   bool start_flow(const FlowOptions& opts, std::string* why = nullptr);
-  bool start_qor(std::string* why = nullptr, QorOptions opts = {});
+  /// The QoR report, with the options in config().
+  bool start_qor(std::string* why = nullptr);
   /// Saves (.hdb) or writes (.def .pl .aux: io::write_design) the design.
   bool save(const std::string& path, std::string* why = nullptr, const io::Options& opts = {});
   void cancel();
@@ -160,6 +177,7 @@ class Session {
   void install(std::unique_ptr<Loaded> l);
   bool check_free(std::string* why) const;
 
+  Config config_;
   std::unique_ptr<Design> design_;
   std::unique_ptr<SnapshotPublisher> pub_;
   std::shared_ptr<const TechInfo> tech_;

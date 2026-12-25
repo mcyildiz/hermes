@@ -11,7 +11,7 @@ namespace hermes {
 
 /// Many small, growable id lists (the pins of each net, the pins of each
 /// cell) packed into one flat array, so the design holds no per-object heap
-/// allocations and copying it (e.g. for a snapshot) is a few memcpy's.
+/// allocations and copying it is a few memcpy's.
 ///
 /// Each list owns a contiguous slot range [begin, begin + cap). A list that
 /// outgrows its range moves to the end of the array with twice the capacity;
@@ -27,6 +27,27 @@ class IdListPool {
     std::uint32_t size = 0;
     std::uint32_t cap = 0;
   };
+
+  /// Read access through raw pointers (what a DesignSnapshot holds). Good for
+  /// as long as the pool's memory is.
+  class View {
+   public:
+    std::span<const Id> list(Id l) const {
+      const Range& r = ranges_[static_cast<std::size_t>(l)];
+      return {data_ + r.begin, r.size};
+    }
+
+   private:
+    friend class IdListPool;
+    const Id* data_ = nullptr;
+    const Range* ranges_ = nullptr;
+  };
+  View view() const {
+    View v;
+    v.data_ = data_.data();
+    v.ranges_ = ranges_.data();
+    return v;
+  }
 
   std::size_t num_lists() const { return ranges_.size(); }
   /// Appends an empty list and returns its index.

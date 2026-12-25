@@ -270,13 +270,16 @@ int main(int argc, char** argv) {
     const Dbu w = die.width() / parts, h = die.height() / parts;
     const Rect area{die.xlo + (parts / 2) * w - w / 2, die.ylo + (parts / 2) * h - h / 2,
                     die.xlo + (parts / 2) * w + w / 2, die.ylo + (parts / 2) * h + h / 2};
-    r.begin_trial();
+    // Each from the same full route (a copy: rollback keeps the history).
+    GlobalRouter first = r, both = r;
+    const RerouteResult f = first.reroute_region(d, area, false, nullptr, true);
     t0 = Clock::now();
-    const RerouteResult a = r.reroute_region(d, area, true, nullptr, true);
+    both.reroute_region(d, area, true);
     const double ms = ms_since(t0);
-    r.rollback_trial();
-    std::printf("  1/%-3d of the die side: %8zu nets  %10.3f ms  overflow in region %.4g -> %.4g\n", parts,
-                a.nets_rerouted, ms, a.overflow_before, a.overflow_after);
+    std::printf("  1/%-3d of the die side: %8zu nets  %10.3f ms  overflow in region %.4g -> %.4g, repaired %.4g  "
+                "(whole design %.6g -> %.6g)\n",
+                parts, f.nets_rerouted, ms, r.overflow_in(area), first.overflow_in(area), both.overflow_in(area),
+                r.stats().total_overflow, both.stats().total_overflow);
   }
   return 0;
 }

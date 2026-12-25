@@ -239,6 +239,7 @@ WirelengthResult improve_wirelength(Design& design, const WirelengthOptions& opt
   res.hpwl_before = res.hpwl_after = total_hpwl(design);
   const Dbu rh = legalizer_row_height(design);
   if (rh <= 0) return res;
+  design.own_cells();  // Spans taken from here on see the moves.
   const auto cells = design.cells();
   const bool fenced = opts.fence.width() > 0 && opts.fence.height() > 0;
   const Rect bounds = fenced ? opts.fence : design.die();

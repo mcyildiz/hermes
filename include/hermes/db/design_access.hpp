@@ -16,19 +16,19 @@ namespace hermes::detail {
 
 struct DesignAccess {
   static std::string& name(Design& d) { return d.name_; }
-  static std::vector<Cell>& cells(Design& d) { return d.cells_; }
-  static std::vector<Net>& nets(Design& d) { return d.nets_; }
-  static std::vector<Pin>& pins(Design& d) { return d.pins_; }
-  static IdListPool& net_pins(Design& d) { return d.net_pins_; }
-  static IdListPool& cell_pins(Design& d) { return d.cell_pins_; }
-  static std::vector<Id>& io_pins(Design& d) { return d.io_pins_; }
-  static NameTable& cell_names(Design& d) { return d.cell_names_; }
-  static NameTable& net_names(Design& d) { return d.net_names_; }
-  static NameTable& pin_names(Design& d) { return d.pin_names_; }
-  static std::vector<Id>& pin_name_ids(Design& d) { return d.pin_name_ids_; }
+  static std::vector<Cell>& cells(Design& d) { return d.edit_cells(); }
+  static std::vector<Net>& nets(Design& d) { return d.edit_nets(); }
+  static std::vector<Pin>& pins(Design& d) { return d.edit_pins(); }
+  static IdListPool& net_pins(Design& d) { return d.edit_net_pins(); }
+  static IdListPool& cell_pins(Design& d) { return d.edit_cell_pins(); }
+  static std::vector<Id>& io_pins(Design& d) { return d.edit_io_pins(); }
+  static NameTable& cell_names(Design& d) { return d.edit_cell_names(); }
+  static NameTable& net_names(Design& d) { return d.edit_net_names(); }
+  static NameTable& pin_names(Design& d) { return d.edit_pin_names(); }
+  static std::vector<Id>& pin_name_ids(Design& d) { return d.edit_pin_name_ids(); }
   static NameTable& site_names(Design& d) { return d.site_names_; }
-  static NameTable& master_names(Design& d) { return d.master_names_; }
-  static std::vector<Id>& cell_master(Design& d) { return d.cell_master_; }
+  static NameTable& master_names(Design& d) { return d.edit_master_names(); }
+  static std::vector<Id>& cell_master(Design& d) { return d.edit_cell_master(); }
   static std::vector<Row>& rows(Design& d) { return d.rows_; }
 
   /// Validates sizes and marks everything changed. Throws

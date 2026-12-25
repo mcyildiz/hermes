@@ -32,6 +32,7 @@ bool is_movable_std(const Cell& c) { return !c.is_macro && c.movable(); }
 
 MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions& opts) {
   MacroLegalizeResult res;
+  design.own_cells();  // `cells` is read again after the moves.
   const auto cells = design.cells();
   const Rect& die = design.die();
   const Dbu rh = design.row_height();
@@ -740,6 +741,7 @@ Dbu padding_width(const Design& design, int sites) {
 
 CellLegalizeResult legalize_cells(Design& design, const CellLegalizerOptions& opts) {
   CellLegalizeResult res;
+  design.own_cells();  // `cells` is read again after the moves.
   const auto cells = design.cells();
   const Rect& die = design.die();
   const Dbu rh = legalizer_row_height(design);

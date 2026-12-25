@@ -1,18 +1,24 @@
 // Tests for the LEF/DEF readers, using tests/data/sample.{lef,def} plus a few
 // inline snippets. Same minimal runner style as test_core.cpp.
 
+#include <algorithm>
 #include <filesystem>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "hermes/log/sinks.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/flow/flow.hpp"
+#include "hermes/io/big_design.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/io/lefdef.hpp"
+#include "hermes/par/parallel.hpp"
 
 using namespace hermes;
 using namespace hermes::io;
@@ -351,6 +357,96 @@ void test_flow_on_sample() {
   CHECK(d.cell(find_cell(d, "ram0")).loc == (Point{40000, 40000}));  // Fixed.
 }
 
+std::string slurp(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+
+void test_big_design() {
+  const auto dir = std::filesystem::temp_directory_path() / "hermes_big_design_test";
+  for (const std::int64_t n : {std::int64_t{1000}, std::int64_t{7000}, std::int64_t{230000}}) {
+    BigDesignOptions o;
+    o.instances = n;
+    const BigDesignStats st = write_big_design((dir / "a").string(), o);
+    DefReadReport rep;
+    const Design d = read_lef_def({(dir / "a/design.lef").string()}, (dir / "a/design.def").string(), &rep);
+    CHECK(rep.num_warnings == 0);
+    CHECK(static_cast<std::int64_t>(d.num_cells()) == n);
+    CHECK(static_cast<std::int64_t>(d.num_nets()) == st.nets);
+    CHECK(static_cast<std::int64_t>(d.num_pins()) == st.pins);
+    CHECK(n < 200000 || st.macros > 0);
+    // One driver per net, listed first; every input pin used once.
+    std::set<std::pair<Id, std::string>> seen;
+    bool one_driver = true, unique = true;
+    for (Id i = 0; i < static_cast<Id>(d.num_nets()); ++i) {
+      const auto pins = d.net_pins(i);
+      one_driver &= pins.size() >= 2;
+      for (std::size_t k = 0; k < pins.size(); ++k) {
+        const Pin& p = d.pin(pins[k]);
+        one_driver &= (p.dir == PinDir::Output) == (k == 0);
+        unique &= seen.emplace(p.cell, d.pin_name(pins[k])).second;
+      }
+    }
+    CHECK(one_driver);
+    CHECK(unique);
+    // No combinational loops: peel cells whose inputs all come from flops,
+    // macros, ports or peeled cells.
+    std::vector<int> open(d.num_cells(), 0);
+    auto comb = [&](Id c) { return c != kInvalidId && !d.cell(c).is_macro && d.cell_master(c) != "DFF_X1"; };
+    std::vector<Id> ready;
+    for (Id c = 0; c < static_cast<Id>(d.num_cells()); ++c) {
+      if (!comb(c)) continue;
+      for (Id p : d.cell_pins(c))
+        if (d.pin(p).dir == PinDir::Input) open[static_cast<std::size_t>(c)] += comb(d.pin(d.net_pins(d.pin(p).net)[0]).cell);
+      if (!open[static_cast<std::size_t>(c)]) ready.push_back(c);
+    }
+    while (!ready.empty()) {
+      const Id c = ready.back();
+      ready.pop_back();
+      for (Id p : d.cell_pins(c)) {
+        if (d.pin(p).dir != PinDir::Output) continue;
+        for (Id q : d.net_pins(d.pin(p).net)) {
+          const Pin& s = d.pin(q);
+          if (s.dir == PinDir::Input && comb(s.cell) && --open[static_cast<std::size_t>(s.cell)] == 0) ready.push_back(s.cell);
+        }
+      }
+    }
+    CHECK(std::count_if(open.begin(), open.end(), [](int v) { return v != 0; }) == 0);
+    // Legal placement: on rows and sites, no overlaps.
+    std::vector<Rect> boxes;
+    bool on_grid = true;
+    const Row& r0 = d.rows()[0];
+    for (const Cell& c : d.cells()) {
+      boxes.push_back(c.bbox());
+      on_grid &= (c.loc.x - r0.origin.x) % r0.site_width == 0 && (c.loc.y - r0.origin.y) % r0.site_height == 0;
+      on_grid &= c.loc.x >= d.die().xlo && c.loc.y >= d.die().ylo && c.bbox().xhi <= d.die().xhi && c.bbox().yhi <= d.die().yhi;
+    }
+    CHECK(on_grid);
+    std::vector<std::pair<Point, Dbu>> spans;  // (row y, x) -> xhi, macros cut into rows
+    for (const Rect& b : boxes)
+      for (Dbu y = b.ylo; y < b.yhi; y += r0.site_height) spans.push_back({{y, b.xlo}, b.xhi});
+    std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
+      return a.first.x != b.first.x ? a.first.x < b.first.x : a.first.y < b.first.y;
+    });
+    bool overlap = false;
+    for (std::size_t i = 1; i < spans.size(); ++i)
+      overlap |= spans[i].first.x == spans[i - 1].first.x && spans[i].first.y < spans[i - 1].second;
+    CHECK(!overlap);
+  }
+  // Same bytes with any thread count; another seed differs.
+  BigDesignOptions o;
+  o.instances = 230000;
+  {
+    par::ThreadLimit one(1);
+    write_big_design((dir / "b").string(), o);
+  }
+  CHECK(slurp((dir / "a/design.def").string()) == slurp((dir / "b/design.def").string()));
+  o.seed = 2;
+  write_big_design((dir / "b").string(), o);
+  CHECK(slurp((dir / "a/design.def").string()) != slurp((dir / "b/design.def").string()));
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -364,6 +460,7 @@ int main() {
       {"cell_edge_rules", test_cell_edge_rules},
       {"pg_network", test_pg_network},
       {"flow_on_sample", test_flow_on_sample},
+      {"big_design", test_big_design},
   };
   for (const auto& [name, fn] : tests) {
     const int before = g_failures;

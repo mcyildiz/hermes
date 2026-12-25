@@ -52,6 +52,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
   const auto t0 = std::chrono::steady_clock::now();
   par::StageClock clock("setup");
   LegalizeStepResult r;
+  design.own_cells();
   r.hpwl_before = total_hpwl(design);
   const bool region = opts.fence.width() > 0 && opts.fence.height() > 0;
   if (opts.macros && !region) {

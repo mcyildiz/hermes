@@ -591,6 +591,7 @@ HERMES_LOG_CHANNEL(log_lg, "place.legalize");
 PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
                                      const GlobalRouter* router, RunControl* ctl) {
   par::StageClock clock("global placement");
+  design.own_cells();  // Every cell is about to move.
   state_.inflation.assign(design.num_cells(), 1.0);
   state_.net_weight.resize(design.num_nets());
   for (Id n = 0; n < static_cast<Id>(design.num_nets()); ++n) {

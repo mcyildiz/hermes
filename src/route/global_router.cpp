@@ -264,6 +264,11 @@ struct GlobalRouter::State {
   DirtySet trial_set;
   std::vector<Saved> saved;
 
+  // Repair: routes of the nets changed since its best state.
+  bool undo_on = false;
+  DirtySet undo_set;
+  std::vector<Saved> undo;
+
   State() { listener.s = this; }
   State(const State& o)
       : g(o.g), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias),
@@ -307,10 +312,15 @@ struct GlobalRouter::State {
     box[static_cast<std::size_t>(net)] = b;
   }
   void save(Id net) {
-    if (!trial || trial_set.test(net)) return;
-    trial_set.mark(net);
     const std::size_t i = static_cast<std::size_t>(net);
-    saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i]});
+    if (trial && !trial_set.test(net)) {
+      trial_set.mark(net);
+      saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i]});
+    }
+    if (undo_on && !undo_set.test(net)) {
+      undo_set.mark(net);
+      undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i]});
+    }
   }
 };
 
@@ -783,6 +793,20 @@ void add(GlobalRouter::State& s, Id net, std::span<const std::uint32_t> added, c
   if (la && !add_layers) assign_layers(s.g, E, Lv);
 }
 
+/// Puts saved routes back.
+void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
+  std::vector<std::uint32_t> rem;
+  std::vector<std::uint8_t> reml;
+  for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+    rip(s, it->net, s.full(), rem, reml);
+    add(s, it->net, it->edges, it->layers.data(), false);
+    const std::size_t i = static_cast<std::size_t>(it->net);
+    s.key[i] = it->key;
+    s.box[i] = it->box;
+    s.vias[i] = it->vias;
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -951,6 +975,7 @@ struct SpecStats {
 struct SpecNet {
   std::uint32_t k = 0;
   int tries = 0;
+  bool valid = false;  // the old route connects the current pins
   enum { Failed, Resolved, Routed } state = Failed;
   GBox box;
   std::vector<std::uint32_t> added, old;
@@ -966,7 +991,10 @@ struct SpecNet {
 /// chunk. The first net of a chunk always commits, so this ends. Chunks do
 /// not depend on the thread count, so neither does the result.
 /// With only_overflowed, a net whose old route inside its region no longer
-/// overflows (earlier nets moved away) keeps it. `reach`: box around all
+/// overflows (earlier nets moved away) keeps it. Without it, a net whose old
+/// route is still valid (pins in the same GCells) keeps it when the new one
+/// would add overflow: A* weighs overflow against history and length, and its
+/// route may be found with outdated costs. `reach`: box around all
 /// regions. done(k, ok) is called once per rerouted net, serially; ok is
 /// false if it cannot be connected inside its region (it keeps its route).
 template <class RegionOf, class Done>
@@ -1008,6 +1036,26 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       if (g.overflow(e) > 0.0f) return true;
     return false;
   };
+  // Change of the total overflow if w.added replaces w.old (both sorted).
+  auto added_overflow = [&](const SpecNet& w) {
+    auto over = [&](std::uint32_t e, std::int32_t u) {
+      return std::max(0.0, static_cast<double>(u) - static_cast<double>(g.cap(e)));
+    };
+    double sum = 0.0;
+    std::size_t a = 0, b = 0;
+    while (a < w.old.size() || b < w.added.size()) {
+      if (b == w.added.size() || (a < w.old.size() && w.old[a] < w.added[b])) {
+        const std::uint32_t e = w.old[a++];
+        sum -= over(e, use[e]) - over(e, use[e] - 1);
+      } else if (a == w.old.size() || w.added[b] < w.old[a]) {
+        const std::uint32_t e = w.added[b++];
+        sum += over(e, use[e] + 1) - over(e, use[e]);
+      } else {
+        ++a, ++b;
+      }
+    }
+    return sum;
+  };
   for (std::size_t next = 0; next < nets.size() || !retry.empty();) {
     if (ctl && ctl->cancelled()) {
       st.cancelled = true;
@@ -1038,6 +1086,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         return;
       }
       pin_nodes(d, g, net, pins);
+      w.valid = !only_overflowed && s.key[static_cast<std::size_t>(net)] == pin_key(pins);
       Scratch& sc = scratch(g);
       sc.next_net();
       for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
@@ -1087,6 +1136,11 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         again.push_back({w.k, w.tries + 1});
         continue;
       }
+      if (w.valid && added_overflow(w) > 1e-4) {
+        ++st.resolved;
+        done(w.k, true);
+        continue;
+      }
       rip(s, net, region(w.k), rem, reml);
       add(s, net, w.added, nullptr, la);
       s.box[static_cast<std::size_t>(net)] = w.box;
@@ -1117,6 +1171,10 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   return st;
 }
 
+/// Repeats: raise the history of overflowed edges, reroute the nets on them.
+/// A repair (sc.base) ends in its best state, the one with the least overflow
+/// in the window: negotiation goes through worse states on its way, and a
+/// repair is too short to always come out of them.
 NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, const Scope& sc,
                          RunControl* ctl, double prog_lo, double prog_hi, double pen0) {
   NegotiateStats st;
@@ -1127,12 +1185,24 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
   std::vector<double> best;
   const std::size_t patience =
       o.stall_iterations <= 0 ? 0 : static_cast<std::size_t>(std::min(o.stall_iterations, std::max(2, sc.iterations / 2)));
+  const bool keep_best = sc.base != nullptr && sc.iterations > 0;
+  double least = 0.0;
+  auto check_best = [&](bool first) {
+    const double all = scan_overflow(s, sc.window, 0.0, nullptr);
+    if (!first && all >= least) return false;
+    least = all;
+    s.undo_set.clear();
+    s.undo.clear();
+    return true;
+  };
+  s.undo_on = keep_best;
   for (int it = 0; it < sc.iterations; ++it) {
     if (ctl && ctl->cancelled()) {
       st.cancelled = true;
       break;
     }
     const auto t0 = Clock::now();
+    if (keep_best) check_best(it == 0);
     const double of = scan_overflow(s, sc.window, o.history_increment, &marked, sc.base);
     if (of <= 0.0) break;
     best.push_back(best.empty() ? of : std::min(best.back(), of));
@@ -1225,6 +1295,17 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       break;
     }
     pen = std::min(static_cast<float>(o.max_penalty), pen * static_cast<float>(o.penalty_growth));
+  }
+  if (keep_best) {
+    const bool restored = st.iterations > 0 && !check_best(false) && !s.undo.empty();
+    s.undo_on = false;
+    if (restored) {
+      HLOG_DEBUG_ID(log_rrr, "GRT-0012", "repair: back to its best state, overflow {:.4g} ({} nets restored)", least,
+                    s.undo.size());
+      restore(s, s.undo);
+    }
+    s.undo_set.clear();
+    s.undo.clear();
   }
   st.final_penalty = pen;
   return st;
@@ -1471,14 +1552,20 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
   std::size_t skipped = 0;
   const float pen = opts_.incremental_penalty > 0 ? static_cast<float>(opts_.incremental_penalty) : s.penalty;
   const Region Fr(F, nullptr, s.g.nx());
+  std::vector<std::uint8_t> rerouted(nets.size(), 0);
   bool ok = !run_speculative(
                  s, design, opts_, pen, nets, F, false, opts_.layer_assignment, ctl, [&](std::uint32_t) { return Fr; },
-                 [&](std::uint32_t, bool routed) { skipped += !routed; })
+                 [&](std::uint32_t k, bool routed) {
+                   skipped += !routed;
+                   if (routed) rerouted[k] = 1;
+                 })
                  .cancelled;
-  // Pin keys of the nets now routed to their current pins.
+  // Pin keys of the nets now routed to their current pins. The others keep
+  // their key: update() still sees that their pins moved.
   par::parallel_for(0, nets.size(), 256, [&](std::size_t lo, std::size_t hi) {
     std::vector<int> pins;
     for (std::size_t k = lo; k < hi; ++k) {
+      if (!rerouted[k]) continue;
       pin_nodes(design, s.g, nets[k], pins);
       s.key[static_cast<std::size_t>(nets[k])] = pin_key(pins);
     }
@@ -1645,16 +1732,7 @@ void GlobalRouter::commit_trial() {
 void GlobalRouter::rollback_trial() {
   State& s = *st_;
   s.trial = false;
-  std::vector<std::uint32_t> rem;
-  std::vector<std::uint8_t> reml;
-  for (auto it = s.saved.rbegin(); it != s.saved.rend(); ++it) {
-    rip(s, it->net, s.full(), rem, reml);
-    add(s, it->net, it->edges, it->layers.data(), false);
-    const std::size_t i = static_cast<std::size_t>(it->net);
-    s.key[i] = it->key;
-    s.box[i] = it->box;
-    s.vias[i] = it->vias;
-  }
+  restore(s, s.saved);
   HLOG_DEBUG_ID(log_inc, "GRT-0024", "trial rolled back: {} nets restored", s.saved.size());
   s.trial_set.clear();
   s.saved.clear();

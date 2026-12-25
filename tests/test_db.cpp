@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -15,8 +16,12 @@
 #include "hermes/db/design.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/db/snapshot.hpp"
+#include "hermes/db/synthetic.hpp"
 #include "hermes/flow/flow.hpp"
+#include "hermes/flow/steps.hpp"
 #include "hermes/log/sinks.hpp"
+#include "hermes/place/legalizer.hpp"
+#include "hermes/place/wirelength.hpp"
 
 using namespace hermes;
 
@@ -502,6 +507,10 @@ void test_snapshot_sharing() {
   CHECK(s3->net_bbox(net) == (Rect{1, 1, 502, 602}));
   CHECK(s2->net_bbox(net) == (Rect{1, 1, 2, 2}));  // old snapshot unchanged
 
+  // Lists and names are the design's own memory until a structural change.
+  CHECK(s3->net_pins(net).data() == d.net_pins(net).data());
+  CHECK(s3->cell_name(5).data() == d.cell_name(5).data());
+
   // Structural change: new topology, names visible.
   const Id extra = d.add_cell("extra", 1, 1);
   d.flush();
@@ -521,6 +530,211 @@ void test_snapshot_sharing() {
   const auto m2 = manual.latest();
   manual.publish();  // nothing changed
   CHECK(manual.latest() == m2);
+}
+
+/// The first snapshot copies nothing, and no edit of the design shows in it.
+void test_snapshot_borrows_design() {
+  for (const bool tracking : {true, false}) {
+    auto d = std::make_unique<Design>("borrow");
+    d->set_tracking(tracking);
+    d->set_die({0, 0, 100000, 100000});
+    std::vector<Id> cs, ns;
+    for (int i = 0; i < 9000; ++i) cs.push_back(d->add_cell("c" + std::to_string(i), 10, 10));
+    for (int i = 0; i < 9000; ++i) {
+      ns.push_back(d->add_net("n" + std::to_string(i)));
+      d->connect(cs[i], ns[i], "Z", {1, 1}, PinDir::Output);
+      d->connect(cs[(i * 7 + 1) % 9000], ns[i], "A", {2, 2});
+    }
+    const Id io = d->connect(kInvalidId, ns[0], "port", {5, 5});
+    d->set_cell_master(cs[0], "INV");
+    d->flush();
+    SnapshotPublisher pub(*d);
+    const auto s1 = pub.latest();
+    CHECK(pub.last_copied_chunks() == 0);
+    CHECK(&s1->cell(0) == d->cells().data() && &s1->net(0) == d->nets().data() && &s1->pin(0) == d->pins().data());
+    CHECK(&s1->cell(8999) == d->cells().data() + 8999);
+    CHECK(s1->net_name(3).data() == d->net_name(3).data());
+    const Cell* before = d->cells().data();
+    d->own_cells();
+    CHECK(d->cells().data() != before && &s1->cell(0) == before);
+    const Cell* owned = d->cells().data();
+    d->move_cell(cs[1], {9, 9});
+    d->own_cells();
+    CHECK(d->cells().data() == owned);  // own_cells() then moves nothing
+
+    // Every kind of edit.
+    d->resize_cell(cs[2], 20, 30);
+    d->set_fixed(cs[3], true);
+    d->set_orient(cs[4], Orient::S);
+    d->set_placed(cs[5], true);
+    d->set_pin_offset(0, {3, 3});
+    d->set_net_weight(ns[1], 4.0);
+    // A name taken from the design itself, whose table moves on this edit.
+    d->set_cell_master(cs[1], d->cell_master(cs[0]));
+    d->set_cell_master(cs[2], "BUF");
+    const Id p = d->add_pin(cs[6], d->pin_name(0));
+    d->connect_pin(p, ns[2]);
+    d->remove_net(ns[3]);
+    d->remove_cell(cs[7]);
+    const Id added = d->add_cell("c7", 1, 1);  // the removed cell's name
+    {
+      Transaction tx(*d);
+      d->add_net("tmp");
+      d->move_cell(cs[8], {1, 2});
+      d->disconnect_pin(io);
+    }
+    auto unchanged = [&] {
+      bool ok = s1->num_cells() == 9000 && s1->num_nets() == 9000 && s1->num_pins() == 18001;
+      for (Id c : cs) {
+        const Cell& k = s1->cell(c);
+        ok = ok && k.loc == Point{} && k.width == 10 && k.height == 10 && !k.fixed && !k.placed && !k.removed &&
+             k.orient == Orient::N && s1->cell_name(c) == "c" + std::to_string(c) &&
+             s1->find_cell(s1->cell_name(c)) == c && s1->cell_pins(c).size() == 2;
+      }
+      for (Id n : ns) {
+        ok = ok && s1->net(n).weight == 1.0 && !s1->net(n).removed && s1->find_net("n" + std::to_string(n)) == n &&
+             s1->net_pins(n).size() == (n == 0 ? 3u : 2u);
+        for (Id q : s1->net_pins(n)) ok = ok && s1->pin(q).net == n;
+      }
+      return ok && s1->pin(0).offset == (Point{1, 1}) && s1->pin_name(0) == "Z" && s1->io_pins().size() == 1 &&
+             s1->io_pins()[0] == io && s1->cell_master(cs[0]) == "INV" && s1->cell_master(cs[1]).empty();
+    };
+    CHECK(unchanged());
+    d->flush();
+    const auto s2 = pub.latest();
+    CHECK(unchanged());
+    auto matches = [](const DesignSnapshot& s, const Design& k) {
+      bool ok = s.num_cells() == k.num_cells() && s.num_nets() == k.num_nets() && s.num_pins() == k.num_pins();
+      for (Id c = 0; ok && c < static_cast<Id>(k.num_cells()); ++c) {
+        ok = s.cell(c).bbox() == k.cell(c).bbox() && s.cell(c).fixed == k.cell(c).fixed &&
+             s.cell(c).placed == k.cell(c).placed && s.cell(c).removed == k.cell(c).removed &&
+             s.cell(c).orient == k.cell(c).orient && s.cell_name(c) == k.cell_name(c) &&
+             s.cell_master(c) == k.cell_master(c) && std::ranges::equal(s.cell_pins(c), k.cell_pins(c));
+      }
+      for (Id n = 0; ok && n < static_cast<Id>(k.num_nets()); ++n) {
+        ok = s.net(n).weight == k.net(n).weight && s.net(n).removed == k.net(n).removed &&
+             s.net_name(n) == k.net_name(n) && std::ranges::equal(s.net_pins(n), k.net_pins(n));
+      }
+      for (Id q = 0; ok && q < static_cast<Id>(k.num_pins()); ++q) {
+        ok = s.pin(q).net == k.pin(q).net && s.pin(q).cell == k.pin(q).cell && s.pin(q).offset == k.pin(q).offset &&
+             s.pin_name(q) == k.pin_name(q);
+      }
+      return ok;
+    };
+    CHECK(matches(*s2, *d));
+    CHECK(s2->cell_master(cs[1]) == "INV" && s2->cell_master(cs[2]) == "BUF" && s2->find_cell("c7") == added);
+
+    // Copies are independent; snapshots survive the design, moved or destroyed.
+    Design copy = *d;
+    copy.move_cell(cs[1], {1000, 1000});
+    copy.remove_net(ns[9]);
+    CHECK(matches(*s2, *d));
+    auto s3 = SnapshotPublisher(copy).latest();
+    Design moved = std::move(copy);
+    CHECK(matches(*s3, moved));
+    moved.move_cell(cs[1], {1, 1});
+    CHECK(s3->cell(cs[1]).loc == (Point{1000, 1000}));
+    auto s4 = SnapshotPublisher(moved).latest();
+    moved = Design("empty");
+    CHECK(s4->cell(cs[1]).loc == (Point{1, 1}) && s4->find_cell("c7") == added && moved.num_cells() == 0);
+  }
+  // The first flush after a load reports everything as changed. What was not
+  // edited must stay the design's own memory all the same.
+  {
+    Design d("load");
+    for (int i = 0; i < 9000; ++i) d.connect(d.add_cell("c" + std::to_string(i), 1, 1), d.add_net("n" + std::to_string(i)), "A");
+    d.set_tracking(true);
+    CHECK(d.pending().all && d.pending().structure);
+    SnapshotPublisher pub(d);
+    d.move_cell(5, {7, 7});
+    d.flush();
+    auto s = pub.latest();
+    CHECK(s->cell(5).loc == (Point{7, 7}) && pub.last_copied_chunks() == 3);  // the cells only
+    CHECK(&s->pin(0) == d.pins().data() && &s->net(8999) == &d.net(8999));
+    CHECK(s->net_pins(1).data() == d.net_pins(1).data() && s->cell_name(1).data() == d.cell_name(1).data());
+    d.set_net_weight(4100, 2.0);
+    d.set_pin_offset(0, {1, 1});
+    d.flush();
+    s = pub.latest();
+    CHECK(pub.last_copied_chunks() == 2 && s->net(4100).weight == 2.0 && s->pin(0).offset == (Point{1, 1}));
+  }
+  std::shared_ptr<const DesignSnapshot> last;
+  {
+    Design d("gone");
+    const Id c = d.add_cell("only", 3, 4);
+    d.connect(c, d.add_net("net"), "A", {1, 1});
+    SnapshotPublisher pub(d);
+    last = pub.latest();
+  }
+  CHECK(last->cell(0).width == 3 && last->cell_name(0) == "only" && last->net_pins(0).size() == 1);
+}
+
+/// Placing and routing give the same result whether or not a snapshot reads
+/// the design's arrays while they run.
+void test_snapshot_does_not_change_results() {
+  SyntheticOptions so;
+  so.cells = 6000;
+  const Design start = make_synthetic_design(so);
+  FlowOptions o;
+  o.placer.max_iterations = 60;
+  o.placer.routability_interval = 20;
+  o.placer.log_interval = 0;
+  auto places = [&](bool gui, bool tracking, bool steps) {
+    Design d = start;
+    d.set_tracking(tracking);
+    std::unique_ptr<SnapshotPublisher> pub;
+    if (gui) pub = std::make_unique<SnapshotPublisher>(d);
+    if (steps) {  // the engines on their own, each the first to edit
+      legalize_design(d, {});
+      if (gui) pub = std::make_unique<SnapshotPublisher>(d);
+      improve_wirelength(d, {});
+      if (gui) pub = std::make_unique<SnapshotPublisher>(d);
+      legalize_macros(d);
+      if (gui) pub = std::make_unique<SnapshotPublisher>(d);
+      legalize_cells(d);
+      d.flush();
+    } else {
+      run_flow(d, o);
+    }
+    if (gui) {
+      const auto s = pub->latest();
+      bool same = true;
+      for (Id c = 0; c < static_cast<Id>(d.num_cells()); ++c) same = same && s->cell(c).loc == d.cell(c).loc;
+      CHECK(same);
+    }
+    std::vector<Point> at;
+    for (const Cell& c : d.cells()) at.push_back(c.loc);
+    return at;
+  };
+  for (const bool steps : {false, true})
+    for (const bool tracking : {false, true})
+      CHECK(places(true, tracking, steps) == places(false, tracking, steps));
+}
+
+/// The legalizers read cells they have just moved, also when their own first
+/// move is what separates the design from a snapshot.
+void test_snapshot_engine_reads_own_moves() {
+  Design start("own");
+  start.set_die({0, 0, 1000, 1000});
+  start.set_row_height(10);
+  for (int i = 0; i < 6; ++i) start.move_cell(start.add_cell("m" + std::to_string(i), 200, 200, true), {400 + i, 400});
+  for (int i = 0; i < 50; ++i) start.move_cell(start.add_cell("c" + std::to_string(i), 10, 10), {13, 17});
+  auto run = [&](bool gui) {
+    Design d = start;
+    std::unique_ptr<SnapshotPublisher> pub;
+    if (gui) pub = std::make_unique<SnapshotPublisher>(d);
+    const MacroLegalizeResult m = legalize_macros(d);
+    CHECK(m.moved > 0 && m.unresolved == 0);
+    for (Id c = 0; c < 6; ++c) d.set_fixed(c, true);
+    if (gui) pub = std::make_unique<SnapshotPublisher>(d);
+    const CellLegalizeResult r = legalize_cells(d);
+    CHECK(r.legalized == 50 && r.total_displacement > 0.0);
+    CHECK(check_legal(d, 10));
+    std::vector<Point> at{{static_cast<Dbu>(m.total_displacement), static_cast<Dbu>(r.total_displacement)}};
+    for (const Cell& c : d.cells()) at.push_back(c.loc);
+    return at;
+  };
+  CHECK(run(true) == run(false));
 }
 
 /// A reader thread sees only whole batches: within any snapshot every cell
@@ -634,6 +848,9 @@ int main() {
       {"random_edits", test_random_edits},
       {"bin_grid", test_bin_grid},
       {"snapshot_sharing", test_snapshot_sharing},
+      {"snapshot_borrows_design", test_snapshot_borrows_design},
+      {"snapshot_does_not_change_results", test_snapshot_does_not_change_results},
+      {"snapshot_engine_reads_own_moves", test_snapshot_engine_reads_own_moves},
       {"snapshot_concurrent_reader", test_snapshot_concurrent_reader},
       {"placer_state_stays_outside_design", test_placer_state_stays_outside_design},
       {"engines_skip_removed", test_engines_skip_removed},

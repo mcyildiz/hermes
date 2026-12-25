@@ -24,7 +24,7 @@ Rect DesignSnapshot::net_bbox(Id net) const {
 
 SnapshotPublisher::SnapshotPublisher(Design& design, bool auto_publish)
     : d_(design), auto_publish_(auto_publish) {
-  build();  // Full copy of the current state.
+  build();  // Reads the design's arrays; copies nothing.
   d_.subscribe(this);
 }
 
@@ -66,7 +66,7 @@ std::shared_ptr<const DesignSnapshot> SnapshotPublisher::latest() const {
 }
 
 template <class T>
-std::size_t SnapshotPublisher::fill(ChunkedArray<T>& out, const ChunkedArray<T>* prev,
+std::size_t SnapshotPublisher::fill(ChunkedArray<T>& out, const ChunkedArray<T>& prev,
                                     std::span<const T> src, const DirtySet* dirty,
                                     const std::vector<Id>* order) {
   constexpr std::size_t K = ChunkedArray<T>::kChunk;
@@ -78,11 +78,13 @@ std::size_t SnapshotPublisher::fill(ChunkedArray<T>& out, const ChunkedArray<T>*
   std::vector<std::size_t> copy;  // chunks to copy
   for (std::size_t c = 0; c < nc; ++c) {
     const std::size_t lo = c * K, len = std::min(K, n - lo);
-    // Reuse the previous chunk when it holds the same range and is clean.
-    if (prev && dirty && c < prev->num_chunks() && std::min(K, prev->size_ - lo) == len &&
-        !dirty->test(static_cast<Id>(c))) {
-      out.owners_[c] = prev->owners_[c];
-      out.ptrs_[c] = prev->ptrs_[c];
+    // Reuse the previous chunk when it holds the same range and is clean, or
+    // when it still is the design's own memory: that was never edited, however
+    // much the flush reports (the first one after a load reports everything).
+    const bool same_range = c < prev.num_chunks() && std::min(K, prev.size_ - lo) == len;
+    if (same_range && ((dirty && !dirty->test(static_cast<Id>(c))) || (!order && prev.ptrs_[c] == src.data() + lo))) {
+      out.owners_[c] = prev.owners_[c];
+      out.ptrs_[c] = prev.ptrs_[c];
       continue;
     }
     copy.push_back(c);
@@ -105,6 +107,42 @@ std::size_t SnapshotPublisher::fill(ChunkedArray<T>& out, const ChunkedArray<T>*
     }
   });
   return copy.size();
+}
+
+template <class T>
+void SnapshotPublisher::borrow(ChunkedArray<T>& out, std::span<const T> src,
+                               const std::shared_ptr<const void>& loan) {
+  constexpr std::size_t K = ChunkedArray<T>::kChunk;
+  const std::size_t nc = (src.size() + K - 1) / K;
+  out.size_ = src.size();
+  out.owners_.reserve(nc);
+  out.ptrs_.reserve(nc);
+  for (std::size_t c = 0; c < nc; ++c) {
+    const T* chunk = src.data() + c * K;
+    out.owners_.emplace_back(loan, chunk);
+    out.ptrs_.push_back(chunk);
+  }
+}
+
+std::shared_ptr<const DesignSnapshot::Topology> SnapshotPublisher::borrow_topology() {
+  auto t = std::make_shared<DesignSnapshot::Topology>();
+  Design::Loans& l = d_.loans_;
+  t->loans = {l.net_pins.lend(),  l.cell_pins.lend(), l.io_pins.lend(),
+              l.cell_names.lend(), l.net_names.lend(), l.pin_names.lend(),
+              l.pin_name_ids.lend(), l.master_names.lend(), l.cell_master.lend()};
+  t->net_pins = d_.net_pins_.view();
+  t->cell_pins = d_.cell_pins_.view();
+  t->io_pins = d_.io_pins_;
+  t->cell_names = d_.cell_names_.view();
+  t->net_names = d_.net_names_.view();
+  t->pin_names = d_.pin_names_.view();
+  t->pin_name_ids = d_.pin_name_ids_;
+  t->master_names = d_.master_names_.view();
+  t->cell_master = d_.cell_master_;
+  t->rows = d_.rows_;
+  t->routing_layers = d_.routing_layers_;
+  t->route_rules = d_.route_rules_;
+  return t;
 }
 
 void SnapshotPublisher::set_cell_order(std::vector<Id> order) {
@@ -157,40 +195,27 @@ void SnapshotPublisher::build() {
   s->row_height_ = d_.row_height();
   s->dbu_per_micron_ = d_.dbu_per_micron();
   s->layout_ = layout_;
-  last_copied_ =
-      fill(s->cells_, full_cells ? nullptr : &prev->cells_, d_.cells(), &cell_chunks_,
-           layout_ ? &layout_->order : nullptr) +
-      // With `all` (tracking off) nets/pins are still shared when no Net/Pin
-      // record changed: the placer's publishes copy cells only.
-      fill(s->nets_, !prev || (full && net_records_) ? nullptr : &prev->nets_, d_.nets(),
-           &net_chunks_) +
-      fill(s->pins_, !prev || (full && pin_records_) ? nullptr : &prev->pins_, d_.pins(),
-           &pin_chunks_);
+  last_copied_ = 0;
+  if (!prev) {
+    // The first snapshot reads the design's arrays. Later ones do not borrow
+    // the records again, even when everything changed: an engine may be in the
+    // middle of a run and hold spans, which its next edit would leave behind.
+    borrow(s->cells_, d_.cells(), d_.loans_.cells.lend());
+    borrow(s->nets_, d_.nets(), d_.loans_.nets.lend());
+    borrow(s->pins_, d_.pins(), d_.loans_.pins.lend());
+    d_.update_hooks();
+  } else {
+    last_copied_ =
+        fill(s->cells_, prev->cells_, d_.cells(), full_cells ? nullptr : &cell_chunks_,
+             layout_ ? &layout_->order : nullptr) +
+        // With `all` (tracking off) nets/pins are still shared when no Net/Pin
+        // record changed: the placer's publishes copy cells only.
+        fill(s->nets_, prev->nets_, d_.nets(), full && net_records_ ? nullptr : &net_chunks_) +
+        fill(s->pins_, prev->pins_, d_.pins(), full && pin_records_ ? nullptr : &pin_chunks_);
+  }
   // The structure flag is kept even with tracking off, so a flush with
   // `all` after only moves (the placer's case) still shares the topology.
-  if (!prev || topo_) {
-    auto t = std::make_shared<DesignSnapshot::Topology>();
-    par::parallel_invoke([&] { t->net_pins = d_.net_pin_pool(); },
-                         [&] { t->cell_pins = d_.cell_pin_pool(); },
-                         [&] { t->io_pins.assign(d_.io_pins().begin(), d_.io_pins().end()); },
-                         [&] { t->cell_names = d_.cell_names(); },
-                         [&] { t->net_names = d_.net_names(); },
-                         [&] { t->pin_names = d_.pin_names(); },
-                         [&] {
-                           t->pin_name_ids.assign(d_.pin_name_ids().begin(),
-                                                  d_.pin_name_ids().end());
-                         },
-                         [&] {
-                           t->master_names = d_.master_names();
-                           t->cell_master.assign(d_.cell_master_ids().begin(), d_.cell_master_ids().end());
-                           t->rows.assign(d_.rows().begin(), d_.rows().end());
-                           t->routing_layers.assign(d_.routing_layers().begin(), d_.routing_layers().end());
-                           t->route_rules.assign(d_.route_rules().begin(), d_.route_rules().end());
-                         });
-    s->topo_ = std::move(t);
-  } else {
-    s->topo_ = prev->topo_;
-  }
+  s->topo_ = !prev || topo_ ? borrow_topology() : prev->topo_;
   {
     std::lock_guard lk(mu_);
     current_ = std::move(s);

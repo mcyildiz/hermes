@@ -11,6 +11,7 @@
 #include "hermes/db/changes.hpp"
 #include "hermes/db/floorplan.hpp"
 #include "hermes/db/id_list_pool.hpp"
+#include "hermes/db/lending.hpp"
 #include "hermes/db/name_table.hpp"
 
 namespace hermes {
@@ -116,7 +117,9 @@ class Transaction {
 ///
 /// Threading: one writer at a time. The design itself is not safe to read
 /// while another thread writes it; concurrent readers (e.g. a GUI) read
-/// immutable snapshots instead (see "hermes/db/snapshot.hpp").
+/// immutable snapshots instead (see "hermes/db/snapshot.hpp"). A snapshot
+/// reads the design's own arrays until the design changes: the first edit of
+/// an array after that copies it (see own_cells()).
 class Design {
  public:
   explicit Design(std::string name = "top");
@@ -201,40 +204,52 @@ class Design {
   void remove_net(Id net);
 
   // --- Attribute edits (hot path: inline, O(1)) ----------------------------
+  // `hooks_` also covers cells a snapshot still reads: on_cell_edit() then
+  // moves the array first, so take references into it only afterwards.
   void move_cell(Id cell, Point loc) {
-    Cell& c = cells_[check_cell(cell)];
-    if (hooks_) on_cell_edit(cell, kMove, c.loc.x, c.loc.y);
-    c.loc = loc;
+    const std::size_t i = check_cell(cell);
+    if (hooks_) on_cell_edit(cell, kMove, cells_[i].loc.x, cells_[i].loc.y);
+    cells_[i].loc = loc;
   }
   /// move_cell for many cells: cells[i] goes to locs[i] (spans of equal
   /// size; ids distinct). Runs on the thread pool when nothing records
   /// edits (tracking off, no transaction), serially otherwise.
   void move_cells(std::span<const Id> cells, std::span<const Point> locs);
   void resize_cell(Id cell, Dbu width, Dbu height) {
-    Cell& c = cells_[check_cell(cell)];
-    if (hooks_) on_cell_edit(cell, kResize, c.width, c.height);
+    const std::size_t i = check_cell(cell);
+    if (hooks_) on_cell_edit(cell, kResize, cells_[i].width, cells_[i].height);
+    Cell& c = cells_[i];
     c.width = width;
     c.height = height;
   }
   void set_fixed(Id cell, bool fixed) {
-    Cell& c = cells_[check_cell(cell)];
-    if (c.fixed == fixed) return;
-    if (hooks_) on_cell_edit(cell, kFixed, c.fixed, 0);
-    c.fixed = fixed;
+    const std::size_t i = check_cell(cell);
+    if (cells_[i].fixed == fixed) return;
+    if (hooks_) on_cell_edit(cell, kFixed, cells_[i].fixed, 0);
+    cells_[i].fixed = fixed;
   }
   /// Records the orientation only. Readers bake orientation into the cell's
   /// size and pin offsets; an engine that flips a cell updates those with
   /// resize_cell / set_pin_offset in the same batch.
   void set_orient(Id cell, Orient o) {
-    Cell& c = cells_[check_cell(cell)];
-    if (hooks_) on_cell_edit(cell, kOrient, static_cast<Dbu>(c.orient), 0);
-    c.orient = o;
+    const std::size_t i = check_cell(cell);
+    if (hooks_) on_cell_edit(cell, kOrient, static_cast<Dbu>(cells_[i].orient), 0);
+    cells_[i].orient = o;
   }
   void set_placed(Id cell, bool placed) {
-    Cell& c = cells_[check_cell(cell)];
-    if (c.placed == placed) return;
-    if (hooks_) on_cell_edit(cell, kPlaced, c.placed, 0);
-    c.placed = placed;
+    const std::size_t i = check_cell(cell);
+    if (cells_[i].placed == placed) return;
+    if (hooks_) on_cell_edit(cell, kPlaced, cells_[i].placed, 0);
+    cells_[i].placed = placed;
+  }
+  /// Makes sure no snapshot reads the cell array itself, so that cell edits
+  /// from here on happen in place. An engine that keeps a cells() span or a
+  /// `const Cell&` across its own moves calls this before taking them;
+  /// otherwise the first move after a SnapshotPublisher was created may put
+  /// the cells elsewhere and leave the span on the old values. Costs one copy
+  /// of the cells the first time after a publisher was created, else nothing.
+  void own_cells() {
+    if (loans_.cells.lent()) [[unlikely]] take_cells();
   }
   void set_pin_offset(Id pin, Point offset);
   void set_net_weight(Id net, double weight);
@@ -261,7 +276,9 @@ class Design {
   void compact();
 
   // --- Read access ---------------------------------------------------------
-  // Spans stay valid until the next structural change (add/remove/connect).
+  // Spans stay valid until the next structural change (add/remove/connect),
+  // and once a SnapshotPublisher was created, until the first edit of that
+  // array after it (see own_cells()).
   // Counts include tombstoned objects: ids are [0, size()).
   std::span<const Cell> cells() const { return cells_; }
   std::span<const Net> nets() const { return nets_; }
@@ -325,6 +342,7 @@ class Design {
 
  private:
   friend class Transaction;
+  friend class SnapshotPublisher;
   friend struct detail::DesignAccess;
 
   enum Op : std::uint8_t {
@@ -367,7 +385,24 @@ class Design {
   }
   bool tracking_active() const { return tracking_ && !pending_.all; }
   void mark_structure();
-  void update_hooks() { hooks_ = tracking_active() || !undo_marks_.empty(); }
+  void update_hooks() { hooks_ = tracking_active() || !undo_marks_.empty() || loans_.cells.lent(); }
+
+  // Write access: every edit goes through these, so memory that a snapshot
+  // reads is never written. Cell attribute edits check `hooks_` instead.
+  std::vector<Cell>& edit_cells() { own_cells(); return cells_; }
+  std::vector<Net>& edit_nets() { loans_.nets.own(nets_); return nets_; }
+  std::vector<Pin>& edit_pins() { loans_.pins.own(pins_); return pins_; }
+  IdListPool& edit_net_pins() { loans_.net_pins.own(net_pins_); return net_pins_; }
+  IdListPool& edit_cell_pins() { loans_.cell_pins.own(cell_pins_); return cell_pins_; }
+  std::vector<Id>& edit_io_pins() { loans_.io_pins.own(io_pins_); return io_pins_; }
+  NameTable& edit_cell_names() { loans_.cell_names.own(cell_names_); return cell_names_; }
+  NameTable& edit_net_names() { loans_.net_names.own(net_names_); return net_names_; }
+  NameTable& edit_pin_names() { loans_.pin_names.own(pin_names_); return pin_names_; }
+  std::vector<Id>& edit_pin_name_ids() { loans_.pin_name_ids.own(pin_name_ids_); return pin_name_ids_; }
+  NameTable& edit_master_names() { loans_.master_names.own(master_names_); return master_names_; }
+  std::vector<Id>& edit_cell_master() { loans_.cell_master.own(cell_master_); return cell_master_; }
+  void take_cells();  ///< own_cells() when they are lent; kept out of line, off the hot path
+  void release_loans() noexcept;
   void undo_to(std::size_t mark);
   void undo_one(const UndoRecord& r);
   void detach(Id pin, Id net, std::uint32_t pos);
@@ -402,7 +437,16 @@ class Design {
 
   // Session state: not copied with the design.
   bool tracking_ = false;
-  bool hooks_ = false;              ///< tracking_active() || in_transaction()
+  bool hooks_ = false;              ///< tracking_active() || in_transaction() || cells lent
+  struct Loans {                    ///< arrays that snapshots read in place
+    detail::Lender<std::vector<Cell>> cells;
+    detail::Lender<std::vector<Net>> nets;
+    detail::Lender<std::vector<Pin>> pins;
+    detail::Lender<IdListPool> net_pins, cell_pins;
+    detail::Lender<std::vector<Id>> io_pins, pin_name_ids, cell_master;
+    detail::Lender<NameTable> cell_names, net_names, pin_names, master_names;
+  };
+  Loans loans_;
   std::uint64_t version_ = 0;
   ChangeSet pending_;
   std::vector<DesignListener*> listeners_;

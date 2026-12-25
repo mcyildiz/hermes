@@ -377,6 +377,28 @@ void test_congested_reroute_deterministic() {
   par::set_num_threads(0);
 }
 
+void test_region_reroute_never_adds_overflow() {
+  Design d = make(20000, 1500);
+  GlobalRouterOptions o = opts();
+  o.max_iterations = 8;
+  GlobalRouter r(o);
+  CHECK(r.route(d).total_overflow > 0);
+  const Rect& die = d.die();
+  for (int parts : {8, 4, 2, 1})
+    for (bool repair : {false, true}) {
+      const Dbu w = die.width() / (2 * parts), h = die.height() / (2 * parts);
+      const Dbu cx = die.xlo + die.width() / 2, cy = die.ylo + die.height() / 2;
+      const Rect area{cx - w, cy - h, cx + w, cy + h};
+      GlobalRouter t = r;
+      const double in = t.overflow_in(area), all = t.stats().total_overflow;
+      t.reroute_region(d, area, repair);
+      CHECK(t.overflow_in(area) <= in + 1e-3);
+      CHECK(t.stats().total_overflow <= all + 1e-3);
+      CHECK(usage_consistent(d, t));
+      CHECK(all_connected(d, t));
+    }
+}
+
 void test_rip_up_and_reroute_reduces_overflow() {
   // Random placement with coarse pitches: heavily congested.
   Design d = make(20000, 1100);
@@ -750,6 +772,7 @@ int main(int argc, char** argv) {
       {"pg_reserve", test_pg_reserve},
       {"deterministic_across_threads", test_deterministic_across_threads},
       {"congested_reroute_deterministic", test_congested_reroute_deterministic},
+      {"region_reroute_never_adds_overflow", test_region_reroute_never_adds_overflow},
       {"rip_up_and_reroute_reduces_overflow", test_rip_up_and_reroute_reduces_overflow},
       {"reroute_nets_changes_only_scope", test_reroute_nets_changes_only_scope},
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},

@@ -3,20 +3,17 @@
 #include <string>
 #include <vector>
 
-#include "hermes/io/common.hpp"
+#include "hermes/config/config.hpp"
 
 namespace hermes::cli {
 
-int cmd_shell(int argc, char** argv, int i);
-int cmd_mcp(int argc, char** argv, int i);
+int cmd_shell(const Config& cfg, int argc, char** argv, int i);
+int cmd_mcp(const Config& cfg, int argc, char** argv, int i);
 int cmd_ai(int argc, char** argv, int i);
 
 struct ShellArgs {
   std::string input;               ///< Design to open first ("" = none).
-  io::Options opts;                ///< Reader options.
-  std::vector<std::string> startup;  ///< Commands run before the prompt.
-  std::string runs_db, ai_config;
-  int threads = 0;                 ///< Job threads (0 = default).
+  Config config;
 };
 
 /// Interactive console on stdin (same commands as the GUI console, plus

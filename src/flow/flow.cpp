@@ -5,9 +5,11 @@
 #include <chrono>
 #include <format>
 
+#include "hermes/config/declare.hpp"
 #include "hermes/core/json.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
+#include "hermes/place/placement_options.hpp"
 #include "hermes/timing/sta.hpp"
 
 namespace hermes {
@@ -150,5 +152,45 @@ JobHandle start_flow_job(Design& design, const FlowOptions& opts, FlowReport* re
       },
       std::move(job));
 }
+
+// --- Options -------------------------------------------------------------------
+
+QorOptions qor_options(const Config& cfg) {
+  QorOptions o = cfg.of<QorOptions>();
+  o.target_density = cfg.of<PlacementOptions>().target_density;
+  return o;
+}
+
+LegalizeStepOptions legalize_options(const Config& cfg) {
+  const auto& pl = cfg.of<PlacementOptions>();
+  LegalizeStepOptions o;
+  o.macros = pl.legalize_macros;
+  o.cells = pl.legalize_cells;
+  o.padding_sites = pl.padding_sites;
+  o.improve_wirelength = pl.detailed_placement;
+  return o;
+}
+
+FlowOptions flow_options(const Config& cfg, double dbu_per_micron) {
+  FlowOptions f;
+  f.placer = cfg.of<PlacementOptions>().placer(dbu_per_micron);
+  f.router = cfg.of<GlobalRouterOptions>();
+  f.clock_period_ps = cfg.of<TimingOptions>().clock_period_ps;
+  f.wire_delay_ps_per_dbu = cfg.of<TimingOptions>().wire_delay_ps_per_dbu;
+  const auto& steps = cfg.of<FlowSteps>();
+  f.run_routing = steps.global_route;
+  f.run_detailed_route = steps.detailed_route;
+  f.report_qor = steps.qor;
+  f.qor = qor_options(cfg);
+  return f;
+}
+
+namespace {
+const OptionArea<FlowSteps> kFlowOptions("flow", "The 'flow' command", 50, [](auto& o) {
+  o.user("global_route", &FlowSteps::global_route, "Route after placement").shorts({"route"});
+  o.user("detailed_route", &FlowSteps::detailed_route, "Detailed route after global route").shorts({"dr"});
+  o.user("qor", &FlowSteps::qor, "QoR report at the end").shorts({"qor"});
+});
+}  // namespace
 
 }  // namespace hermes

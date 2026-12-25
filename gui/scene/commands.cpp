@@ -7,11 +7,12 @@
 #include <format>
 #include <fstream>
 #include <stdexcept>
-#include <type_traits>
 
 #include "gui/scene/layer_info.hpp"
 #include "gui/scene/session.hpp"
+#include "hermes/log/log_options.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/place/placement_options.hpp"
 #include "hermes/qor/qor.hpp"
 
 namespace hermes::gui {
@@ -53,125 +54,93 @@ bool parse_double(const std::string& s, double& v) {
   return e && *e == 0 && !s.empty();
 }
 
-/// Comma-separated numbers.
-bool parse_numbers(std::string t, std::vector<double>& v) {
-  for (char& ch : t)
-    if (ch == ',') ch = ' ';
-  v.clear();
-  for (const std::string& w : split_command_line(t)) {
-    double x = 0;
-    if (!parse_double(w, x)) return false;
-    v.push_back(x);
-  }
-  return true;
-}
-
-/// density_regions=x0,y0,x1,y1,limit[,x0,y0,x1,y1,limit ...], microns.
-bool parse_density_regions(const std::string& t, double dbu_per_um, std::vector<DensityRegion>& out, std::string* why) {
-  std::vector<double> v;
-  bool good = parse_numbers(t, v) && !v.empty() && v.size() % 5 == 0;
-  out.clear();
-  for (std::size_t i = 0; good && i < v.size(); i += 5) {
-    good = v[i + 2] > v[i] && v[i + 3] > v[i + 1] && v[i + 4] > 0 && v[i + 4] <= 1;
-    const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * dbu_per_um)); };
-    out.push_back({{dbu(v[i]), dbu(v[i + 1]), dbu(v[i + 2]), dbu(v[i + 3])}, v[i + 4]});
-  }
-  if (!good)
-    *why = "density_regions must be x0,y0,x1,y1,limit (repeated for more regions) in microns, with 0 < limit <= 1";
-  return good;
-}
-
-// k=v flow options: density=0.85 iters=300 route=0 dp=0 legalize=0 threads=N
-bool apply_flow_opt(FlowOptions& f, const std::string& kv, double dbu_per_um, std::string* why) {
-  const auto eq = kv.find('=');
-  if (eq == std::string::npos) {
-    *why = "expected key=value, got '" + kv + "'";
-    return false;
-  }
-  const std::string k = kv.substr(0, eq);
-  if (k == "density_regions") return parse_density_regions(kv.substr(eq + 1), dbu_per_um, f.placer.density_regions, why);
-  double v = 0;
-  if (!parse_double(kv.substr(eq + 1), v)) {
-    *why = "bad number in '" + kv + "'";
-    return false;
-  }
-  if (k == "density") f.placer.target_density = v;
-  else if (k == "padding") f.placer.padding_sites = static_cast<int>(v);
-  else if (k == "iters") f.placer.max_iterations = static_cast<int>(v);
-  else if (k == "overflow") f.placer.stop_overflow = v;
-  else if (k == "route") f.run_routing = v != 0;
-  else if (k == "dr") f.run_detailed_route = v != 0;
-  else if (k == "dp") f.placer.detailed_placement = v != 0;
-  else if (k == "legalize") f.placer.legalize = v != 0;
-  else if (k == "keep_placed") f.placer.keep_placed = v != 0;
-  else if (k == "timing") f.placer.timing_interval = static_cast<int>(v);
-  else if (k == "routability") f.placer.routability_interval = static_cast<int>(v);
-  else if (k == "grid") f.router.grid_x = f.router.grid_y = static_cast<int>(v);
-  else if (k == "qor") f.report_qor = v != 0;
-  else if (k == "clock") f.clock_period_ps = v;
-  else if (k == "refine") f.placer.refine_iterations = static_cast<int>(v);
-  else {
-    *why = "unknown flow option '" + k +
-           "' (density density_regions padding iters overflow route dr dp legalize refine keep_placed timing routability grid clock qor)";
-    return false;
-  }
-  return true;
-}
-
-/// key=value arguments of a step command. Values stay text; each command
-/// takes the keys it knows and reports the rest.
-struct Kv {
-  std::map<std::string, std::string, std::less<>> m;
-  bool has(std::string_view k) const { return m.find(k) != m.end(); }
+/// A step command's key=value arguments. Options count for this step only,
+/// on top of the session's; keys that are no options (region, mode) stay text.
+struct StepArgs {
+  Config cfg;
+  std::map<std::string, std::string, std::less<>> own;
+  /// gr, db.model and sta options: the engines keep them between steps, so
+  /// they stay set for the session (keep_options()).
+  std::vector<std::string> kept;
+  bool router = false;  ///< Router options were given.
+  bool has(std::string_view k) const { return own.find(k) != own.end(); }
 };
 
-bool parse_kv(const std::vector<std::string>& a, std::size_t from, Kv& kv, std::string* why) {
-  for (std::size_t i = from; i < a.size(); ++i) {
+using Names = std::initializer_list<std::string_view>;
+
+/// `shorts`: short names the step takes (Config::from_short), `areas`: the
+/// prefixes of full names, `own`: keys that are no options.
+bool parse_step(const CommandContext& c, const std::vector<std::string>& a, Names shorts, Names areas, Names own,
+                StepArgs& st, std::string* why) {
+  st.cfg = c.session.config();
+  const auto in = [](Names l, std::string_view k) { return std::find(l.begin(), l.end(), k) != l.end(); };
+  for (std::size_t i = 1; i < a.size(); ++i) {
     const auto eq = a[i].find('=');
     if (eq == std::string::npos || eq == 0) {
       *why = "expected key=value, got '" + a[i] + "'";
       return false;
     }
-    kv.m[a[i].substr(0, eq)] = a[i].substr(eq + 1);
+    const std::string k = a[i].substr(0, eq), v = a[i].substr(eq + 1);
+    if (in(own, k)) {
+      st.own[k] = v;
+      continue;
+    }
+    std::vector<std::string> names;
+    if (in(shorts, k)) names = Config::from_short(k);
+    else if (const OptionInfo* o = Config::find(k);
+             o && (in(areas, o->area) || std::any_of(o->shorts.begin(), o->shorts.end(), [&](auto& x) { return in(shorts, x); })))
+      names = {k};
+    if (names.empty()) {
+      if (Config::find(k)) {
+        *why = "'" + a[0] + "' does not use " + k;
+      } else if (k.find('.') != std::string::npos) {
+        *why = Config::unknown_message(k);
+      } else {
+        std::string list;
+        for (Names l : {own, shorts})
+          for (auto x : l) list += (list.empty() ? "" : " ") + std::string(x);
+        *why = "unknown option '" + k + "' (" + list + ", or a full name; see 'options')";
+      }
+      return false;
+    }
+    try {
+      for (const std::string& n : names) {
+        st.cfg.set(n, v, a[0]);
+        const std::string& area = Config::find(n)->area;
+        const bool router = area == "gr" || area == "db.model";
+        st.router |= router;
+        if (router || area == "sta") st.kept.push_back(n);
+      }
+    } catch (const ConfigError& e) {
+      *why = e.what();
+      return false;
+    }
   }
   return true;
 }
 
-bool only_keys(const Kv& kv, std::initializer_list<std::string_view> keys, std::string* why) {
-  for (const auto& [k, v] : kv.m) {
-    if (std::find(keys.begin(), keys.end(), k) != keys.end()) continue;
-    std::string list;
-    for (auto x : keys) list += (list.empty() ? "" : " ") + std::string(x);
-    *why = "unknown option '" + k + "' (" + list + ")";
-    return false;
+/// After the step started: its router and timing options stay set. Says so.
+std::string keep_options(CommandContext& c, const StepArgs& st) {
+  if (st.kept.empty()) return {};
+  Config cfg = c.session.config();
+  std::string t;
+  for (const auto& n : st.kept) {
+    cfg.set(n, st.cfg.get(n), st.cfg.origin(n));
+    t += (t.empty() ? "" : ", ") + n + " = " + st.cfg.get(n);
   }
-  return true;
+  c.session.set_config(std::move(cfg));
+  return " (stays set: " + t + ")";
 }
 
-bool kv_num(const Kv& kv, std::string_view k, double& v, std::string* why) {
-  auto it = kv.m.find(k);
-  if (it == kv.m.end()) return true;
-  if (!parse_double(it->second, v)) {
-    *why = "bad number in '" + std::string(k) + "=" + it->second + "'";
-    return false;
-  }
-  return true;
-}
-
-template <class T>
-bool kv_set(const Kv& kv, std::string_view k, T& field, std::string* why) {
-  double v = static_cast<double>(field);
-  if (!kv_num(kv, k, v, why)) return false;
-  if constexpr (std::is_same_v<T, bool>) field = v != 0;
-  else if constexpr (std::is_integral_v<T>) field = static_cast<T>(std::llround(v));
-  else field = static_cast<T>(v);
-  return true;
+void set_timing(FlowEngines& eng, const Config& cfg) {
+  eng.clock_period_ps = cfg.of<TimingOptions>().clock_period_ps;
+  eng.wire_delay_ps_per_dbu = cfg.of<TimingOptions>().wire_delay_ps_per_dbu;
 }
 
 /// region=x0,y0,x1,y1 in microns.
-bool kv_region(const Kv& kv, double dbu_per_um, Rect& r, std::string* why) {
-  auto it = kv.m.find("region");
-  if (it == kv.m.end()) return true;
+bool step_region(const StepArgs& st, double dbu_per_um, Rect& r, std::string* why) {
+  auto it = st.own.find("region");
+  if (it == st.own.end()) return true;
   double v[4];
   std::string t = it->second;
   for (char& ch : t)
@@ -188,30 +157,47 @@ bool kv_region(const Kv& kv, double dbu_per_um, Rect& r, std::string* why) {
   return true;
 }
 
-const char* kPlaceKeys = "density density_regions padding iters overflow legalize refine dp keep_placed timing routability seed clock route";
-
-bool placer_kv(const Kv& kv, double dbu_per_um, PlacerOptions& p, std::string* why) {
-  if (auto it = kv.m.find("density_regions");
-      it != kv.m.end() && !parse_density_regions(it->second, dbu_per_um, p.density_regions, why))
-    return false;
-  return kv_set(kv, "padding", p.padding_sites, why) &&
-         kv_set(kv, "density", p.target_density, why) && kv_set(kv, "iters", p.max_iterations, why) &&
-         kv_set(kv, "overflow", p.stop_overflow, why) && kv_set(kv, "legalize", p.legalize, why) &&
-         kv_set(kv, "refine", p.refine_iterations, why) && kv_set(kv, "dp", p.detailed_placement, why) &&
-         kv_set(kv, "keep_placed", p.keep_placed, why) && kv_set(kv, "timing", p.timing_interval, why) &&
-         kv_set(kv, "routability", p.routability_interval, why) && kv_set(kv, "seed", p.seed, why);
+/// Reader and writer options of open/save: "def.nets=0" or "io.user.def.nets=0".
+bool parse_io(const std::vector<std::string>& a, io::Options& o, std::string* why) {
+  Config check;
+  for (std::size_t i = 2; i < a.size(); ++i) {
+    const auto eq = a[i].find('=');
+    std::string k = a[i].substr(0, eq);
+    if (!k.starts_with("io.")) k = "io.user." + k;
+    try {
+      check.set(k, eq == std::string::npos ? "1" : a[i].substr(eq + 1), a[0]);
+    } catch (const ConfigError& e) {
+      *why = e.what();
+      return false;
+    }
+  }
+  o = check.of<io::Options>();
+  return true;
 }
 
-/// Router option keys; true in *changed if any was given.
-bool router_kv(const Kv& kv, GlobalRouterOptions& o, bool* changed, std::string* why) {
-  *changed = kv.has("grid") || kv.has("gcell_rows") || kv.has("rrr_iters") || kv.has("layer_assignment");
-  if (kv.has("grid")) {
-    double g = 0;
-    if (!kv_num(kv, "grid", g, why)) return false;
-    o.grid_x = o.grid_y = static_cast<int>(g);
+/// One option per line; `what`: "" = user options, "all", "changed", or a
+/// part of a name (that finds debug and private ones too).
+std::string options_text(const Config& cfg, const std::string& what) {
+  std::string s;
+  for (const OptionInfo& o : Config::options()) {
+    const std::string from = cfg.origin(o.name);
+    const bool show = what == "all" ? true
+                      : what == "changed" ? !from.empty()
+                      : what.empty() ? o.level == OptionLevel::User
+                      : Config::find(what) ? o.name == what
+                                     : o.name.find(what) != std::string::npos;
+    if (!show) continue;
+    s += std::format("{:<38} {}\n    {}{}{}\n", o.name + " = " + cfg.get(o.name),
+                     from.empty() ? "" : "[" + from + "; default " + o.default_value + "]", o.help,
+                     o.range.empty() ? "" : "  (" + o.range + ")", o.startup_only ? "  (read at startup only)" : "");
   }
-  return kv_set(kv, "gcell_rows", o.gcell_rows, why) && kv_set(kv, "rrr_iters", o.max_iterations, why) &&
-         kv_set(kv, "layer_assignment", o.layer_assignment, why);
+  if (!s.empty()) s.pop_back();
+  return s;
+}
+
+/// After options changed: log levels count at once, the rest from the next step.
+std::string applied(const Session& s) {
+  return s.busy() ? "\n(" + s.job_kind() + " is running with the options it started with; the change counts from the next step)" : "";
 }
 
 std::string um_text(double dbu, double dbu_per_um) {
@@ -268,8 +254,8 @@ CommandRegistry::CommandRegistry() {
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() < 2) return fail("usage: open <path> [key=value ...]");
          io::Options o;
-         for (std::size_t i = 2; i < a.size(); ++i) o.set(a[i]);
          std::string why;
+         if (!parse_io(a, o, &why)) return fail(why);
          if (!c.session.open(a[1], o, &why)) return fail(why);
          return ok("loading " + a[1] + " ...");
        }});
@@ -291,16 +277,19 @@ CommandRegistry::CommandRegistry() {
        }});
   add({"flow", "[key=value ...]",
        "Run the whole flow as one background job: place, global route, timing, QoR. Options: density iters "
-       "overflow density_regions padding route dr dp legalize refine keep_placed timing routability grid clock qor",
+       "overflow density_regions padding route dr dp legalize refine keep_placed timing routability seed grid clock qor, "
+       "or full names (see 'options')",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
-         FlowOptions f;
+         StepArgs st;
          std::string why;
-         const double um = dbu_per_um(c.session);
-         for (std::size_t i = 1; i < a.size(); ++i)
-           if (!apply_flow_opt(f, a[i], um, &why)) return fail(why);
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp",
+                                "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor"},
+                         {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
+           return fail(why);
+         const FlowOptions f = flow_options(st.cfg, dbu_per_um(c.session));
          if (!c.session.start_flow(f, &why)) return fail(why);
          return ok(std::string(f.run_routing ? "flow" : "flow (no routing)") +
-                   " started in the background; the view updates live");
+                   " started in the background; the view updates live" + keep_options(c, st));
        }});
   add({"run", "[key=value ...]", "Same as 'flow'", true,
        [this](CommandContext& c, const std::vector<std::string>& a) { return find("flow")->run(c, a); }});
@@ -310,24 +299,25 @@ CommandRegistry::CommandRegistry() {
                    "is the congestion oracle), then legalization to the nearest legal locations. padding = free sites kept "
                    "between cells (default 1); density_regions=x0,y0,x1,y1,limit[,...] (microns) keeps parts of the die "
                    "emptier; dp=1 shortens wires after legalization; route=1 also global-routes the result. Options: ") +
-           kPlaceKeys,
+           "density density_regions padding iters overflow legalize refine dp keep_placed timing routability seed clock "
+           "route, or full names (see 'options')",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
-         Kv kv;
-         PlacerOptions p;
+         StepArgs st;
          std::string why;
-         double clock = -1;
-         bool route = false;
-         if (!parse_kv(a, 1, kv, &why) ||
-             !only_keys(kv, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp", "keep_placed", "timing",
-                             "routability", "seed", "clock", "route"},
-                        &why) ||
-             !placer_kv(kv, dbu_per_um(c.session), p, &why) || !kv_num(kv, "clock", clock, &why) || !kv_set(kv, "route", route, &why))
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp",
+                                "keep_placed", "timing", "routability", "seed", "clock"},
+                         {"pl", "gr", "db.model", "sta"}, {"route"}, st, &why))
            return fail(why);
+         double rv = 0;
+         if (st.has("route") && !parse_double(st.own["route"], rv)) return fail("route must be 0 or 1");
+         const bool route = rv != 0;
          const double s = dbu_per_um(c.session);
+         const PlacerOptions p = st.cfg.of<PlacementOptions>().placer(s);
          if (!c.session.start_task(
                  route ? "placement + route" : "placement",
-                 [p, clock, route, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
-                   if (clock > 0) eng.clock_period_ps = clock;
+                 [p, cfg = st.cfg, route, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   set_timing(eng, cfg);
+                   eng.router.set_options(cfg.of<GlobalRouterOptions>());
                    ctl.begin_stage("placement", 0.0, route ? 0.85 : 1.0);
                    out.placement = place_design(d, eng, p, &ctl);
                    out.summary = placement_text(*out.placement, p.legalize, s);
@@ -338,34 +328,34 @@ CommandRegistry::CommandRegistry() {
                  },
                  true, &why))
            return fail(why);
-         return ok(std::string(route ? "placement + global route" : "placement") + " started in the background");
+         return ok(std::string(route ? "placement + global route" : "placement") + " started in the background" +
+                   keep_options(c, st));
        }});
 
   add({"global_place", "[key=value ...]",
        "Global placement only (no legalization), with timing and routability feedback. Options: density density_regions padding iters "
        "overflow keep_placed timing routability seed clock",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
-         Kv kv;
-         PlacerOptions p;
+         StepArgs st;
          std::string why;
-         double clock = -1;
-         if (!parse_kv(a, 1, kv, &why) ||
-             !only_keys(kv, {"density", "density_regions", "padding", "iters", "overflow", "keep_placed", "timing", "routability", "seed", "clock"},
-                        &why) ||
-             !placer_kv(kv, dbu_per_um(c.session), p, &why) || !kv_num(kv, "clock", clock, &why))
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "keep_placed", "timing",
+                                "routability", "seed", "clock"},
+                         {"pl", "gr", "db.model", "sta"}, {}, st, &why))
            return fail(why);
+         const PlacerOptions p = st.cfg.of<PlacementOptions>().placer(dbu_per_um(c.session));
          const double s = dbu_per_um(c.session);
          if (!c.session.start_task(
                  "global placement",
-                 [p, clock, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
-                   if (clock > 0) eng.clock_period_ps = clock;
+                 [p, cfg = st.cfg, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   set_timing(eng, cfg);
+                   eng.router.set_options(cfg.of<GlobalRouterOptions>());
                    ctl.begin_stage("global placement", 0.0, 1.0);
                    out.placement = global_place_design(d, eng, p, &ctl);
                    out.summary = placement_text(*out.placement, false, s);
                  },
                  true, &why))
            return fail(why);
-         return ok("global placement started in the background");
+         return ok("global placement started in the background" + keep_options(c, st));
        }});
 
   add({"legalize", "[macros=0|1] [cells=0|1] [padding=SITES] [wirelength=0|1] [region=x0,y0,x1,y1]",
@@ -373,14 +363,11 @@ CommandRegistry::CommandRegistry() {
        "with padding free sites between them (default 1). wirelength=1 then shortens wires within the rows. With "
        "region (microns) only std cells inside it move. Keeps global routes; the next global_route is incremental",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
-         Kv kv;
-         LegalizeStepOptions o;
+         StepArgs st;
          std::string why;
-         if (!parse_kv(a, 1, kv, &why) || !only_keys(kv, {"macros", "cells", "padding", "wirelength", "region"}, &why) ||
-             !kv_set(kv, "macros", o.macros, &why) || !kv_set(kv, "cells", o.cells, &why) ||
-             !kv_set(kv, "padding", o.padding_sites, &why) || !kv_set(kv, "wirelength", o.improve_wirelength, &why) ||
-             !kv_region(kv, dbu_per_um(c.session), o.fence, &why))
-           return fail(why);
+         if (!parse_step(c, a, {"macros", "cells", "padding", "wirelength"}, {}, {"region"}, st, &why)) return fail(why);
+         LegalizeStepOptions o = legalize_options(st.cfg);
+         if (!step_region(st, dbu_per_um(c.session), o.fence, &why)) return fail(why);
          const double s = dbu_per_um(c.session);
          if (!c.session.start_task(
                  "legalization",
@@ -397,34 +384,29 @@ CommandRegistry::CommandRegistry() {
   add({"global_route", "[mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R rrr_iters=N]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns): reroute only there. "
-       "Router options force a full route",
+       "New router options force a full route and stay set",
        false, [](CommandContext& c, const std::vector<std::string>& a) {
-         Kv kv;
+         StepArgs st;
          std::string why;
-         if (!parse_kv(a, 1, kv, &why) ||
-             !only_keys(kv, {"mode", "region", "grid", "gcell_rows", "rrr_iters", "layer_assignment"}, &why))
+         if (!parse_step(c, a, {"grid", "gcell_rows", "rrr_iters", "layer_assignment"}, {"gr", "db.model"},
+                         {"mode", "region"}, st, &why))
            return fail(why);
          RouteMode mode = RouteMode::Auto;
-         if (auto it = kv.m.find("mode"); it != kv.m.end()) {
+         if (auto it = st.own.find("mode"); it != st.own.end()) {
            if (it->second == "full") mode = RouteMode::Full;
            else if (it->second == "incremental" || it->second == "incr") mode = RouteMode::Incremental;
            else if (it->second != "auto") return fail("mode must be auto, full or incremental");
          }
          Rect region{};
          const double s = dbu_per_um(c.session);
-         if (!kv_region(kv, s, region, &why)) return fail(why);
-         const bool has_region = kv.has("region");
-         const Kv opts = kv;
+         if (!step_region(st, s, region, &why)) return fail(why);
+         const bool has_region = st.has("region");
          if (!c.session.start_task(
                  "global route",
-                 [opts, mode, region, has_region, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
-                   GlobalRouterOptions ro = eng.router.options();
-                   bool changed = false;
-                   std::string why;
-                   if (!router_kv(opts, ro, &changed, &why)) throw std::invalid_argument(why);
+                 [gr = st.cfg.of<GlobalRouterOptions>(), given = st.router, mode, region, has_region, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
                    RouteMode m = mode;
-                   if (changed) {
-                     eng.router.set_options(ro);
+                   if (given || !(gr == eng.router.options())) {
+                     eng.router.set_options(gr);
                      if (m == RouteMode::Auto) m = RouteMode::Full;
                    }
                    ctl.begin_stage("global route", 0.0, 1.0);
@@ -434,33 +416,128 @@ CommandRegistry::CommandRegistry() {
                  },
                  false, &why))
            return fail(why);
-         return ok("global route started in the background");
+         return ok("global route started in the background" + keep_options(c, st));
        }});
 
   add({"timing", "[clock=PS]",
        "Static timing on the current placement; prints WNS/TNS. clock sets the clock period for this and later "
        "steps (placeholder wire-delay STA until a Liberty engine exists)",
        false, [](CommandContext& c, const std::vector<std::string>& a) {
-         Kv kv;
+         StepArgs st;
          std::string why;
-         double clock = -1, wd = -1;
-         if (!parse_kv(a, 1, kv, &why) || !only_keys(kv, {"clock", "wire_delay"}, &why) ||
-             !kv_num(kv, "clock", clock, &why) || !kv_num(kv, "wire_delay", wd, &why))
-           return fail(why);
+         if (!parse_step(c, a, {"clock", "wire_delay"}, {"sta"}, {}, st, &why)) return fail(why);
          if (!c.session.start_task(
                  "timing",
-                 [clock, wd](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
-                   if (clock > 0) eng.clock_period_ps = clock;
-                   if (wd > 0) eng.wire_delay_ps_per_dbu = wd;
+                 [cfg = st.cfg](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   set_timing(eng, cfg);
                    ctl.begin_stage("timing", 0.0, 1.0);
                    out.timing = time_design(d, eng);
                    out.summary = timing_text(*out.timing);
                  },
                  false, &why))
            return fail(why);
-         return ok("timing started in the background");
+         return ok("timing started in the background" + keep_options(c, st));
        }});
 
+  add({"set", "<name> [<value>] | <name>=<value> ...",
+       "Set options, e.g. set pl.user.density 0.7. The change counts for every step that starts after it (a step that "
+       "runs keeps its own). Without a value: show the option. A key=value given to a step itself is for that step only",
+       false, [](CommandContext& c, const std::vector<std::string>& a) {
+         if (a.size() < 2) return fail("usage: set <name> <value> ('options' lists the names)");
+         std::vector<std::string> args(a.begin() + 1, a.end());
+         if (args[0].find('=') == std::string::npos) {
+           if (args.size() == 1) {
+             if (!Config::find(args[0])) return fail(Config::unknown_message(args[0]));
+             return ok(options_text(c.session.config(), args[0]));
+           }
+           std::string v = args[1];
+           for (std::size_t i = 2; i < args.size(); ++i) v += " " + args[i];
+           args = {args[0] + "=" + v};
+         }
+         Config cfg = c.session.config();
+         std::string t;
+         bool log = false;
+         for (const auto& kv : args) {
+           const auto eq = kv.find('=');
+           if (eq == std::string::npos) return fail("expected name=value, got '" + kv + "'");
+           const std::string n = kv.substr(0, eq);
+           const OptionInfo* o = Config::find(n);
+           if (!o) return fail(Config::unknown_message(n));
+           if (o->startup_only)
+             return fail(n + " is read at startup only: put it in the option file, or start hermes with --set " + kv);
+           cfg.set(n, kv.substr(eq + 1), "set");
+           log |= o->area == "log";
+           t += (t.empty() ? "" : "\n") + n + " = " + cfg.get(n);
+           if (o->level == OptionLevel::Private) t += "  (private option: it can change or go away without notice)";
+         }
+         if (log) log::apply_levels(cfg);
+         c.session.set_config(std::move(cfg));
+         return ok(t + applied(c.session));
+       },
+       true});  // As a design edit for the assistant: it changes later results.
+  add({"reset", "<name> ... | all", "Put options back to their defaults", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         if (a.size() < 2) return fail("usage: reset <name> ... | all");
+         Config cfg = c.session.config();
+         const bool all = a.size() == 2 && a[1] == "all";
+         const std::vector<std::string> names = all ? cfg.changed() : std::vector<std::string>(a.begin() + 1, a.end());
+         std::string t;
+         for (const auto& n : names) {
+           const OptionInfo* o = Config::find(n);
+           if (!o) return fail(Config::unknown_message(n));
+           // Log levels have no single state to go back to.
+           if (o->startup_only || o->area == "log") {
+             if (all) continue;
+             return fail(o->startup_only ? n + " is read at startup only" : n + ": set the value you want instead");
+           }
+           cfg.reset(n);
+           t += (t.empty() ? "" : "\n") + n + " = " + cfg.get(n);
+         }
+         if (t.empty()) return ok("nothing to reset");
+         c.session.set_config(std::move(cfg));
+         return ok(t + applied(c.session));
+       },
+       true});
+  add({"options", "[all|changed|<part of a name>]",
+       "List options with their values and what they do: those for users, all (with debug and private ones), those "
+       "that were changed, or by name",
+       false, [](CommandContext& c, const std::vector<std::string>& a) {
+         const std::string what = a.size() > 1 ? a[1] : "";
+         const std::string t = options_text(c.session.config(), what);
+         if (t.empty()) return what == "changed" ? ok("every option has its default") : fail("no option has '" + what + "' in its name");
+         return ok(t);
+       }});
+  add({"read_options", "<file>", "Read an option file; it counts for the steps that start after this", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         if (a.size() != 2) return fail("usage: read_options <file>");
+         const Config& old = c.session.config();
+         Config cfg = old;
+         cfg.read_file(a[1]);
+         std::string late;
+         for (const auto& n : cfg.changed()) {
+           if (!Config::find(n)->startup_only || cfg.get(n) == old.get(n)) continue;
+           late += (late.empty() ? "" : ", ") + n;
+           if (old.origin(n).empty()) cfg.reset(n);
+           else cfg.set(n, old.get(n), old.origin(n));
+         }
+         log::apply_levels(cfg);
+         std::string t = "read " + a[1];
+         if (!late.empty()) t += "\nread at startup only, not changed now: " + late;
+         for (const auto& w : cfg.warnings()) t += "\n" + w;
+         c.session.set_config(std::move(cfg));
+         return ok(t + applied(c.session));
+       },
+       true});
+  add({"write_options", "<file>", "Write the options as they are now to a file for --config (a new file only)", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         if (a.size() != 2) return fail("usage: write_options <file>");
+         if (std::filesystem::exists(a[1])) return fail(a[1] + " exists; not overwritten");
+         std::ofstream f(a[1]);
+         f << c.session.config().to_file();
+         f.close();
+         return f ? ok("wrote " + a[1]) : fail("cannot write " + a[1]);
+       },
+       true});
   add({"cancel", "", "Cancel the running job at its next safe point", false,
        [](CommandContext& c, const std::vector<std::string>&) {
          if (!c.session.busy()) return ok("no job running");
@@ -526,8 +603,8 @@ CommandRegistry::CommandRegistry() {
        [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() < 2) return fail("usage: save <file.hdb|.def|.pl|.aux> [key=value ...]");
          io::Options o;
-         for (std::size_t i = 2; i < a.size(); ++i) o.set(a[i]);
          std::string why;
+         if (!parse_io(a, o, &why)) return fail(why);
          if (!c.session.save(a[1], &why, o)) return fail(why);
          return ok("saving " + a[1] + " ...");
        },
@@ -677,7 +754,8 @@ CommandRegistry::CommandRegistry() {
 void CommandRegistry::add(Command c) {
   if (c.name == "help" || c.name == "select" || c.name == "find" || c.name == "clear" || c.name == "zoom" ||
       c.name == "layer" || c.name == "layers" || c.name == "layer_info" || c.name == "heatmap" || c.name == "heatmaps" || c.name == "info" ||
-      c.name == "threads" || c.name == "ai" || c.name == "frames" ||
+      c.name == "threads" || c.name == "options" || c.name == "set" || c.name == "reset" ||
+      c.name == "read_options" || c.name == "ai" || c.name == "frames" ||
       c.name == "sleep" || c.name == "bench_frames" || c.name == "zoomfrac" || c.name == "chat" || c.name == "panel")
     c.immediate = true;
   std::string n = c.name;

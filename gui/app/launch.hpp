@@ -6,22 +6,19 @@
 #include <string>
 #include <vector>
 
+#include "hermes/config/config.hpp"
+
 namespace hermes::gui {
 
 struct GuiLaunch {
   std::string input;                  ///< Design to open ("" = none).
-  std::vector<std::string> reader_opts;  ///< key=value reader options for 'open'.
-  std::string synth;                  ///< "N[:ordered|random|unplaced]": a synthetic design.
+  Config config;                      ///< Every option (window, panels, steps, threads).
   /// Commands run once the design is shown (from -c and --script, in order).
   std::vector<std::string> commands;
   bool exit_after = false;            ///< Quit when the commands are done.
   std::string screenshot;             ///< Save a PNG once the view is complete, then quit.
   bool bench = false;
   int bench_cells = 1000000;
-  int width = 1600, height = 1000;
-  bool hidden = false;
-  bool vsync = true;
-  int threads = 0;                    ///< Job threads (0 = all but one).
 };
 
 /// Returned by run_gui() when no window could be opened (no display, no

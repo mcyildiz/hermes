@@ -3,12 +3,12 @@
 
 Standard library only (Python >= 3.9). Reads the run database the engine
 writes (default ~/.hermes/runs.db, or $HERMES_RUNS_DB) and also accepts runs
-pushed by engines on other machines (`hermes ... --track-server URL`).
+pushed by engines on other machines (option track.user.server).
 
     python3 tools/dashboard/hermes_dashboard.py                  # http://localhost:8765
     python3 tools/dashboard/hermes_dashboard.py --host 0.0.0.0 --token SECRET
     # on another machine:
-    hermes design_dir --track-server http://<this-host>:8765 --track-token SECRET
+    HERMES_TRACK_TOKEN=SECRET hermes design_dir --set track.user.server=http://<this-host>:8765
 
 With --token, every request needs the token: open http://host:8765/?token=SECRET
 once in the browser (it is kept in a cookie), engines send it as a header.

@@ -59,6 +59,13 @@ struct TrackerOptions {
   double progress_event_interval_s = 1.0;   ///< Progress history resolution (the live value is always current).
 };
 
+/// How batch runs are recorded (option area "track").
+struct TrackOptions {
+  bool enabled = true;
+  std::string db, server, token_file, run_name;
+  std::vector<std::string> tags;
+};
+
 /// $HERMES_RUNS_DB, else ~/.hermes/runs.db.
 std::string default_db_path();
 /// Build version: `git describe` when built from a git checkout, else a

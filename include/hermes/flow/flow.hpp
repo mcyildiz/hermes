@@ -3,6 +3,7 @@
 #include <functional>
 #include <string_view>
 
+#include "hermes/config/config.hpp"
 #include "hermes/db/design.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/place/placer.hpp"
@@ -29,6 +30,16 @@ struct FlowOptions {
   /// checkpoint (io::save_design, or a copy + io::start_save_job).
   std::function<void(std::string_view stage, const Design& design)> on_stage_done;
 };
+
+/// Which steps the 'flow' command runs (option area "flow").
+struct FlowSteps {
+  bool global_route = true, detailed_route = true, qor = true;
+};
+
+/// The flow, legalization and QoR settings that a set of options asks for.
+FlowOptions flow_options(const Config& cfg, double dbu_per_micron);
+LegalizeStepOptions legalize_options(const Config& cfg);
+QorOptions qor_options(const Config& cfg);
 
 struct FlowReport {
   PlacementResult placement;

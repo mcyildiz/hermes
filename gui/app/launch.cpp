@@ -19,6 +19,7 @@
 #include "gui/app/app.hpp"
 #include "gui/app/platform_input.hpp"
 #include "gui/scene/line_reader.hpp"
+#include "hermes/track/run_tracker.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"  // HoveredWindow, FocusWindow, InputTextState
 #include "imgui_impl_glfw.h"
@@ -218,12 +219,12 @@ bool display_available() {
 
 int run_gui(const GuiLaunch& L) {
   const std::string& input = L.input;
-  const std::string& synth = L.synth;
   const std::string& screenshot = L.screenshot;
   const std::vector<std::string>& commands = L.commands;
   bool exit_after = L.exit_after;
-  const bool hidden = L.hidden, vsync = L.vsync, bench = L.bench;
-  const int bench_cells = L.bench_cells, win_w = L.width, win_h = L.height, threads = L.threads;
+  const GuiOptions& o = L.config.of<GuiOptions>();
+  const bool hidden = o.hidden, vsync = o.vsync, bench = L.bench;
+  const int bench_cells = L.bench_cells, win_w = o.width, win_h = o.height;
   glfwSetErrorCallback([](int code, const char* msg) { std::fprintf(stderr, "glfw error %d: %s\n", code, msg); });
   if (!glfwInit()) {
     std::fprintf(stderr, "hermes: cannot initialize GLFW (no display?)\n");
@@ -252,7 +253,14 @@ int run_gui(const GuiLaunch& L) {
     App app;
     g_app = &app;
     app.set_wakeup([] { glfwPostEmptyEvent(); });
-    if (threads > 0) app.session.set_job_threads(threads);
+    app.session.set_config(L.config);
+    app.show_layers = o.show_layers;
+    app.show_inspector = o.show_inspector;
+    app.show_console = o.show_console;
+    app.show_chat = o.show_assistant;
+    app.show_stats = o.show_stats;
+    app.heat_alpha = static_cast<float>(o.heatmap_opacity);
+    if (const auto& db = L.config.of<track::TrackOptions>().db; !db.empty()) app.ai.config().runs_db = db;
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -279,15 +287,9 @@ int run_gui(const GuiLaunch& L) {
     // Startup commands: open the input, then -c / --script, then shortcuts.
     // The script runner waits for each job (the load too) before the next step.
     std::vector<std::string> script;
-    std::string reader_opts;
-    for (const auto& o : L.reader_opts) reader_opts += " " + o;
-    if (!input.empty()) script.push_back("open " + quote(input) + reader_opts);
-    if (!synth.empty()) {
-      const auto colon = synth.find(':');
-      script.push_back("synth " + synth.substr(0, colon) + (colon == std::string::npos ? "" : " " + synth.substr(colon + 1)));
-    }
+    if (!input.empty()) script.push_back("open " + quote(input));
     if (bench) {
-      if (input.empty() && synth.empty()) script.push_back("synth " + std::to_string(bench_cells));
+      if (input.empty()) script.push_back("synth " + std::to_string(bench_cells));
       script.insert(script.end(), {"wait", "settle", "bench_frames open_fit 120", "bench_frames fit_pan 120 pan",
                                    "bench_frames fit_zoom 120 zoom", "zoomfrac 0.1", "settle",
                                    "bench_frames detail_1pct 120", "bench_frames detail_1pct_pan 120 pan",
@@ -298,7 +300,7 @@ int run_gui(const GuiLaunch& L) {
       exit_after = true;
     }
     // Commands given on the command line start once the design is shown.
-    if ((!input.empty() || !synth.empty()) && !commands.empty()) script.push_back("settle");
+    if (!input.empty() && !commands.empty()) script.push_back("settle");
     script.insert(script.end(), commands.begin(), commands.end());
     if (!screenshot.empty()) {
       script.insert(script.end(), {"wait", "settle", "frames 3", "screenshot " + quote(screenshot)});

@@ -2,18 +2,12 @@
 //
 //   hermes_gui [<design dir | file>] [options]
 //
-//   --synth N[:ordered|random|unplaced]  generate a synthetic design
-//   --opt k=v           reader option (as `hermes --opt`)
 //   -c "cmd; cmd"       run console commands after start
 //   --script FILE       run a command file (one command per line)
 //   --exit              quit when the commands are done (with -c/--script)
 //   --screenshot FILE   wait until the view is complete, save a PNG, quit
 //   --bench [N]         measure frame times on a design (default synthetic 1M), print a table
-//   --size WxH          window size in points (default 1600x1000)
-//   --hidden            no visible window (benchmarks, screenshots)
-//   --no-vsync          render as fast as possible
-//   --threads N         threads for background jobs (default: all but one)
-//   --log SPEC          log levels (as `hermes --log`)
+//   --config FILE, --set NAME=VALUE, --threads N, -q   as in `hermes`
 //
 // The window opens before anything is loaded; loading, scene building and
 // engines run in the background, so the UI stays responsive.
@@ -28,27 +22,26 @@
 #include "gui/app/launch.hpp"
 #include "gui/scene/commands.hpp"
 #include "hermes/log/log.hpp"
+#include "hermes/log/log_options.hpp"
 
 using namespace hermes;
 using namespace hermes::gui;
 
 namespace {
 
+HERMES_LOG_CHANNEL(log_gui, "gui");
+
 void usage() {
   std::puts(
       "usage: hermes_gui [<design dir | file>] [options]\n"
-      "  --synth N[:ordered|random|unplaced]  generate a synthetic design\n"
-      "  --opt k=v           reader option (as `hermes --opt`)\n"
       "  -c \"cmd; cmd\"       run console commands after start\n"
       "  --script FILE       run a command file (one command per line)\n"
       "  --exit              quit when the commands are done\n"
       "  --screenshot FILE   wait until the view is complete, save a PNG, quit\n"
       "  --bench [N]         frame-time benchmark (synthetic N cells, default 1000000, or the given design)\n"
-      "  --size WxH          window size (default 1600x1000)\n"
-      "  --hidden            no visible window\n"
-      "  --no-vsync          render as fast as possible\n"
-      "  --threads N         threads for background jobs (default: all but one)\n"
-      "  --log SPEC          log levels, e.g. warn,gui=info\n"
+      "  --config FILE       option file (default: hermes.cfg in the current directory, if there is one)\n"
+      "  --set NAME=VALUE    set one option, e.g. --set gui.debug.hidden=true; 'hermes config --all' lists them\n"
+      "  --threads N, -q     worker threads; warnings and errors only\n"
       "keys: F fit  Z zoom to selection  Esc clear  ` console  L layers  I inspector  A assistant  +/- zoom  arrows pan\n"
       "mouse: drag pan, wheel zoom, click select, shift-drag box zoom, Ctrl/Cmd-drag move cell");
 }
@@ -58,67 +51,48 @@ void usage() {
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   GuiLaunch L;
-  std::string& input = L.input;
-  std::string& synth = L.synth;
-  std::string& screenshot = L.screenshot;
   std::string script_file;
-  std::vector<std::string> commands;
-  std::vector<std::string>& opts = L.reader_opts;
-  bool& exit_after = L.exit_after;
-  bool& hidden = L.hidden;
-  bool& vsync = L.vsync;
-  bool& bench = L.bench;
-  int& bench_cells = L.bench_cells;
-  int& win_w = L.width;
-  int& win_h = L.height;
-  int& threads = L.threads;
-  for (int i = 1; i < argc; ++i) {
-    const std::string a = argv[i];
+  std::vector<std::string> commands, args;
+  try {
+    CommandLine cl = read_command_line(argc, argv);
+    log::apply_options(cl.config);
+    if (!cl.config_file.empty()) HLOG_INFO(log_gui, "options from {}", cl.config_file);
+    for (const auto& w : cl.config.warnings()) HLOG_WARN(log_gui, "{}", w);
+    L.config = std::move(cl.config);
+    args = std::move(cl.rest);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "hermes_gui: %s\n", e.what());
+    return 2;
+  }
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string& a = args[i];
     auto value = [&]() -> std::string {
-      if (i + 1 >= argc) {
+      if (i + 1 >= args.size()) {
         std::fprintf(stderr, "hermes_gui: %s needs a value\n", a.c_str());
         std::exit(2);
       }
-      return argv[++i];
+      return args[++i];
     };
     if (a == "-h" || a == "--help") {
       usage();
       return 0;
-    } else if (a == "--synth") {
-      synth = value();
-    } else if (a == "--opt") {
-      opts.push_back(value());
     } else if (a == "-c") {
       for (auto& c : split_commands(value())) commands.push_back(std::move(c));
     } else if (a == "--script") {
       script_file = value();
     } else if (a == "--exit") {
-      exit_after = true;
+      L.exit_after = true;
     } else if (a == "--screenshot") {
-      screenshot = value();
+      L.screenshot = value();
     } else if (a == "--bench") {
-      bench = true;
-      if (i + 1 < argc && argv[i + 1][0] != '-') bench_cells = std::atoi(argv[++i]);
-    } else if (a == "--size") {
-      const std::string v = value();
-      if (std::sscanf(v.c_str(), "%dx%d", &win_w, &win_h) != 2) {
-        std::fprintf(stderr, "hermes_gui: --size WxH\n");
-        return 2;
-      }
-    } else if (a == "--hidden") {
-      hidden = true;
-    } else if (a == "--no-vsync") {
-      vsync = false;
-    } else if (a == "--threads") {
-      threads = std::atoi(value().c_str());
-    } else if (a == "--log") {
-      log::configure(value());
+      L.bench = true;
+      if (i + 1 < args.size() && args[i + 1][0] != '-') L.bench_cells = std::atoi(args[++i].c_str());
     } else if (!a.empty() && a[0] == '-') {
       std::fprintf(stderr, "hermes_gui: unknown option %s\n", a.c_str());
       usage();
       return 2;
     } else {
-      input = a;
+      L.input = a;
     }
   }
   if (!script_file.empty()) {

@@ -28,6 +28,12 @@ class StaEngine {
   virtual double net_criticality(Id net) const = 0;
 };
 
+/// Timing settings of a session (option area "sta").
+struct TimingOptions {
+  double clock_period_ps = 1000.0;
+  double wire_delay_ps_per_dbu = 0.001;
+};
+
 /// Simple placeholder model: delay proportional to net HPWL, with a single
 /// clock period. Lets the timing-driven loop run end to end before a real
 /// Liberty-based engine is wired in.

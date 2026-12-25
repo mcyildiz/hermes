@@ -117,6 +117,8 @@ struct GlobalRouterOptions {
   /// under it; on a congested 250k-net design this gave less overflow and
   /// wirelength than restarting at overflow_penalty).
   double incremental_penalty = 0.0;
+
+  bool operator==(const GlobalRouterOptions&) const = default;
 };
 
 struct GlobalRouteResult {

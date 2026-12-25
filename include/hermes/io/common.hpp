@@ -49,21 +49,23 @@ class ParseError : public std::runtime_error {
 };
 
 /// Reader / writer options as key=value strings, so every plugin can define
-/// its own keys (e.g. "bookshelf.scale=10", "def.allow_unknown_macros=1")
-/// and they pass unchanged through the CLI (--opt) and input manifests.
+/// its own keys (e.g. "bookshelf.scale=10", "def.allow_unknown_macros=1").
+/// They come from the option file, where their names start with "io.user."
+/// (hermes/config/config.hpp), from input manifests and from the 'open' and
+/// 'save' commands; "io.user." in front of a key is accepted everywhere.
 class Options {
  public:
   Options() = default;
   /// Parses "k=v" (a bare "k" means "k=1").
   void set(std::string_view kv);
-  void set(std::string key, std::string value) { kv_[std::move(key)] = std::move(value); }
+  void set(std::string key, std::string value);
   bool has(std::string_view key) const { return kv_.find(key) != kv_.end(); }
   std::string get(std::string_view key, std::string_view def = {}) const;
   bool get_bool(std::string_view key, bool def) const;
   long long get_int(std::string_view key, long long def) const;
   double get_double(std::string_view key, double def) const;
   const std::map<std::string, std::string, std::less<>>& all() const { return kv_; }
-  /// Adds every key of `o` that is not set here (manifest < command line).
+  /// Adds every key of `o` that is not set here (manifest < option file).
   void merge_defaults(const Options& o);
 
  private:

@@ -236,6 +236,11 @@ SnapshotPublisher pub(design);         // GUI thread: auto s = pub.latest();
   per-algorithm arrays stay aligned.
 * Snapshots share unchanged 4096-object chunks between versions, so a publish
   after a local edit copies only the touched chunks.
+* The first snapshot copies nothing: it reads the design's own arrays, and the
+  design copies an array only when it first edits it (`db/lending.hpp`). A
+  design that is loaded and viewed is held once; placing it adds one copy of
+  the cell records (40 bytes per cell). An engine that keeps a `cells()` span
+  across its own moves calls `Design::own_cells()` first.
 * `./build/hermes_db_bench` measures all of this on a 1M-cell design.
 
 ## Parallel runtime

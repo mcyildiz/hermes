@@ -29,7 +29,28 @@ Design::Design(std::string name) : name_(std::move(name)) {
   update_hooks();
 }
 
-Design::~Design() = default;
+Design::~Design() { release_loans(); }
+
+void Design::take_cells() {
+  loans_.cells.own(cells_);
+  update_hooks();
+}
+
+// Snapshots may outlive these arrays: leave them the memory they read.
+void Design::release_loans() noexcept {
+  loans_.cells.release(cells_);
+  loans_.nets.release(nets_);
+  loans_.pins.release(pins_);
+  loans_.net_pins.release(net_pins_);
+  loans_.cell_pins.release(cell_pins_);
+  loans_.io_pins.release(io_pins_);
+  loans_.cell_names.release(cell_names_);
+  loans_.net_names.release(net_names_);
+  loans_.pin_names.release(pin_names_);
+  loans_.pin_name_ids.release(pin_name_ids_);
+  loans_.master_names.release(master_names_);
+  loans_.cell_master.release(cell_master_);
+}
 
 Design::Design(const Design& o)
     : name_(o.name_),
@@ -96,6 +117,7 @@ Design::Design(Design&& o) noexcept
       cell_master_(std::move(o.cell_master_)),
       tracking_(o.tracking_),
       version_(o.version_) {
+  loans_ = std::move(o.loans_);
   pending_.all = true;
   pending_.structure = pending_.floorplan = true;
   update_hooks();
@@ -104,6 +126,8 @@ Design::Design(Design&& o) noexcept
 Design& Design::operator=(Design&& o) noexcept {
   if (this == &o) return *this;
   // Listeners subscribed to *this keep listening: they see `all` next flush.
+  release_loans();
+  loans_ = std::move(o.loans_);
   name_ = std::move(o.name_);
   die_ = o.die_;
   row_height_ = o.row_height_;
@@ -222,8 +246,12 @@ void Design::set_cell_edge_rules(CellEdgeRules rules) {
 
 void Design::set_cell_master(Id cell, std::string_view master) {
   const std::size_t c = check_cell(cell);
-  if (cell_master_.size() <= c) cell_master_.resize(cells_.size(), kInvalidId);
-  cell_master_[c] = master.empty() ? kInvalidId : master_names_.intern(master);
+  // Look the name up first: `master` may point into this very table.
+  Id m = master.empty() ? kInvalidId : master_names_.find(master);
+  if (m == kInvalidId && !master.empty()) m = edit_master_names().intern(master);
+  std::vector<Id>& of_cell = edit_cell_master();
+  if (of_cell.size() <= c) of_cell.resize(cells_.size(), kInvalidId);
+  of_cell[c] = m;
 }
 
 // ---------------------------------------------------------------------------
@@ -237,13 +265,13 @@ Id Design::add_cell(std::string_view name, Dbu width, Dbu height, bool is_macro)
     throw std::invalid_argument("add_cell: duplicate cell name '" + std::string(name) + "'");
   }
   if (cells_.size() >= static_cast<std::size_t>(INT32_MAX)) throw std::length_error("too many cells");
-  const Id id = cell_names_.add(name);
+  const Id id = edit_cell_names().add(name);
   Cell c;
   c.width = width;
   c.height = height;
   c.is_macro = is_macro;
-  cells_.push_back(c);
-  cell_pins_.add_list();
+  edit_cells().push_back(c);
+  edit_cell_pins().add_list();
   record(kAddCell, id);
   if (tracking_active()) pending_.cells.mark(id);
   mark_structure();
@@ -255,9 +283,9 @@ Id Design::add_net(std::string_view name) {
     throw std::invalid_argument("add_net: duplicate net name '" + std::string(name) + "'");
   }
   if (nets_.size() >= static_cast<std::size_t>(INT32_MAX)) throw std::length_error("too many nets");
-  const Id id = net_names_.add(name);
-  nets_.emplace_back();
-  net_pins_.add_list();
+  const Id id = edit_net_names().add(name);
+  edit_nets().emplace_back();
+  edit_net_pins().add_list();
   record(kAddNet, id);
   if (tracking_active()) pending_.nets.mark(id);
   mark_structure();
@@ -274,14 +302,16 @@ Id Design::add_pin(Id cell, std::string_view pin_name, Point offset, PinDir dir)
   p.cell = cell;
   p.offset = offset;
   p.dir = dir;
-  const Id name_id = pin_names_.intern(pin_name);
+  // Look the name up first: `pin_name` may point into this very table.
+  Id name_id = pin_names_.find(pin_name);
+  if (name_id == kInvalidId) name_id = edit_pin_names().intern(pin_name);
   const Id pid = static_cast<Id>(pins_.size());
-  pins_.push_back(p);
-  pin_name_ids_.push_back(name_id);
+  edit_pins().push_back(p);
+  edit_pin_name_ids().push_back(name_id);
   if (cell != kInvalidId) {
-    cell_pins_.push_back(cell, pid);
+    edit_cell_pins().push_back(cell, pid);
   } else {
-    io_pins_.push_back(pid);
+    edit_io_pins().push_back(pid);
   }
   record(kAddPin, pid);
   if (tracking_active()) {
@@ -302,14 +332,14 @@ Id Design::connect(Id cell, Id net, std::string_view pin_name, Point offset, Pin
 void Design::connect_pin(Id pin, Id net) {
   check_pin(pin);
   check_net(net);
-  Pin& p = pins_[pin];
+  const Pin& p = pins_[pin];
   if (p.net != kInvalidId) throw std::logic_error("connect_pin: pin is already connected");
   if (nets_[net].removed) throw std::logic_error("connect_pin: net is removed");
   if (p.cell != kInvalidId && cells_[p.cell].removed) {
     throw std::logic_error("connect_pin: pin's cell is removed");
   }
-  net_pins_.push_back(net, pin);
-  p.net = net;
+  edit_net_pins().push_back(net, pin);
+  edit_pins()[pin].net = net;
   record(kConnect, pin, net);
   if (tracking_active()) {
     pending_.pins.mark(pin);
@@ -319,8 +349,8 @@ void Design::connect_pin(Id pin, Id net) {
 }
 
 void Design::detach(Id pin, Id net, std::uint32_t pos) {
-  net_pins_.erase_at(net, pos);
-  pins_[pin].net = kInvalidId;
+  edit_net_pins().erase_at(net, pos);
+  edit_pins()[pin].net = kInvalidId;
 }
 
 void Design::disconnect_pin(Id pin) {
@@ -342,8 +372,8 @@ void Design::remove_cell(Id cell) {
   if (cells_[cell].removed) throw std::logic_error("remove_cell: already removed");
   // Disconnecting edits net lists only, so the cell's pin list stays valid.
   for (Id p : cell_pins_.list(cell)) disconnect_pin(p);
-  cell_names_.erase(cell);
-  cells_[cell].removed = true;
+  edit_cell_names().erase(cell);
+  edit_cells()[cell].removed = true;
   record(kRemoveCell, cell);
   if (tracking_active()) pending_.cells.mark(cell);
   mark_structure();
@@ -354,8 +384,8 @@ void Design::remove_net(Id net) {
   if (nets_[net].removed) throw std::logic_error("remove_net: already removed");
   // Last pin first: each disconnect is then an O(1) erase at the list end.
   while (net_pins_.size(net) > 0) disconnect_pin(net_pins_.list(net).back());
-  net_names_.erase(net);
-  nets_[net].removed = true;
+  edit_net_names().erase(net);
+  edit_nets()[net].removed = true;
   record(kRemoveNet, net);
   if (tracking_active()) pending_.nets.mark(net);
   mark_structure();
@@ -366,13 +396,14 @@ void Design::remove_net(Id net) {
 // ---------------------------------------------------------------------------
 
 void Design::on_cell_edit(Id cell, Op op, Dbu a, Dbu b) {
+  own_cells();
   record(op, cell, kInvalidId, a, b);
   if (tracking_active()) pending_.cells.mark(cell);
 }
 
 void Design::set_pin_offset(Id pin, Point offset) {
   check_pin(pin);
-  Pin& p = pins_[pin];
+  Pin& p = edit_pins()[pin];
   record(kPinOffset, pin, kInvalidId, p.offset.x, p.offset.y);
   p.offset = offset;
   pending_.pin_records = true;
@@ -382,7 +413,7 @@ void Design::set_pin_offset(Id pin, Point offset) {
 void Design::set_net_weight(Id net, double weight) {
   check_net(net);
   record(kNetWeight, net, kInvalidId, std::bit_cast<Dbu>(nets_[net].weight));
-  nets_[net].weight = weight;
+  edit_nets()[net].weight = weight;
   pending_.net_records = true;
   if (tracking_active()) {
     pending_.nets.mark(net);
@@ -396,7 +427,7 @@ void Design::set_net_rule(Id net, Id rule) {
     bad_id("route rule", rule);
   if (nets_[net].rule == rule) return;
   record(kNetRule, net, kInvalidId, nets_[net].rule);
-  nets_[net].rule = rule;
+  edit_nets()[net].rule = rule;
   pending_.net_records = true;
   if (tracking_active()) {
     pending_.nets.mark(net);
@@ -405,19 +436,19 @@ void Design::set_net_rule(Id net, Id rule) {
 }
 
 void Design::reserve(std::size_t num_cells, std::size_t num_nets, std::size_t num_pins) {
-  cells_.reserve(num_cells);
-  cell_names_.reserve(num_cells);
-  cell_pins_.reserve(num_cells, num_pins);
-  nets_.reserve(num_nets);
-  net_names_.reserve(num_nets);
-  net_pins_.reserve(num_nets, num_pins);
-  pins_.reserve(num_pins);
-  pin_name_ids_.reserve(num_pins);
+  edit_cells().reserve(num_cells);
+  edit_cell_names().reserve(num_cells);
+  edit_cell_pins().reserve(num_cells, num_pins);
+  edit_nets().reserve(num_nets);
+  edit_net_names().reserve(num_nets);
+  edit_net_pins().reserve(num_nets, num_pins);
+  edit_pins().reserve(num_pins);
+  edit_pin_name_ids().reserve(num_pins);
 }
 
 void Design::compact() {
-  net_pins_.compact();
-  cell_pins_.compact();
+  if (net_pins_.wasted_slots()) edit_net_pins().compact();
+  if (cell_pins_.wasted_slots()) edit_cell_pins().compact();
   mark_structure();
 }
 
@@ -468,6 +499,7 @@ void Design::set_tracking(bool on) {
 void Design::move_cells(std::span<const Id> ids, std::span<const Point> locs) {
   if (ids.size() != locs.size()) throw std::invalid_argument("move_cells: size mismatch");
   for (Id id : ids) check_cell(id);
+  own_cells();
   if (hooks_) {
     for (std::size_t i = 0; i < ids.size(); ++i) move_cell(ids[i], locs[i]);
     return;
@@ -548,33 +580,33 @@ void Design::undo_one(const UndoRecord& r) {
   };
   switch (r.op) {
     case kMove:
-      cells_[r.id].loc = {r.a, r.b};
+      edit_cells()[r.id].loc = {r.a, r.b};
       dirty_cell(r.id);
       break;
     case kResize:
-      cells_[r.id].width = r.a;
-      cells_[r.id].height = r.b;
+      edit_cells()[r.id].width = r.a;
+      edit_cells()[r.id].height = r.b;
       dirty_cell(r.id);
       break;
     case kFixed:
-      cells_[r.id].fixed = r.a != 0;
+      edit_cells()[r.id].fixed = r.a != 0;
       dirty_cell(r.id);
       break;
     case kOrient:
-      cells_[r.id].orient = static_cast<Orient>(r.a);
+      edit_cells()[r.id].orient = static_cast<Orient>(r.a);
       dirty_cell(r.id);
       break;
     case kPlaced:
-      cells_[r.id].placed = r.a != 0;
+      edit_cells()[r.id].placed = r.a != 0;
       dirty_cell(r.id);
       break;
     case kPinOffset:
-      pins_[r.id].offset = {r.a, r.b};
+      edit_pins()[r.id].offset = {r.a, r.b};
       pending_.pin_records = true;
       if (track) pending_.pins.mark(r.id);
       break;
     case kNetWeight:
-      nets_[r.id].weight = std::bit_cast<double>(r.a);
+      edit_nets()[r.id].weight = std::bit_cast<double>(r.a);
       pending_.net_records = true;
       if (track) {
         pending_.nets.mark(r.id);
@@ -582,7 +614,7 @@ void Design::undo_one(const UndoRecord& r) {
       }
       break;
     case kNetRule:
-      nets_[r.id].rule = static_cast<Id>(r.a);
+      edit_nets()[r.id].rule = static_cast<Id>(r.a);
       pending_.net_records = true;
       if (track) {
         pending_.nets.mark(r.id);
@@ -590,28 +622,28 @@ void Design::undo_one(const UndoRecord& r) {
       }
       break;
     case kAddCell:
-      cells_.pop_back();
-      if (cell_master_.size() > cells_.size()) cell_master_.resize(cells_.size());
-      cell_pins_.pop_list();
-      cell_names_.pop_back();
+      edit_cells().pop_back();
+      if (cell_master_.size() > cells_.size()) edit_cell_master().resize(cells_.size());
+      edit_cell_pins().pop_list();
+      edit_cell_names().pop_back();
       mark_structure();
       break;
     case kAddNet:
-      nets_.pop_back();
-      net_pins_.pop_list();
-      net_names_.pop_back();
+      edit_nets().pop_back();
+      edit_net_pins().pop_list();
+      edit_net_names().pop_back();
       mark_structure();
       break;
     case kAddPin: {
-      const Pin& p = pins_.back();
+      const Pin p = pins_.back();
       if (p.cell != kInvalidId) {
-        cell_pins_.erase_at(p.cell, cell_pins_.size(p.cell) - 1);
+        edit_cell_pins().erase_at(p.cell, cell_pins_.size(p.cell) - 1);
         dirty_cell(p.cell);
       } else {
-        io_pins_.pop_back();
+        edit_io_pins().pop_back();
       }
-      pins_.pop_back();
-      pin_name_ids_.pop_back();
+      edit_pins().pop_back();
+      edit_pin_name_ids().pop_back();
       mark_structure();
       break;
     }
@@ -621,20 +653,20 @@ void Design::undo_one(const UndoRecord& r) {
       mark_structure();
       break;
     case kDisconnect:
-      net_pins_.insert(r.aux, static_cast<std::uint32_t>(r.a), r.id);
-      pins_[r.id].net = r.aux;
+      edit_net_pins().insert(r.aux, static_cast<std::uint32_t>(r.a), r.id);
+      edit_pins()[r.id].net = r.aux;
       dirty_pin_net(r.id, r.aux);
       mark_structure();
       break;
     case kRemoveCell:
-      cells_[r.id].removed = false;
-      cell_names_.restore(r.id);
+      edit_cells()[r.id].removed = false;
+      edit_cell_names().restore(r.id);
       dirty_cell(r.id);
       mark_structure();
       break;
     case kRemoveNet:
-      nets_[r.id].removed = false;
-      net_names_.restore(r.id);
+      edit_nets()[r.id].removed = false;
+      edit_net_names().restore(r.id);
       if (track) pending_.nets.mark(r.id);
       mark_structure();
       break;

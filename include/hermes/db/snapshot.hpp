@@ -4,8 +4,8 @@
 //
 // The Design has one writer (the engine running on it) and is not safe to
 // read while it changes. A reader on another thread (the GUI, a report
-// writer, a remote viewer) instead reads a DesignSnapshot: an immutable copy
-// at one version, published by a SnapshotPublisher on the writer's flushes.
+// writer, a remote viewer) instead reads a DesignSnapshot: the unchanging
+// state at one version, published by a SnapshotPublisher on the writer's flushes.
 //
 //   writer thread                       reader thread (e.g. GUI)
 //   ---------------------------------   ----------------------------------
@@ -14,13 +14,19 @@
 //   design.flush();  // publishes       // s stays valid and unchanged while
 //                                       // held; take latest() again later
 //
-// Cost model: cells, pins and nets live in fixed chunks (4096 objects) shared
-// between consecutive snapshots. A publish copies only chunks holding objects
+// Cost model: the first snapshot copies nothing. It reads the design's own
+// arrays, and the design copies an array only when it first edits it (see
+// "hermes/db/lending.hpp"). A design that is only looked at is held once; after
+// a placement the cells are held twice and the pins, nets, lists and names
+// still once.
+//
+// Cells, pins and nets are read in fixed chunks (4096 objects) shared
+// between consecutive snapshots. A later publish copies only chunks holding objects
 // that changed since the previous one, so moving one cell costs one chunk
 // copy (~160 KB), and memory is shared across versions. Moving cells copies
 // cell chunks only (Net records hold no geometry). Connectivity and names
-// are shared until a structural change (add/remove/connect), which copies
-// them once. A flush with `all` (tracking off) copies everything. Chunks are
+// are always read from the design; a structural change (add/remove/connect)
+// copies, once per publish, the lists and tables it touches. A flush with `all` (tracking off) copies everything. Chunks are
 // copied in parallel on the hermes::par pool.
 //
 // Cells are stored in id order by default. set_cell_order() stores them in
@@ -55,7 +61,7 @@ class ChunkedArray {
 
  private:
   friend class SnapshotPublisher;
-  std::vector<std::shared_ptr<const T[]>> owners_;
+  std::vector<std::shared_ptr<const T[]>> owners_;  ///< Chunks of the design's array share one owner.
   std::vector<const T*> ptrs_;
   std::size_t size_ = 0;
 };
@@ -95,7 +101,8 @@ class DesignSnapshot {
   std::string_view cell_name(Id id) const { return topo_->cell_names.name(id); }
   std::string_view net_name(Id id) const { return topo_->net_names.name(id); }
   std::string_view pin_name(Id id) const {
-    return topo_->pin_names.name(topo_->pin_name_ids.at(static_cast<std::size_t>(id)));
+    const std::size_t p = static_cast<std::size_t>(id);
+    return topo_->pin_names.name(p < topo_->pin_name_ids.size() ? topo_->pin_name_ids[p] : kInvalidId);
   }
   /// LEF master name of a cell (empty if none).
   std::string_view cell_master(Id id) const {
@@ -121,15 +128,18 @@ class DesignSnapshot {
  private:
   friend class SnapshotPublisher;
   struct Topology {
-    IdListPool net_pins;
-    IdListPool cell_pins;
-    std::vector<Id> io_pins;
-    NameTable cell_names;
-    NameTable net_names;
-    NameTable pin_names;
-    std::vector<Id> pin_name_ids;
-    NameTable master_names;
-    std::vector<Id> cell_master;
+    // Views of the design's own memory, kept alive by `loans`.
+    std::vector<std::shared_ptr<const void>> loans;
+    IdListPool::View net_pins;
+    IdListPool::View cell_pins;
+    std::span<const Id> io_pins;
+    NameTable::View cell_names;
+    NameTable::View net_names;
+    NameTable::View pin_names;
+    std::span<const Id> pin_name_ids;
+    NameTable::View master_names;
+    std::span<const Id> cell_master;
+    // Small: copied.
     std::vector<Row> rows;
     std::vector<RoutingLayer> routing_layers;
     std::vector<RouteRule> route_rules;
@@ -158,7 +168,7 @@ class DesignSnapshot {
 /// state. With auto_publish off, call publish() when a new view is wanted
 /// (e.g. at most every 50 ms). publish() and the flushes run on the writer
 /// thread; latest() may be called from any thread.
-/// Must not outlive the design.
+/// Must not outlive the design; the snapshots may.
 class SnapshotPublisher final : public DesignListener {
  public:
   explicit SnapshotPublisher(Design& design, bool auto_publish = true);
@@ -174,7 +184,8 @@ class SnapshotPublisher final : public DesignListener {
   /// Any thread: the most recently published snapshot (never null).
   std::shared_ptr<const DesignSnapshot> latest() const;
 
-  /// Chunks copied by the last publish (cells + nets + pins).
+  /// Chunks copied by the last publish (cells + nets + pins); 0 for the first,
+  /// which reads the design's arrays.
   std::size_t last_copied_chunks() const { return last_copied_; }
 
   /// Stores cells in snapshots in this order (a permutation of the cell
@@ -187,9 +198,15 @@ class SnapshotPublisher final : public DesignListener {
 
  private:
   void build();
+  /// Shares with `prev` what did not change and copies the rest. `dirty`: chunks
+  /// that changed (null: any may have).
   template <class T>
-  std::size_t fill(ChunkedArray<T>& out, const ChunkedArray<T>* prev, std::span<const T> src,
+  std::size_t fill(ChunkedArray<T>& out, const ChunkedArray<T>& prev, std::span<const T> src,
                    const DirtySet* dirty, const std::vector<Id>* order = nullptr);
+  /// `out` reads `src` in place; `loan` keeps that memory unchanged.
+  template <class T>
+  static void borrow(ChunkedArray<T>& out, std::span<const T> src, const std::shared_ptr<const void>& loan);
+  std::shared_ptr<const DesignSnapshot::Topology> borrow_topology();
   void sync_layout();
 
   Design& d_;

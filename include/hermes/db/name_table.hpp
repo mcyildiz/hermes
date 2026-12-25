@@ -24,6 +24,38 @@ namespace hermes {
 ///    valid when the arena grows and when the table is copied or moved.
 class NameTable {
  public:
+  struct Slot {
+    Id id = kInvalidId;
+    std::uint32_t hash = 0;
+  };
+
+  /// Read access through raw pointers (what a DesignSnapshot holds). Good for
+  /// as long as the table's memory is.
+  class View {
+   public:
+    std::size_t size() const { return size_; }
+    std::string_view name(Id id) const;
+    Id find(std::string_view name) const;
+
+   private:
+    friend class NameTable;
+    /// Slot index holding `name`, or the empty slot where it would go.
+    std::size_t probe(std::string_view name, std::uint32_t h) const;
+    const char* chars_ = nullptr;
+    const std::size_t* offsets_ = nullptr;
+    const Slot* slots_ = nullptr;
+    std::size_t size_ = 0, num_slots_ = 0;
+  };
+  View view() const {
+    View v;
+    v.chars_ = chars_.data();
+    v.offsets_ = offsets_.data();
+    v.slots_ = slots_.data();
+    v.size_ = size();
+    v.num_slots_ = slots_.size();
+    return v;
+  }
+
   /// Adds a new name and returns its id. Throws std::invalid_argument if the
   /// name is already present.
   Id add(std::string_view name);
@@ -71,14 +103,8 @@ class NameTable {
   bool mapped(Id id) const { return find(name(id)) == id; }
 
  private:
-  struct Slot {
-    Id id = kInvalidId;
-    std::uint32_t hash = 0;
-  };
-
   static std::uint32_t hash_of(std::string_view s);
-  /// Slot index holding `name`, or the empty slot where it would go.
-  std::size_t probe(std::string_view name, std::uint32_t h) const;
+  std::size_t probe(std::string_view name, std::uint32_t h) const { return view().probe(name, h); }
   Id append(std::string_view name, std::uint32_t h, std::size_t slot);
   void erase_slot(std::size_t slot);
   void rehash(std::size_t num_slots);

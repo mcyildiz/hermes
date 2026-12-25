@@ -25,8 +25,8 @@ std::uint32_t NameTable::hash_of(std::string_view s) {
   return static_cast<std::uint32_t>(h ^ (h >> 32));
 }
 
-std::size_t NameTable::probe(std::string_view name, std::uint32_t h) const {
-  const std::size_t mask = slots_.size() - 1;
+std::size_t NameTable::View::probe(std::string_view name, std::uint32_t h) const {
+  const std::size_t mask = num_slots_ - 1;
   for (std::size_t i = h & mask;; i = (i + 1) & mask) {
     const Slot& s = slots_[i];
     if (s.id == kInvalidId) return i;
@@ -73,8 +73,10 @@ Id NameTable::intern(std::string_view name) {
   return append(name, h, slot);
 }
 
-Id NameTable::find(std::string_view name) const {
-  if (slots_.empty()) return kInvalidId;
+Id NameTable::find(std::string_view name) const { return view().find(name); }
+
+Id NameTable::View::find(std::string_view name) const {
+  if (num_slots_ == 0) return kInvalidId;
   return slots_[probe(name, hash_of(name))].id;
 }
 
@@ -120,12 +122,14 @@ void NameTable::pop_back() {
   chars_.resize(offsets_.back());
 }
 
-std::string_view NameTable::name(Id id) const {
+std::string_view NameTable::name(Id id) const { return view().name(id); }
+
+std::string_view NameTable::View::name(Id id) const {
   if (id < 0 || static_cast<std::size_t>(id) >= size()) {
     throw std::out_of_range("NameTable: bad id " + std::to_string(id));
   }
   const std::size_t b = offsets_[id];
-  return {chars_.data() + b, offsets_[id + 1] - b};
+  return {chars_ + b, offsets_[id + 1] - b};
 }
 
 void NameTable::reserve(std::size_t num_names, std::size_t num_chars) {

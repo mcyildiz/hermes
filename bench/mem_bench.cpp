@@ -122,6 +122,18 @@ int main(int argc, char** argv) {
       row("scene cells", bytes(sc->cells) + bytes(sc->cell_ids));
       row("scene, all", m3.now - m2.now);
       row("total with GUI data", m3.now - m0.now);
+      // The first edits: the design copies the arrays the snapshot reads.
+      Id c = 0;
+      while (c + 1 < static_cast<Id>(w.num_cells()) && !w.cell(c).movable()) ++c;
+      w.set_tracking(true);
+      w.flush();
+      for (const char* what : {"first", "second"}) {
+        t = now_s();
+        w.move_cell(c, w.cell(c).loc + Point{1, 0});
+        w.flush();
+        std::printf("%s move of one cell (%.2f ms)\n", what, 1e3 * (now_s() - t));
+      }
+      row("total after moving a cell", footprint().now - m0.now);
       row("peak", footprint().peak - m0.now);
     }
   } catch (const std::exception& e) {

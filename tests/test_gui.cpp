@@ -190,7 +190,7 @@ void test_detail_window() {
   CHECK(!det->wires.empty() && !det->vias.empty() && det->nets > 0);
   CHECK(det->wires.size() == det->wire_nets.size());
   CHECK(!det->truncated);
-  // The whole die: every wire of the router, on its layer, inside its GCells.
+  // The whole die: every wire of the router, on its layer, in its place.
   o.window = die;
   auto all = build_detail(*sc, o);
   const RouteShapes& R = *o.routes;
@@ -204,14 +204,10 @@ void test_detail_window() {
   for (std::size_t i = 0; i < all->wires.size(); ++i) {
     const Instance& w = all->wires[i];
     const int metal = style::layer_of(w.style) - LayerSet::kFirstMetal;
-    const auto a = R.grid().bin_of({die.xlo + static_cast<Dbu>(w.x0), die.ylo + static_cast<Dbu>(w.y0)});
-    const auto b = R.grid().bin_of({die.xlo + static_cast<Dbu>(w.x1), die.ylo + static_cast<Dbu>(w.y1)});
     bool found = false;
-    for (const auto& r : R.local_wires(all->wire_nets[i]))
-      found |= std::abs(static_cast<double>(r.x0) - w.x0) < 1 && std::abs(static_cast<double>(r.y0) - w.y0) < 1 &&
-               std::abs(static_cast<double>(r.x1) - w.x1) < 1 && std::abs(static_cast<double>(r.y1) - w.y1) < 1 && r.layer == metal;
     for (const auto& r : R.wires(all->wire_nets[i]))
-      found |= r.x0 == a.first && r.y0 == a.second && r.x1 == b.first && r.y1 == b.second && r.layer == metal;
+      found |= std::abs(static_cast<double>(r.x) - w.x0) < 1 && std::abs(static_cast<double>(r.y) - w.y0) < 1 &&
+               std::abs(static_cast<double>(r.x1()) - w.x1) < 1 && std::abs(static_cast<double>(r.y1()) - w.y1) < 1 && r.layer == metal;
     off_cell += !found;
     off_layer += (w.y0 == w.y1) != (R.stack().layers[static_cast<std::size_t>(metal)].dir == LayerDir::Horizontal);
   }
@@ -400,18 +396,22 @@ void test_ndr_wires() {
     miss += r.kind != PickResult::Kind::Net || r.wire < 0 || only->wire_nets[static_cast<std::size_t>(r.wire)] != r.id;
   }
   CHECK(tried > 0 && miss == 0);
-  // The whole net of a wire: all its wires, and a line from every pin that
-  // ends on one of them.
+  // The whole net of a wire: all its wires, which reach every pin.
   const Id net = only->wire_nets.front();
   std::vector<Instance> wires, lines;
   net_wires(*o.routes, net, *sc, wires);
   net_guides(o.routes.get(), net, *sc, lines);
   const auto pins = snap->net_pins(net);
-  CHECK(wires.size() == o.routes->wires(net).size() && lines.size() == pins.size());
-  for (std::size_t k = 0; k < std::min(lines.size(), pins.size()); ++k) {
-    const Point q = snap->pin_location(pins[k]);
-    const Instance& l = lines[k];
-    CHECK(l.x0 == sc->fx(q.x) && l.y0 == sc->fy(q.y));
+  CHECK(wires.size() == o.routes->wires(net).size() && lines.empty());
+  // A cell that moved since: a line from its pin to one of the wires.
+  Design moved = d;
+  const Id cell = d.pin(pins[0]).cell;
+  moved.move_cell(cell, d.cell(cell).loc + Point{0, d.cell(cell).loc.y > d.die().center().y ? -5000 : 5000});
+  moved.flush();
+  auto sc2 = build_scene(snap_of(moved), {});
+  net_guides(o.routes.get(), net, *sc2, lines);
+  CHECK(!lines.empty() && lines.size() < pins.size());
+  for (const Instance& l : lines) {
     bool on = false;
     for (const Instance& w : wires) on |= l.x1 >= w.x0 && l.x1 <= w.x1 && l.y1 >= w.y0 && l.y1 <= w.y1;
     CHECK(on);

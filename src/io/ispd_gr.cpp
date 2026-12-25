@@ -179,7 +179,7 @@ void write_ispd_routes(const Design& d, const GlobalRouter& router, const std::s
       if (d.net(net).removed || router.net_edges(net).empty()) continue;
       wires.clear();
       vias.clear();
-      router.net_shapes(d, net, wires, &vias);
+      router.net_gcell_shapes(d, net, wires, &vias);
       if (wires.empty()) continue;
       out += d.net_name(net);
       out += ' ';

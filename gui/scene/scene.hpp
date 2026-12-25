@@ -178,15 +178,9 @@ std::shared_ptr<Detail> build_detail(const Scene& scene, const DetailOptions& o)
 void net_wires(const RouteShapes& routes, Id net, const Scene& scene, std::vector<Instance>& wires);
 
 /// Thin lines (no layer, no width) that complete a net's picture: from each
-/// pin to the net's route in its GCell. For a net without wires (not routed,
-/// or inside one GCell) from its first pin to the others.
+/// pin the route does not reach (its cell moved since) to the nearest wire.
+/// For a net without wires (not routed) from its first pin to the others.
 void net_guides(const RouteShapes* routes, Id net, const Scene& scene, std::vector<Instance>& lines);
-
-/// Where a net is drawn inside its GCells. A global route has no track, and
-/// drawn on GCell centers all nets of a GCell would cover each other. So
-/// each net is shifted as a whole, by less than half a GCell: it stays in
-/// its GCells, connected, and can be told apart and clicked.
-void net_shift(const BinGrid& grid, Id net, double& dx, double& dy);
 
 // --- Picking ---------------------------------------------------------------
 

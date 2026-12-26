@@ -96,6 +96,8 @@ struct RouteUsageOptions {
   /// Count vias that pass through a layer on which their net has no wire
   /// (stacked_via_demand()).
   bool stacked_via_tracks = true;
+  /// RouteGraph keeps the free area of the GCells (RouteGraph::via_room()).
+  bool via_room = false;
 };
 
 /// The layer stack for a design: LEF routing layers, else the route file's
@@ -135,10 +137,12 @@ BinGrid route_gcell_grid(const Design& d, const RouteUsageOptions& o = {});
 /// global router and build_route_usage() share it, so routed and estimated
 /// usage have the same capacities. `edge`, if given, gets the tracks open from
 /// each GCell's center to the next GCell's center along the layer (0 for the
-/// last one), not rounded.
+/// last one), not rounded. `via_room`, if given, gets the free area of each
+/// GCell, in tracks: a via fits beside metal that no wire passes.
 std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack& stack, const BinGrid& grid,
                                                const RouteUsageOptions& o = {},
-                                               std::vector<std::vector<float>>* edge = nullptr);
+                                               std::vector<std::vector<float>>* edge = nullptr,
+                                               std::vector<std::vector<float>>* via_room = nullptr);
 
 /// Tracks of a GCell that a via takes on a layer its net only passes through:
 /// a via needs metal there of the layer's minimum area (at least a square of

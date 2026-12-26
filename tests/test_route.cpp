@@ -747,6 +747,45 @@ void test_dense_spots() {
   CHECK(GlobalRouter(one).dense_spots(d).spots.empty());
 }
 
+// Without routes, nets that climb take tracks of the layers they pass, and
+// their vias need room.
+void test_dense_spots_vias() {
+  Design d = make(8000, 900);
+  pile_up(d, 5, d.die().width() / 10);
+  GlobalRouter r(opts());
+  const DenseSpots plain = r.dense_spots(d, {.max_size = 1, .vias = false}), with = r.dense_spots(d, 1);
+  CHECK(plain.no_via_room.empty() && plain.via_excess == 0.0);
+  CHECK(!plain.spots.empty() && with.spots.size() >= plain.spots.size() && with.overflow > plain.overflow);
+  for (const DenseSpot& a : plain.spots) {
+    const auto it = std::find_if(with.spots.begin(), with.spots.end(), [&](const DenseSpot& b) { return a.x == b.x && a.y == b.y; });
+    CHECK(it != with.spots.end() && it->nets == a.nets && it->tracks <= a.tracks);
+  }
+  // Still no more than any routing has.
+  const GlobalRouteResult res = r.route(d);
+  CHECK(with.overflow <= res.layer_overflow + 1e-3);
+  // A routed graph knows its vias: counted once.
+  CHECK(r.graph()->has_stacks());
+  CHECK(find_dense_spots(d, *r.graph()).overflow == find_dense_spots(d, *r.graph(), {.vias = false}).overflow);
+
+  // Cells under a macro cannot climb through it; the macro's own pins can.
+  Design m = make(2000, 900);
+  const Rect die = m.die();
+  const Dbu side = die.width() / 3;
+  const Id big = m.add_cell("block", side, side, true);
+  m.move_cell(big, die.center() - Point{side / 2, side / 2});
+  const std::size_t before = r.dense_spots(m, 1).no_via_room.size();
+  const Id net = m.add_net("block_net");
+  for (int k = 0; k < 2; ++k) m.connect(k ? Id{0} : big, net, "P", k ? Point{} : Point{side / 2, side / 2});
+  const DenseSpots under = r.dense_spots(m, 1);
+  CHECK(before > 0 && under.no_via_room.size() <= before + 1);
+  for (const DenseSpot& w : under.no_via_room) {
+    const Rect b = m.cell(big).bbox();
+    CHECK(b.xlo < w.area.xhi && w.area.xlo < b.xhi && b.ylo < w.area.yhi && w.area.ylo < b.yhi && w.tracks < w.nets);
+  }
+  std::printf("  1x1: overflow at least %.0f, %.0f with vias, %.0f routed; %zu GCells under a macro without room for vias\n", plain.overflow, with.overflow,
+              res.layer_overflow, before);
+}
+
 // The quick search for large windows finds only windows the full one has, and
 // nearly the largest excess.
 void test_dense_spots_near() {
@@ -795,12 +834,24 @@ void test_pin_density_feedback() {
   CHECK(place(true, 1, one) == after && one.hpwl == on.hpwl);
 }
 
-// The density screen keeps cells out of areas with few tracks from early on:
-// less overflow that no routing avoids, same result on any threads.
+// Four fixed macros around a pocket in the middle of the die, where the wires
+// pull the cells: only the top layers lead out. The density screen keeps
+// enough cells out of it, and the result is the same on any threads.
 void test_density_screen() {
   const auto place = [](bool on, int threads, PlacementResult& res) {
     par::set_num_threads(threads);
-    Design d = make(3000, 1700);
+    Design d = make(4000, 1100);
+    const Dbu u = d.die().width() / 20 / 1000 * 1000;
+    const auto macro = [&](const char* name, Dbu x, Dbu y, Dbu w, Dbu h) {
+      const Id c = d.add_cell(name, w * u, h * u, true);
+      d.move_cell(c, {x * u, y * u});
+      d.set_fixed(c, true);
+    };
+    macro("left", 4, 4, 3, 12);
+    macro("right", 13, 4, 3, 12);
+    macro("bottom", 7, 4, 6, 3);
+    macro("top", 7, 13, 6, 3);
+    d.flush();
     GlobalRouter r(opts());
     PlacerOptions po;
     po.timing_interval = 0;
@@ -2031,6 +2082,7 @@ int main(int argc, char** argv) {
       {"pin_spot", test_pin_spot},
       {"pins_on_their_layers", test_pins_on_their_layers},
       {"dense_spots", test_dense_spots},
+      {"dense_spots_vias", test_dense_spots_vias},
       {"dense_spots_near", test_dense_spots_near},
       {"pin_density_feedback", test_pin_density_feedback},
       {"density_screen", test_density_screen},

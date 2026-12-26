@@ -48,7 +48,7 @@ void RouteGraph::update_blocked(const Design& d, const RouteUsageOptions& o) {
   const std::uint32_t E = num_edges();
   const int L = stack_.num_layers();
   std::vector<std::vector<float>> open;
-  gcap_ = layer_capacity(d, stack_, grid_, o, &open);
+  gcap_ = layer_capacity(d, stack_, grid_, o, &open, o.via_room ? &via_room_ : nullptr);
   lcap0_.assign(static_cast<std::size_t>(L), {});
   for (std::size_t l = 0; l < static_cast<std::size_t>(L); ++l) {
     if (!on_h_[l] && !on_v_[l]) continue;

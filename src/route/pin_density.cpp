@@ -8,10 +8,47 @@
 
 #include "hermes/db/geometry.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/route/pin_access.hpp"
+#include "hermes/route/tracks.hpp"
 
 namespace hermes {
 
-DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const NetPinNodes& pins, const DenseSpotOptions& o) {
+namespace {
+/// How many nets can leave GCell n if they start below the routing layers, or
+/// on layer l or above (high[l][n] of them).
+struct Leave {
+  double tracks;  // vias take tracks, but one always fits
+  double room;    // they must fit, too
+};
+Leave can_leave(const RouteGraph& g, int n, const std::vector<std::vector<int>>& high) {
+  // From the top: with `t` nets on the layers above, a layer takes as many as
+  // its tracks less their vias. One via costs less than the track of a wire,
+  // so more nets above is always better.
+  Leave t{0.0, 0.0};
+  for (int l = g.num_layers() - 1; l >= 0; --l) {
+    std::uint32_t edge[4];
+    int m = 0;
+    g.for_each_edge_at(l, n, [&](std::uint32_t e) { edge[m++] = e; });
+    if (m == 0) continue;
+    // A net may also use a wire here on its way up.
+    const double via = std::min<double>(g.stack_tracks(l), 1.0 / m);
+    const double free = high.empty() ? 0.0 : high[static_cast<std::size_t>(l)][static_cast<std::size_t>(n)];
+    const auto left = [&](double above) {
+      double c = 0.0;
+      for (int i = 0; i < m; ++i)
+        c += std::clamp<double>(g.layer_open(l, edge[i]) - via * std::max(0.0, above - free), 0.0, g.layer_cap(l, edge[i]));
+      return c;
+    };
+    t.tracks += left(t.tracks);
+    if (via > 0.0 && !g.via_room().empty()) t.room = std::min(t.room, free + g.via_room()[static_cast<std::size_t>(l)][static_cast<std::size_t>(n)] / via);
+    t.room += left(t.room);
+  }
+  return t;
+}
+}  // namespace
+
+DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const NetPinNodes& pins, const DenseSpotOptions& o,
+                            const std::vector<std::vector<int>>& high) {
   DenseSpots res;
   const int nx = g.nx(), ny = g.ny(), K = std::min({o.max_size, nx, ny});
   const std::size_t N = g.num_nodes();
@@ -34,6 +71,9 @@ DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const Net
       for (int x = 0; x < nx; ++x)
         at(x + 1, y + 1) = at(x, y + 1) + at(x + 1, y) - at(x, y) + count[static_cast<std::size_t>(g.node(x, y))].load(std::memory_order_relaxed);
   }
+
+  const bool vias = o.vias && !g.has_stacks();
+  std::vector<double> room(vias ? N : 0);  // can_leave(); used where `cand` has the GCell
 
   // Windows that may have too many nets.
   std::vector<DenseSpot> cand;
@@ -60,9 +100,16 @@ DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const Net
           cap += g.cap(e);
           use += g.use(e);
         });
+        if (vias && k == 1) {
+          const auto n = static_cast<std::size_t>(g.node(x, y));
+          const Leave t = can_leave(g, static_cast<int>(n), high);
+          cap = std::min(cap, t.tracks);
+          room[n] = std::min(cap, t.room);
+        }
         cap *= o.usable;
         const double most = o.routed ? use : static_cast<double>(at(x + k, y + k) - at(x, y + k) - at(x + k, y) + at(x, y));
-        if (most <= cap + 1e-3 || (k == nx && k == ny)) continue;
+        const double fit = vias && k == 1 ? std::min(cap, room[static_cast<std::size_t>(g.node(x, y))]) : cap;
+        if (most <= fit + 1e-3 || (k == nx && k == ny)) continue;
         const Rect a = g.grid().bin_rect(x, y), b = g.grid().bin_rect(x + k - 1, y + k - 1);
         rows[r].push_back({x, y, k, Rect{a.xlo, a.ylo, b.xhi, b.yhi}, 0, cap});
       }
@@ -104,10 +151,17 @@ DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const Net
   for (std::size_t i = 0; i < cand.size(); ++i) {
     cand[i].nets = nets[i].load(std::memory_order_relaxed);
     if (cand[i].excess() > 1e-3) res.spots.push_back(cand[i]);
+    if (!vias || cand[i].size > 1) continue;
+    DenseSpot v = cand[i];
+    v.tracks = std::min(v.tracks, room[static_cast<std::size_t>(g.node(v.x, v.y))]);
+    if (v.excess() <= 1e-3) continue;
+    res.via_excess += v.excess() - std::max(0.0, cand[i].excess());
+    res.no_via_room.push_back(v);
   }
-  std::sort(res.spots.begin(), res.spots.end(), [](const DenseSpot& a, const DenseSpot& b) {
-    return std::tuple(-a.excess(), a.size, a.y, a.x) < std::tuple(-b.excess(), b.size, b.y, b.x);
-  });
+  for (auto* v : {&res.spots, &res.no_via_room})
+    std::sort(v->begin(), v->end(), [](const DenseSpot& a, const DenseSpot& b) {
+      return std::tuple(-a.excess(), a.size, a.y, a.x) < std::tuple(-b.excess(), b.size, b.y, b.x);
+    });
   std::vector<std::uint8_t> used(g.num_edges(), 0);
   for (const DenseSpot& w : res.spots) {
     bool free = true;
@@ -120,6 +174,35 @@ DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const Net
 }
 
 DenseSpots find_dense_spots(const Design& d, const RouteGraph& g, const DenseSpotOptions& o) {
+  std::vector<std::vector<int>> high;
+  if (o.vias && !g.has_stacks() && !g.h_layers().empty() && !g.v_layers().empty()) {
+    const auto shapes = g.stack().source == "lef" ? d.pin_shapes() : nullptr;
+    std::vector<std::uint8_t> layer;
+    if (shapes) layer = pin_layers(TrackMap(d, g.stack(), g.h_layers(), g.v_layers()), shapes.get());
+    const std::size_t L = static_cast<std::size_t>(g.num_layers()), N = g.num_nodes();
+    std::vector<std::atomic<int>> top(L * N);  // by the pin's layer
+    std::atomic<bool> any = false;
+    par::parallel_for(0, d.num_pins(), 1 << 14, [&](std::size_t lo, std::size_t hi) {
+      for (std::size_t i = lo; i < hi; ++i) {
+        const Pin& pin = d.pin(static_cast<Id>(i));
+        std::size_t l = 0;
+        if (pin.net < 0 || (pin.cell >= 0 && d.cell(pin.cell).removed)) continue;
+        if (pin.shape >= 0 && static_cast<std::size_t>(pin.shape) < layer.size()) l = layer[static_cast<std::size_t>(pin.shape)];
+        // The model lets a macro without shapes block the layers over its own
+        // pins, too: they do not climb through that.
+        else if (!shapes && pin.cell >= 0 && d.cell(pin.cell).is_macro) l = L - 1;
+        if (l == 0) continue;
+        const auto [x, y] = g.grid().bin_of(pin_location(d, static_cast<Id>(i)));
+        top[l * N + static_cast<std::size_t>(g.node(x, y))].fetch_add(1, std::memory_order_relaxed);
+        any.store(true, std::memory_order_relaxed);
+      }
+    });
+    if (any.load()) {
+      high.assign(L, std::vector<int>(N, 0));
+      for (std::size_t l = L; l-- > 0;)
+        for (std::size_t n = 0; n < N; ++n) high[l][n] = top[l * N + n].load(std::memory_order_relaxed) + (l + 1 < L ? high[l + 1][n] : 0);
+    }
+  }
   return find_dense_spots(
       g, d.num_nets(),
       [&](Id net, std::vector<int>& out) {
@@ -132,7 +215,7 @@ DenseSpots find_dense_spots(const Design& d, const RouteGraph& g, const DenseSpo
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
       },
-      o);
+      o, high);
 }
 
 }  // namespace hermes

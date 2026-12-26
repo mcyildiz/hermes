@@ -2095,13 +2095,15 @@ void GlobalRouter::estimate_congestion(const Design& design, CongestionMap& map)
   map.scale_demand(0.5 * (1.0 / bw + 1.0 / bh));
 }
 
-RouteGraph GlobalRouter::empty_graph(const Design& design) const {
+RouteGraph GlobalRouter::empty_graph(const Design& design, bool via_room) const {
   const BinGrid grid = gcell_grid(design);
-  return RouteGraph(design, grid, usage_options(opts_, grid));
+  RouteUsageOptions u = usage_options(opts_, grid);
+  u.via_room = via_room;
+  return RouteGraph(design, grid, u);
 }
 
 DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOptions& o) const {
-  return find_dense_spots(design, empty_graph(design), o);
+  return find_dense_spots(design, empty_graph(design, o.vias), o);
 }
 
 // ---------------------------------------------------------------------------

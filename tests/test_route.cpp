@@ -777,7 +777,9 @@ void test_pin_density_feedback() {
     PlacerOptions po;
     po.timing_interval = 0;
     po.keep_placed = false;
+    po.screen = false;
     po.pin_density = on;
+    po.pin_density_usable = 0.85;
     MixedSizePlacer placer(po);
     res = placer.run(d, nullptr, &r);
     par::set_num_threads(0);
@@ -786,9 +788,34 @@ void test_pin_density_feedback() {
   PlacementResult off, on, one;
   const double before = place(false, 0, off), after = place(true, 0, on);
   std::printf("  overflow at least %.0f -> %.0f, %d rounds, HPWL %.4g -> %.4g\n", before, after, on.pin_density_rounds, off.hpwl, on.hpwl);
-  CHECK(off.pin_density_rounds == 0 && off.dense.spots.empty());
+  CHECK(off.pin_density_rounds == 0 && off.dense.spots.empty());  // not looked for
   CHECK(on.pin_density_rounds > 0 && !on.diverged);
   CHECK(before > 0 && after < before);
+  CHECK(on.hpwl < 1.15 * off.hpwl);
+  CHECK(place(true, 1, one) == after && one.hpwl == on.hpwl);
+}
+
+// The density screen keeps cells out of areas with few tracks from early on:
+// less overflow that no routing avoids, same result on any threads.
+void test_density_screen() {
+  const auto place = [](bool on, int threads, PlacementResult& res) {
+    par::set_num_threads(threads);
+    Design d = make(3000, 1700);
+    GlobalRouter r(opts());
+    PlacerOptions po;
+    po.timing_interval = 0;
+    po.keep_placed = false;
+    po.pin_density = false;
+    po.screen = on;
+    MixedSizePlacer placer(po);
+    res = placer.run(d, nullptr, &r);
+    par::set_num_threads(0);
+    return r.dense_spots(d, 16).overflow;
+  };
+  PlacementResult off, on, one;
+  const double before = place(false, 0, off), after = place(true, 0, on);
+  std::printf("  overflow at least %.0f -> %.0f, HPWL %.4g -> %.4g\n", before, after, off.hpwl, on.hpwl);
+  CHECK(before > 0 && after < before && !on.diverged);
   CHECK(on.hpwl < 1.15 * off.hpwl);
   CHECK(place(true, 1, one) == after && one.hpwl == on.hpwl);
 }
@@ -2006,6 +2033,7 @@ int main(int argc, char** argv) {
       {"dense_spots", test_dense_spots},
       {"dense_spots_near", test_dense_spots_near},
       {"pin_density_feedback", test_pin_density_feedback},
+      {"density_screen", test_density_screen},
       {"track_axis", test_track_axis},
       {"gcell_tracks", test_gcell_tracks},
       {"local_net_tracks", test_local_net_tracks},

@@ -832,6 +832,9 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     DivergenceCheck diverged;
     int last_check = 0;  // pin density
     int last_screen = -opts_.screen_interval;
+    constexpr double kSpread = 0.06;  // no update before the density overflow fell by this
+    double screen_overflow = 1.0;
+    std::vector<float> screen_limits;
     for (int it = 1; it <= opts_.max_iterations; ++it) {
       if (ctl && ctl->cancelled()) {
         res.cancelled = true;
@@ -878,11 +881,19 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
         clock.stage("global placement");
       }
       if (router && screen && gp.overflow() < opts_.screen_start_overflow && gp.overflow() > opts_.screen_stop_overflow &&
-          it - last_screen >= opts_.screen_interval) {
+          it - last_screen >= opts_.screen_interval && gp.overflow() < screen_overflow - kSpread) {
         clock.stage("density screen");
         last_screen = it;
+        screen_overflow = gp.overflow();
         gp.write_back();
-        const DensityScreen s = density_screen(design, router->empty_graph(design), gp.rows(), opts_.screen_window, opts_.screen_usable);
+        DensityScreen s = density_screen(design, router->empty_graph(design), gp.rows(), opts_.screen_window, opts_.screen_usable);
+        // Limits follow the cells and the cells the limits: change them gradually.
+        if (screen_limits.size() == s.cells_per_area.size() && !s.empty())
+          for (std::size_t i = 0; i < screen_limits.size(); ++i) {
+            const float old = std::min(screen_limits[i], 1e6f), now = std::min(s.cells_per_area[i], 1e6f);
+            s.cells_per_area[i] = std::sqrt(old * now);
+          }
+        screen_limits = s.cells_per_area;
         const double used = gp.set_screen(s);
         gp.set_inflation(state_.inflation);
         changed = true;
@@ -985,7 +996,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     router->estimate_congestion(design, *map);
     res.overflow = map->total_overflow();
     res.max_utilization = map->max_utilization();
-    if (pin_density) {
+    if (pin_density || screen) {
       clock.stage("pin density check");
       report_dense_spots(design, *router, res);
     }
@@ -1111,7 +1122,8 @@ bool MixedSizePlacer::update_pin_density(const Design& design, const GlobalRoute
 
 void MixedSizePlacer::report_dense_spots(const Design& design, const GlobalRouter& router, PlacementResult& res) const {
   const int most = opts_.pin_density_window;
-  const DenseSpots near = router.dense_spots(design, {.max_size = most, .coarse = true, .usable = opts_.pin_density_usable});
+  // The coarse windows rarely fit an area exactly: some with a few nets less than tracks lead to one with more.
+  const DenseSpots near = router.dense_spots(design, {.max_size = most, .coarse = true, .usable = 0.85});
   if (near.spots.empty()) return;
   res.dense = router.dense_spots(design, {.max_size = most + most / 4, .near = near.spots});
   if (res.dense.spots.empty()) return;

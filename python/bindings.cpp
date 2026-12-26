@@ -1168,6 +1168,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("routability_interval", &PlacerOptions::routability_interval)
       .def_readwrite("inflation_threshold", &PlacerOptions::inflation_threshold)
       .def_readwrite("max_inflation", &PlacerOptions::max_inflation)
+      .def_readwrite("screen", &PlacerOptions::screen, "Limit the density where few routing tracks lead out.")
       .def_readwrite("pin_density", &PlacerOptions::pin_density,
                      "Spread cells where more nets must leave an area than there are tracks.")
       .def_readwrite("legalize", &PlacerOptions::legalize)

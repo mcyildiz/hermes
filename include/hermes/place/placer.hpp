@@ -71,7 +71,7 @@ struct PlacerOptions {
   int pin_density_interval = 20;             ///< Iterations between checks.
   int pin_density_rounds = 4;                ///< Most checks that enlarge cells.
   int pin_density_window = 32;               ///< Largest window side, GCells.
-  double pin_density_usable = 0.85;          ///< Share of the tracks counted (DenseSpotOptions::usable).
+  double pin_density_usable = 0.95;          ///< Share of the tracks counted (DenseSpotOptions::usable).
 
   /// Density screen: from early in global placement, areas get a lower
   /// density limit where the cells they could hold have more nets than the
@@ -79,10 +79,10 @@ struct PlacerOptions {
   /// Mostly areas between macros. Needs a router and routability_interval > 0.
   bool screen = true;
   double screen_start_overflow = 0.8;  ///< Set up below this density overflow, then updated
-  double screen_stop_overflow = 0.15;  ///< every screen_interval iterations down to this one.
-  int screen_interval = 25;
+  double screen_stop_overflow = 0.3;   ///< every screen_interval iterations down to this one.
+  int screen_interval = 25;            ///< (Not where the cells have hardly spread since.)
   int screen_window = 32;              ///< Largest area looked at, GCells per side.
-  double screen_usable = 0.8;          ///< Share of the tracks counted on.
+  double screen_usable = 0.85;         ///< Share of the tracks counted on.
 
   bool legalize = true;
   /// Mixed-size refinement: once macro legalization has fixed the macros,
@@ -115,7 +115,7 @@ struct PlacementResult {
   double overflow = 0.0;             ///< Routing (congestion map) overflow.
   int pin_density_rounds = 0;        ///< Checks that enlarged cells in dense spots.
   /// Areas of the result that more nets must leave than there are tracks, and
-  /// the overflow every routing has there (at least). Only with pin_density.
+  /// the overflow every routing has there (at least). Only with pin_density or screen.
   DenseSpots dense;
   double max_utilization = 0.0;
   double density_overflow = 0.0;     ///< Global-placement density overflow at exit.

@@ -56,4 +56,15 @@ PinSpot pin_spot(const TrackMap& t, Point at, std::span<const PinShapes::Box> bo
   return best;
 }
 
+std::vector<std::uint8_t> pin_layers(const TrackMap& t, const PinShapes* shapes) {
+  std::vector<std::uint8_t> v(shapes ? shapes->size() : 0, 0);
+  bool high = false;
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    v[i] = static_cast<std::uint8_t>(pin_spot(t, {0, 0}, shapes->of(static_cast<std::int32_t>(i))).layer);
+    high = high || v[i] > 0;
+  }
+  if (!high) v.clear();
+  return v;
+}
+
 }  // namespace hermes

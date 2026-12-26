@@ -10,7 +10,9 @@
 // middle, and only if no other layer has room. Via metal wider than the wire
 // may stick out. A pin without shapes is a point on the lowest metal.
 
+#include <cstdint>
 #include <span>
+#include <vector>
 
 #include "hermes/db/floorplan.hpp"
 #include "hermes/route/tracks.hpp"
@@ -26,5 +28,9 @@ struct PinSpot {
 
 /// `at`: the pin's location, `boxes`: its shapes, relative to it.
 PinSpot pin_spot(const TrackMap& t, Point at, std::span<const PinShapes::Box> boxes);
+
+/// The layer pin_spot() joins a pin on, for each entry of `shapes`: it does
+/// not depend on where the pin is. Empty if that is the lowest layer for all.
+std::vector<std::uint8_t> pin_layers(const TrackMap& t, const PinShapes* shapes);
 
 }  // namespace hermes

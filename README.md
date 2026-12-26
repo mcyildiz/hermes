@@ -740,7 +740,8 @@ Every run ends with a quality report, printed and written to
   wire takes part of a track there: the shortest metal the layer allows
   (minimum area / width) plus the end-of-line spacing, over the GCell's
   length. It counts as one track wide, also where it is off track because the
-  layers have different pitches; the vias are not moved. Rip-up and reroute has
+  layers have different pitches; the vias are not moved. Vias to a pin start at
+  the pin's own layer (M1 if the input has no pin shapes). Rip-up and reroute has
   no layers yet and works with an estimate from the pattern routes; after layer
   assignment the real vias count, and new overflow is repaired.
   `db.model.user.stacked_via_tracks = false` turns this off.

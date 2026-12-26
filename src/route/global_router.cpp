@@ -140,6 +140,7 @@ struct Scratch {
   std::vector<float> dist;
   std::vector<int> prev;
   std::vector<std::uint32_t> estamp;  // es: edge is the current net's own; es + 1: it was, before this reroute
+  std::vector<std::uint32_t> near;    // es, es + 1: border of a dense spot the current net must leave (mark_near())
   std::vector<std::uint32_t> mstamp;  // node -> local id valid
   std::vector<int> local;
   std::vector<std::int8_t> lmin, lmax;  // via computation
@@ -162,12 +163,16 @@ struct Scratch {
     }
     if (estamp.size() < edges) {
       estamp.assign(edges, 0);
+      near.assign(edges, 0);
       es = 0xffffffffu;  // next_net(): 1
     }
   }
   void next_net() {
     es += 2;  // odd, so es + 1 never wraps
-    if (es == 1) std::fill(estamp.begin(), estamp.end(), 0);
+    if (es == 1) {
+      std::fill(estamp.begin(), estamp.end(), 0);
+      std::fill(near.begin(), near.end(), 0);
+    }
     next_marks();
   }
   void next_marks() {
@@ -288,6 +293,22 @@ class Stacks {
 // State
 // ============================================================================
 
+/// Dense spots (find_dense_spots()) while rip-up and reroute works. Nets that
+/// must leave one have no better way out once its border has no free track.
+struct Crowds {
+  static constexpr std::uint32_t kNone = 0xffffffffu;
+  static constexpr float kMaxShare = 8.0f;  // more only makes the searches wider
+  std::vector<DenseSpot> spots;            // largest excess first; those with an edge in of_edge
+  std::size_t windows = 0;                 // all, as DenseSpots::spots
+  std::vector<std::uint8_t> settled;       // per spot: no free track left on its border
+  std::vector<std::uint32_t> begin, in;    // spots of each GCell (CSR)
+  std::vector<std::array<std::uint32_t, 2>> of_edge;  // the largest spot an edge leaves, at its lower and upper end
+  std::vector<float> share;                // per edge: the excess of its spot, spread evenly over the border, 1 to kMaxShare
+  double overflow = 0.0;                   // that remains in any case
+  bool any() const { return !spots.empty(); }
+  void clear() { *this = {}; }
+};
+
 struct GlobalRouter::State {
   struct Listener final : DesignListener {
     State* s = nullptr;
@@ -331,6 +352,7 @@ struct GlobalRouter::State {
   Stacks stacks;
   std::uint64_t macro_key = 0, obs_key = 0;
   float penalty = 4.0f;  // where the last full route's negotiation ended
+  Crowds crowds;
   std::vector<std::uint8_t> oflag;  // scratch: overflowed edge in the current window
   std::vector<std::uint8_t> mask;   // scratch: repair region GCells
   std::vector<float> cost;          // scratch: edge costs during a speculative reroute
@@ -436,6 +458,8 @@ struct Ctx {
   float pen;
   const float* cost = nullptr;  ///< Optional: present_cost() of every edge the search can reach.
   bool plain = false;           ///< Wire length only (plain_cost()), for shorten_stage(); `cost` holds it.
+  bool near = false;            ///< Scratch::near holds edges of dense spots: past full, they all cost the same.
+  const std::vector<float>* share = nullptr;  ///< Tracks of overflow that takes as given (Crowds::share).
 };
 
 /// How full an edge would be, 0 to 1, with `over` tracks more than it has
@@ -467,6 +491,10 @@ inline float plain_cost(const RouteGraph& g, std::uint32_t e, std::int32_t use) 
 inline float edge_cost(const Ctx& c, std::uint32_t e) {
   const std::uint32_t own = c.sc.estamp[e] - c.sc.es;
   if (own == 0) return 0.0f;                                             // already part of this net
+  if (c.near && c.sc.near[e] - c.sc.es < 2) {
+    const float over = static_cast<float>(c.g.use(e) - (own == 1) + 1) - c.g.cap(e);
+    return 1.0f + c.g.full_cost() * fullness(over) + (over > 0.0f ? c.pen * (*c.share)[e] : 0.0f);
+  }
   if (own == 1 && c.plain) return plain_cost(c.g, e, c.g.use(e) - 1);
   if (own == 1) return present_cost(c.g, c.pen, e, c.g.use(e) - 1);      // still counted, but being ripped up
   return c.cost ? c.cost[e] : present_cost(c.g, c.pen, e, c.g.use(e));
@@ -2067,6 +2095,11 @@ void GlobalRouter::estimate_congestion(const Design& design, CongestionMap& map)
   map.scale_demand(0.5 * (1.0 / bw + 1.0 / bh));
 }
 
+DenseSpots GlobalRouter::dense_spots(const Design& design, int max_size) const {
+  const BinGrid grid = gcell_grid(design);
+  return find_dense_spots(design, RouteGraph(design, grid, usage_options(opts_, grid)), {.max_size = max_size});
+}
+
 // ---------------------------------------------------------------------------
 // Rip-up and reroute
 // ---------------------------------------------------------------------------
@@ -2092,6 +2125,139 @@ struct NegotiateStats {
   std::size_t ripped = 0;
   bool cancelled = false;
 };
+
+/// The dense spots for the routes and capacities as they are now.
+void find_crowds(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o) {
+  Crowds& c = s.crowds;
+  c.clear();
+  if (o.dense_spot_size <= 0) return;
+  const RouteGraph& g = s.g;
+  DenseSpots f = find_dense_spots(
+      g, std::min(s.edges.size(), d.num_nets()),
+      [&](Id n, std::vector<int>& out) {
+        if (d.net(n).removed) return out.clear();
+        pin_nodes(s, d, n, out);
+      },
+      {.max_size = o.dense_spot_size, .routed = true});
+  if (f.spots.empty()) return;
+  c.spots = std::move(f.spots);
+  c.overflow = f.overflow;
+  c.windows = c.spots.size();
+  c.begin.assign(g.num_nodes() + 1, 0);
+  c.of_edge.assign(g.num_edges(), {Crowds::kNone, Crowds::kNone});
+  c.share.assign(g.num_edges(), 0.0f);
+  // Most spots lie among larger ones and are the largest at no edge: dropped.
+  const std::size_t all = c.spots.size();
+  std::vector<std::uint32_t> kept(all, Crowds::kNone);
+  for (std::uint32_t i = 0; i < all; ++i) {
+    const DenseSpot& w = c.spots[i];
+    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t e, int inner) {
+      auto& of = c.of_edge[e][g.ends(e).first == inner ? 0 : 1];
+      if (of == Crowds::kNone) {
+        of = i;
+        kept[i] = 0;
+      }
+      c.share[e] = std::max(c.share[e], std::clamp(static_cast<float>(w.excess() / (4 * w.size)), 1.0f, Crowds::kMaxShare));
+    });
+  }
+  std::uint32_t m = 0;
+  for (std::uint32_t i = 0; i < all; ++i)
+    if (kept[i] == 0) {
+      c.spots[m] = c.spots[i];
+      kept[i] = m++;
+    }
+  c.spots.resize(m);
+  for (auto& of : c.of_edge)
+    for (std::uint32_t& k : of)
+      if (k != Crowds::kNone) k = kept[k];
+  c.settled.assign(m, 0);
+  const auto each_node = [&](const DenseSpot& w, auto&& fn) {
+    for (int y = w.y; y < w.y + w.size; ++y)
+      for (int x = w.x; x < w.x + w.size; ++x) fn(static_cast<std::size_t>(g.node(x, y)));
+  };
+  for (const DenseSpot& w : c.spots) each_node(w, [&](std::size_t n) { ++c.begin[n + 1]; });
+  for (std::size_t n = 0; n < g.num_nodes(); ++n) c.begin[n + 1] += c.begin[n];
+  c.in.resize(c.begin.back());
+  std::vector<std::uint32_t> pos(c.begin.begin(), c.begin.end() - 1);
+  for (std::uint32_t i = 0; i < m; ++i) each_node(c.spots[i], [&](std::size_t n) { c.in[pos[n]++] = i; });
+}
+
+/// Which spots have no free track on their border now.
+void settle_crowds(GlobalRouter::State& s) {
+  Crowds& c = s.crowds;
+  const RouteGraph& g = s.g;
+  par::parallel_for(0, c.spots.size(), 256, [&](std::size_t lo, std::size_t hi) {
+    for (std::size_t i = lo; i < hi; ++i) {
+      const DenseSpot& w = c.spots[i];
+      double cap = 0.0, free = 0.0;
+      for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t e, int) {
+        cap += g.cap(e);
+        free += std::max(0.0f, g.cap(e) - static_cast<float>(g.use(e)));
+      });
+      c.settled[i] = w.nets > cap && free <= 1.0;
+    }
+  });
+}
+
+/// Calls f(edge, done) for the border edges of the dense spots that a net with
+/// these pin GCells must leave. done: the spot is settled, and the net's route
+/// `E` (sorted) crosses its border no more than the once it has to.
+template <class F>
+void for_each_near(const RouteGraph& g, const Crowds& c, std::span<const int> pins, std::span<const std::uint32_t> E, F&& f) {
+  if (pins.size() < 2) return;
+  thread_local std::vector<std::uint32_t> ws;
+  ws.clear();
+  for (int p : pins) ws.insert(ws.end(), c.in.begin() + c.begin[static_cast<std::size_t>(p)], c.in.begin() + c.begin[static_cast<std::size_t>(p) + 1]);
+  std::sort(ws.begin(), ws.end());
+  for (std::size_t i = 0, j; i < ws.size(); i = j) {
+    for (j = i + 1; j < ws.size() && ws[j] == ws[i];) ++j;
+    if (j - i == pins.size()) continue;  // all pins inside
+    const std::uint32_t k = ws[i];
+    const DenseSpot& w = c.spots[k];
+    int crossings = 0;
+    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t e, int) { crossings += std::binary_search(E.begin(), E.end(), e); });
+    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t e, int inner) {
+      if (c.of_edge[e][g.ends(e).first == inner ? 0 : 1] == k) f(e, c.settled[k] && crossings <= 1);
+    });
+  }
+}
+
+/// Marks them in sc.near (after sc.next_net()): es if done, else es + 1.
+/// False if there are none.
+bool mark_near(const RouteGraph& g, Scratch& sc, const Crowds& c, std::span<const int> pins, std::span<const std::uint32_t> E) {
+  bool any = false;
+  for_each_near(g, c, pins, E, [&](std::uint32_t e, bool done) {
+    any = true;
+    if (done) sc.near[e] = sc.es;
+    else if (sc.near[e] != sc.es) sc.near[e] = sc.es + 1;
+  });
+  return any;
+}
+
+/// Does edge e of a net's route `E` (sorted) only do what it must: leave a
+/// settled spot with a pin of the net inside, once?
+bool must_cross(const RouteGraph& g, const Crowds& c, std::span<const int> pins, std::span<const std::uint32_t> E, std::uint32_t e) {
+  for (std::uint32_t k : c.of_edge[e]) {
+    if (k == Crowds::kNone || !c.settled[k]) continue;
+    const DenseSpot& w = c.spots[k];
+    const auto in = std::count_if(pins.begin(), pins.end(), [&](int p) {
+      const int x = g.node_x(p) - w.x, y = g.node_y(p) - w.y;
+      return x >= 0 && x < w.size && y >= 0 && y < w.size;
+    });
+    if (in == 0 || in == static_cast<std::ptrdiff_t>(pins.size())) continue;
+    int crossings = 0;
+    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t q, int) { crossings += std::binary_search(E.begin(), E.end(), q); });
+    if (crossings <= 1) return true;
+  }
+  return false;
+}
+
+/// Is an edge on the border of a settled spot?
+bool settled_edge(const Crowds& c, std::uint32_t e) {
+  for (std::uint32_t k : c.of_edge[e])
+    if (k != Crowds::kNone && c.settled[k]) return true;
+  return false;
+}
 
 /// Overflow in a region; marks overflowed edges in s.oflag (and returns the
 /// marked list) and, with hist_inc > 0, raises their history. With `base`,
@@ -2157,6 +2323,7 @@ struct SpecNet {
   enum { Failed, Resolved, Routed } state = Failed;
   GBox box;
   std::vector<std::uint32_t> added, old;
+  std::vector<std::uint32_t> near;     // of both: on the border of a dense spot the net must leave
   std::vector<std::uint8_t> layers;    // of `added`, if they could be chosen with the route
   std::vector<std::uint32_t> through;  // the net's stacks with them
 };
@@ -2224,11 +2391,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   auto bad = [&](std::uint32_t e) {
     return g.overflow(e) > (repair && repair->base ? (*repair->base)[e] : 0.0f);
   };
-  auto overflowed = [&](std::span<const std::uint32_t> es) {
-    for (std::uint32_t e : es)
-      if (bad(e)) return true;
-    return false;
-  };
+  const bool crowds = repair && s.crowds.any();
   // Change of the total overflow if w.added replaces w.old (both sorted).
   auto added_overflow = [&](const SpecNet& w) {
     auto over = [&](std::uint32_t e, std::int32_t u) {
@@ -2305,23 +2468,26 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       w.old.clear();
       const int margin = repair ? repair->margin[w.k] : -1;
       GBox box;
+      pin_nodes(s, d, net, pins);
+      Scratch& sc = scratch(g);
+      sc.next_net();
+      const bool near = crowds && mark_near(g, sc, s.crowds, pins, E);
+      const auto must_fix = [&](std::uint32_t e) { return bad(e) && !(near && sc.near[e] == sc.es); };
+      w.near.clear();
       if (margin >= 0) {
-        pin_nodes(s, d, net, pins);
         pick_connections(
-            g, scratch(g), pins, E, bad, [&](std::uint32_t e) { return s.edge_in(e, repair->fence); }, w.old, kept, box);
+            g, sc, pins, E, must_fix, [&](std::uint32_t e) { return s.edge_in(e, repair->fence); }, w.old, kept, box);
       } else {
         for (std::uint32_t e : E) (s.edge_in(e, F) ? w.old : kept).push_back(e);
       }
-      if (only_overflowed && !overflowed(w.old)) {
+      if (only_overflowed && std::none_of(w.old.begin(), w.old.end(), must_fix)) {
         w.state = SpecNet::Resolved;
         return;
       }
-      pin_nodes(s, d, net, pins);
       w.valid = !only_overflowed && s.key[static_cast<std::size_t>(net)] == pin_key(pins);
-      Scratch& sc = scratch(g);
-      sc.next_net();
+      sc.next_marks();
       for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
-      const Ctx c{g, sc, o, pen, cost};
+      const Ctx c{g, sc, o, pen, cost, false, near, &s.crowds.share};
       bool ok = false;
       if (margin >= 0) {
         const GBox around = box.expanded(margin, g.nx(), g.ny()).intersect(repair->fence.b);
@@ -2331,6 +2497,12 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       }
       w.state = ok ? SpecNet::Routed : SpecNet::Failed;
       if (w.state == SpecNet::Failed) return;
+      if (near) {
+        for (const auto& es : {std::cref(w.old), std::cref(w.added)})
+          for (std::uint32_t e : es.get())
+            if (sc.near[e] == sc.es) w.near.push_back(e);
+        std::sort(w.near.begin(), w.near.end());
+      }
       w.box = {};
       for (int p : pins) w.box.add(g.node_x(p), g.node_y(p));
       auto cover = [&](std::uint32_t e) {
@@ -2348,7 +2520,10 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
     for (std::size_t i = 0; i < m; ++i) {
       SpecNet& w = work[i];
       const Id net = nets[w.k];
-      if (w.state == SpecNet::Routed && only_overflowed && !overflowed(w.old)) w.state = SpecNet::Resolved;
+      const auto near = [&](std::uint32_t e) { return !w.near.empty() && std::binary_search(w.near.begin(), w.near.end(), e); };
+      if (w.state == SpecNet::Routed && only_overflowed &&
+          std::none_of(w.old.begin(), w.old.end(), [&](std::uint32_t e) { return bad(e) && !near(e); }))
+        w.state = SpecNet::Resolved;
       if (w.state == SpecNet::Resolved) {
         ++st.resolved;
         continue;
@@ -2365,7 +2540,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         for (std::uint32_t e : w.added) {
           while (q < w.old.size() && w.old[q] < e) ++q;
           if (q < w.old.size() && w.old[q] == e) continue;
-          if (s.grown[e] > 0 && static_cast<float>(use[e]) + 1.0f - g.cap(e) > 1e-4f) {
+          if (s.grown[e] > 0 && static_cast<float>(use[e]) + 1.0f - g.cap(e) > 1e-4f && !near(e)) {
             conflict = true;
             break;
           }
@@ -2482,6 +2657,16 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     return true;
   };
   s.undo_on = keep_best;
+  // Overflow at pins that no route avoids is no reason to reroute.
+  find_crowds(s, d, o);
+  struct Clear {
+    Crowds& c;
+    ~Clear() { c.clear(); }
+  } clear{s.crowds};
+  const bool crowds = s.crowds.any();
+  const double least_possible = crowds && !sc.base && !sc.la && !sc.window.mask && sc.window.b.area() == s.full().area() ? s.crowds.overflow : 0.0;
+  if (crowds)
+    HLOG_DEBUG_ID(log_rrr, "GRT-0014", "{} dense spots: overflow of at least {:.4g} stays whatever the routes are", s.crowds.windows, s.crowds.overflow);
   for (int it = 0; it < sc.iterations; ++it) {
     if (ctl && ctl->cancelled()) {
       st.cancelled = true;
@@ -2489,8 +2674,13 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     }
     const auto t0 = Clock::now();
     if (keep_best) check_best(it == 0);
-    const double of = scan_overflow(s, sc.window, o.history_increment, &marked, sc.base);
-    if (of <= 0.0) break;
+    if (crowds) settle_crowds(s);
+    const double all_of = scan_overflow(s, sc.window, o.history_increment, &marked, sc.base);
+    const double of = std::max(0.0, all_of - least_possible);
+    if (of <= 0.0) {
+      for (std::uint32_t e : marked) s.oflag[e] = 0;
+      break;
+    }
     best.push_back(best.empty() ? of : std::min(best.back(), of));
     if (patience > 0 && best.size() > patience &&
         best.back() > best[best.size() - 1 - patience] * (1.0 - o.stall_min_gain)) {
@@ -2535,23 +2725,37 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       return at(x1, y1) - at(x0, y1) - at(x1, y0) + at(x0, y0) > 0;
     };
     // Where much overflows, most tries are in vain.
-    const bool crowded = static_cast<double>(marked.size()) > o.crowded_share * static_cast<double>(s.g.num_edges());
+    std::size_t open = marked.size();
+    if (crowds) open -= static_cast<std::size_t>(std::count_if(marked.begin(), marked.end(), [&](std::uint32_t e) { return settled_edge(s.crowds, e); }));
+    const bool crowded = static_cast<double>(open) > o.crowded_share * static_cast<double>(s.g.num_edges());
     const int spacing = crowded ? o.crowded_retry_spacing : o.retry_spacing;
     std::vector<std::vector<Cand>> parts(par::block_count(nn, 4096));
     const std::size_t bs = parts.empty() ? 0 : (nn + parts.size() - 1) / parts.size();
+    std::atomic<bool> waiting = false;
     par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
+      std::vector<int> pins;
       for (std::size_t n = b * bs; n < std::min(nn, (b + 1) * bs); ++n) {
         if (s.edges[n].empty() || !any_marked(s.box[n])) continue;
+        bool have_pins = false;
+        const auto left_alone = [&](std::uint32_t e) {
+          if (!crowds || !settled_edge(s.crowds, e)) return false;
+          if (!have_pins) pin_nodes(s, d, static_cast<Id>(n), pins);
+          have_pins = true;
+          return must_cross(s.g, s.crowds, pins, s.edges[n], e);
+        };
         GBox ob;
         for (std::uint32_t e : s.edges[n])
-          if (s.oflag[e]) {
+          if (s.oflag[e] && !left_alone(e)) {
             const auto [x, y] = s.g.ends(e);
             ob.add(s.g.node_x(x), s.g.node_y(x));
             ob.add(s.g.node_x(y), s.g.node_y(y));
             if (!o.local_rrr) break;
           }
         if (ob.empty()) continue;
-        if (it < next[n]) continue;
+        if (it < next[n]) {
+          waiting = true;
+          continue;
+        }
         const int t = tries[n];
         tries[n] = static_cast<std::uint16_t>(std::min(t + 1, 0xffff));
         next[n] = it + 1 + (spacing > 0 ? (t + 1) / spacing : 0);
@@ -2562,6 +2766,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       }
     });
     for (std::uint32_t e : marked) s.oflag[e] = 0;
+    if (!waiting && std::all_of(parts.begin(), parts.end(), [](const auto& p) { return p.empty(); })) break;  // only at pins
     std::vector<Cand> cs;
     for (auto& p : parts) cs.insert(cs.end(), p.begin(), p.end());
     std::stable_sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) { return a.w.area() > b.w.area(); });
@@ -2584,10 +2789,10 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     HLOG_DEBUG_ID(log_rrr, "GRT-0010",
                   "rrr iteration {}: overflow {:.4g} on {} edges, {} nets in {} chunks ({} kept, {} already resolved, {} "
                   "retries), penalty {:.3g}, {:.3f} s ({:.3f} s committing)",
-                  it + 1, of, marked.size(), cand.size(), sp.chunks, sp.skipped, sp.resolved, sp.conflicts, pen,
+                  it + 1, all_of, marked.size(), cand.size(), sp.chunks, sp.skipped, sp.resolved, sp.conflicts, pen,
                   since(t0), sp.commit_s);
     if (ctl) ctl->stage_progress(prog_lo + (prog_hi - prog_lo) * (it + 1) / std::max(1, sc.iterations),
-                                 std::format("rip-up and reroute {}: overflow {:.4g}", it + 1, of));
+                                 std::format("rip-up and reroute {}: overflow {:.4g}", it + 1, all_of));
     if (!done) {
       st.cancelled = true;
       break;
@@ -3060,6 +3265,25 @@ bool final_layers(GlobalRouter::State& s, const Design& d, const GlobalRouterOpt
   return cancelled;
 }
 
+/// The part of the overflow that no route avoids, for the result and the log.
+void report_crowds(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, GlobalRouteResult& res) {
+  if (o.dense_spot_size <= 0 || res.total_overflow <= 0.0) return;
+  find_crowds(s, d, o);
+  if (s.crowds.any()) {
+    res.pin_overflow = s.crowds.overflow;
+    res.dense_spots = s.crowds.windows;
+    const DenseSpot& w = s.crowds.spots.front();
+    const double um = d.dbu_per_micron() > 0 ? d.dbu_per_micron() : 1.0;
+    HLOG_INFO_ID(log_grt, "GRT-0006",
+                 "pin density: at least {:.4g} of the overflow stays whatever the routes are, only moving cells helps; "
+                 "worst at ({:.6g}, {:.6g}) - ({:.6g}, {:.6g}){}: {} nets must leave {}x{} GCells with {:.4g} tracks around them",
+                 res.pin_overflow, static_cast<double>(w.area.xlo) / um, static_cast<double>(w.area.ylo) / um,
+                 static_cast<double>(w.area.xhi) / um, static_cast<double>(w.area.yhi) / um, d.dbu_per_micron() > 0 ? " um" : "", w.nets,
+                 w.size, w.size, w.tracks);
+  }
+  s.crowds.clear();
+}
+
 void set_totals(GlobalRouteResult& res, const GlobalRouteResult& t) {
   res.total_overflow = t.total_overflow;
   res.max_utilization = t.max_utilization;
@@ -3124,6 +3348,7 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   measure_all(s, design);
   clock.stage("final evaluation");
   set_totals(res, stats());
+  if (!res.cancelled) report_crowds(s, design, opts_, res);
   res.stages = clock.finish();
   HLOG_INFO_ID(log_grt, "GRT-0003",
                "global route: {} nets on {}x{} GCells, wirelength {:.6g}, vias {}, overflow {:.4g} on {} edges "
@@ -3256,6 +3481,7 @@ GlobalRouteResult GlobalRouter::run_stage(const Design& design, RouteStage stage
   measure_all(s, design);
   clock.stage("final evaluation");
   set_totals(res, stats());
+  if (!res.cancelled) report_crowds(s, design, opts_, res);
   res.stages = clock.finish();
   HLOG_INFO_ID(log_grt, "GRT-0005", "{}: {} nets, wirelength {:.6g}, overflow {:.4g} on {} edges, {} rrr iterations, {:.3f} s{}",
                route_stage_name(stage), res.nets_routed, res.wirelength, res.total_overflow, res.overflow_edges, res.iterations,
@@ -3930,6 +4156,7 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
   o.priv("retry_spacing", &R::retry_spacing, "A net rerouted this many times waits one more iteration before the next; 0 = never", at_least(0));
   o.priv("crowded_rrr_margin", &R::crowded_rrr_margin, "rrr_margin while more than crowded_share of all GCell edges overflow", at_least(0));
   o.priv("crowded_retry_spacing", &R::crowded_retry_spacing, "retry_spacing while more than crowded_share of all GCell edges overflow", at_least(0));
+  o.priv("dense_spot_size", &R::dense_spot_size, "Largest window, in GCells a side, tested for more nets that must leave it than tracks; their pins' overflow is not rerouted. 0 = off", at_least(0));
   o.priv("crowded_share", &R::crowded_share, "Share of overflowed GCell edges above which crowded_retry_spacing applies", at_least(0));
   o.priv("full_cost", &R::full_cost, "Cost of a full edge above an empty one, rising smoothly before", at_least(0));
   o.priv("history_increment", &R::history_increment, "History cost per iteration in which an edge overflows", at_least(0));

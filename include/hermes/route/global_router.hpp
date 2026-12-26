@@ -81,6 +81,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/par/stage_clock.hpp"
 #include "hermes/place/congestion.hpp"
+#include "hermes/route/pin_density.hpp"
 #include "hermes/route/route_graph.hpp"
 #include "hermes/route/route_shapes.hpp"
 #include "hermes/route/route_usage.hpp"
@@ -147,6 +148,10 @@ struct GlobalRouterOptions {
   int crowded_rrr_margin = 4;
   int crowded_retry_spacing = 3;
   double crowded_share = 0.02;
+  /// In windows of up to this many GCells a side with more nets to leave than
+  /// tracks (find_dense_spots()), the overflow on the border is no reason to
+  /// reroute a net with a pin inside, once no track there is free. 0: off.
+  int dense_spot_size = 4;
   double full_cost = 4.0;           ///< Cost of a full edge above that of an empty one (1), rising smoothly before.
   double history_increment = 5.0;   ///< Added per iteration in which an edge overflows.
   double overflow_penalty = 4.0;    ///< Initial penalty per overflowed track.
@@ -194,6 +199,10 @@ struct GlobalRouteResult {
   double local_wirelength = 0.0;    ///< Their wire, DBU (included in wirelength).
   std::uint64_t local_vias = 0;     ///< Their vias (included in vias).
   std::size_t overflow_edges = 0;
+  /// Part of total_overflow that every routing has at least, because more nets
+  /// must leave some spots than there are tracks (find_dense_spots()).
+  double pin_overflow = 0.0;
+  std::size_t dense_spots = 0;      ///< Such windows; they overlap.
   std::uint64_t vias = 0;
   double layer_overflow = 0.0;      ///< 3-D (per layer) edge overflow after layer assignment.
   int iterations = 0;               ///< Rip-up and reroute iterations run.
@@ -274,6 +283,10 @@ class GlobalRouter {
   /// Fast routability estimate used inside placement (RUDY, converted to
   /// tracks when the map is in tracks).
   void estimate_congestion(const Design& design, CongestionMap& map) const;
+  /// Spots where more nets must leave than there are tracks, with the cells
+  /// where they are now, on the router's GCells and empty layers. Needs no
+  /// routes and does not look at them. See pin_density.hpp.
+  DenseSpots dense_spots(const Design& design, int max_size = 4) const;
 
   // --- Full route -------------------------------------------------------------
   /// Routes every net from scratch (clears all state and history).

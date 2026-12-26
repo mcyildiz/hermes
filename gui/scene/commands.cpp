@@ -243,6 +243,13 @@ std::string placement_text(const PlacementResult& r, bool legalized, double dbu_
                      legalized ? std::format(", legalized in {:.0f} ms", r.legalize_ms) : ", not legalized");
 }
 
+/// The overflow, and how much of it no route avoids.
+std::string overflow_text(const GlobalRouteResult& g) {
+  std::string t = std::format("overflow {:.4g} on {} edges", g.total_overflow, g.overflow_edges);
+  if (g.pin_overflow > 0) t += std::format(" (at least {:.4g} from pin density: only moving cells helps)", g.pin_overflow);
+  return t;
+}
+
 std::string route_text(const RouteStepResult& r, double dbu_per_um) {
   const GlobalRouteResult& g = r.stats;
   if (r.stage) {
@@ -253,8 +260,8 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
                          name, g.nets_routed, um_text(g.wirelength, dbu_per_um), um_text(g.spanning_length, dbu_per_um),
                          g.spanning_length > 0 ? 100.0 * (g.wirelength / g.spanning_length - 1.0) : 0.0, g.steiner_points,
                          g.steiner_moved, g.steiner_dropped, r.seconds);
-    std::string t = std::format("{}: WL {}, overflow {:.4g} on {} edges, max util {:.2f}", name, um_text(g.wirelength, dbu_per_um),
-                                g.total_overflow, g.overflow_edges, g.max_utilization);
+    std::string t = std::format("{}: WL {}, {}, max util {:.2f}", name, um_text(g.wirelength, dbu_per_um),
+                                overflow_text(g), g.max_utilization);
     if (*r.stage == RouteStage::Pattern)
       t += g.steiner_points > 0 ? std::format(", on Steiner trees ({} points, {} moved off full or blocked GCells, {} dropped)",
                                               g.steiner_points, g.steiner_moved, g.steiner_dropped)
@@ -266,9 +273,9 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
   std::string head = r.incremental ? std::format("global route (incremental, {} nets rerouted, {} repaired)",
                                                  r.reroute.nets_rerouted, r.reroute.nets_repaired)
                                    : std::format("global route ({} nets, {} RRR iterations)", g.nets_routed, g.iterations);
-  return std::format("{}{}: WL {}, overflow {:.4g} on {} edges, max util {:.2f}, {} vias, {:.3f} s", head,
-                     g.cancelled ? " (cancelled)" : "", um_text(g.wirelength, dbu_per_um), g.total_overflow,
-                     g.overflow_edges, g.max_utilization, g.vias, r.seconds);
+  return std::format("{}{}: WL {}, {}, max util {:.2f}, {} vias, {:.3f} s", head,
+                     g.cancelled ? " (cancelled)" : "", um_text(g.wirelength, dbu_per_um), overflow_text(g),
+                     g.max_utilization, g.vias, r.seconds);
 }
 
 std::string timing_text(const TimingStepResult& t) {

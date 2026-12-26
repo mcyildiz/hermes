@@ -247,6 +247,20 @@ void parse_layer_reserved_blob(const std::uint8_t* p, std::size_t n, std::vector
   }
 }
 
+// Per layer: RoutingLayer::right_way_only.
+std::vector<std::uint8_t> layer_right_way_blob(std::span<const RoutingLayer> layers) {
+  BlobWriter w;
+  w.put<std::uint64_t>(layers.size());
+  for (const RoutingLayer& l : layers) w.put(static_cast<std::uint8_t>(l.right_way_only));
+  return std::move(w.b);
+}
+
+void parse_layer_right_way_blob(const std::uint8_t* p, std::size_t n, std::vector<RoutingLayer>& layers) {
+  BlobReader r{p, n};
+  if (r.get<std::uint64_t>() != layers.size()) throw ParseError("design file: bad route.layer_right_way section");
+  for (RoutingLayer& l : layers) l.right_way_only = r.get<std::uint8_t>() != 0;
+}
+
 // Tracks: count, then per grid: layer, direction, start, step, count.
 std::vector<std::uint8_t> tracks_blob(std::span<const TrackGrid> tracks) {
   BlobWriter w;
@@ -650,6 +664,8 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
     s.push_back(out_blob("route.layer_rules", layer_rules_blob(d.routing_layers())));
     if (std::any_of(d.routing_layers().begin(), d.routing_layers().end(), [](const RoutingLayer& l) { return !l.reserved.empty(); }))
       s.push_back(out_blob("route.layer_reserved", layer_reserved_blob(d.routing_layers())));
+    if (std::any_of(d.routing_layers().begin(), d.routing_layers().end(), [](const RoutingLayer& l) { return l.right_way_only; }))
+      s.push_back(out_blob("route.layer_right_way", layer_right_way_blob(d.routing_layers())));
   }
   if (!d.tracks().empty()) s.push_back(out_blob("route.tracks", tracks_blob(d.tracks())));
   if (!d.soft_blockages().empty()) {
@@ -1310,6 +1326,10 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
       if (layout.count("route.layer_reserved")) {
         const auto b2 = read_whole("route.layer_reserved");
         parse_layer_reserved_blob(b2.data(), b2.size(), layers);
+      }
+      if (layout.count("route.layer_right_way")) {
+        const auto b2 = read_whole("route.layer_right_way");
+        parse_layer_right_way_blob(b2.data(), b2.size(), layers);
       }
       d.set_routing_layers(std::move(layers));
     }

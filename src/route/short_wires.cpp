@@ -43,6 +43,8 @@ ShortWires::ShortWires(const Design& d, const LayerStack& stack, const TrackMap&
   }
   up_ = tracks;
   tracks_.assign(static_cast<std::size_t>(std::min(tracks.hl, tracks.vl)), tracks);
+  for (int l = 0; l < bottom() && l < 32; ++l)
+    if (tracks.rule[static_cast<std::size_t>(l)].right_way_only) (tracks.rule[static_cast<std::size_t>(l)].horizontal ? only_h_ : only_v_) |= 1u << l;
   for (int l = 0; l < bottom(); ++l) {
     TrackMap& t = tracks_[static_cast<std::size_t>(l)];
     t.hl = t.vl = t.jog = l;

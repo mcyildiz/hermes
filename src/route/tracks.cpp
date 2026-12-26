@@ -88,6 +88,8 @@ TrackMap::TrackMap(const Design& d, const LayerStack& stack, std::span<const int
   for (int l = 0; l < stack.num_layers(); ++l) {
     const LayerInfo& li = stack.layers[static_cast<std::size_t>(l)];
     width.push_back(li.width);
+    // A contest's .route file counts tracks on every layer: none there, no wires.
+    rule.push_back({li.dir == LayerDir::Horizontal, li.right_way_only, !li.reserved && (li.routable || stack.source != "route file")});
     if (l <= std::max(jog, std::min(hl, vl))) {
       cross_.push_back({vl, hl});
       continue;

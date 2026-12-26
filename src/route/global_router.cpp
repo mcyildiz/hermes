@@ -2867,6 +2867,24 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   if (!reserved.empty()) HLOG_INFO(log_grt, "reserved, no wires there: {}", reserved);
   if (!no_tracks.empty())
     HLOG_WARN(log_grt, "the DEF has no tracks on {}: routed with tracks from the LEF pitch; gr.user.top_routing_layer keeps wires off", no_tracks);
+  if (std::any_of(s.tracks.rule.begin(), s.tracks.rule.end(), [](const TrackMap::Rule& r) { return r.right_way_only; })) {
+    const PinShapes* shapes = s.g.stack().source == "lef" ? design.pin_shapes().get() : nullptr;
+    std::atomic<std::size_t> lost{0};
+    par::parallel_for(0, design.num_nets(), 1024, [&](std::size_t lo, std::size_t hi) {
+      std::size_t k = 0;
+      for (std::size_t n = lo; n < hi; ++n) {
+        if (!net_live(design, static_cast<Id>(n)) || design.net_pins(static_cast<Id>(n)).size() < 2) continue;
+        for (Id p : design.net_pins(static_cast<Id>(n))) {
+          const std::int32_t q = shapes ? design.pin(p).shape : -1;
+          const PinSpot at = q < 0 ? PinSpot{pin_location(design, p)} : pin_spot(s.tracks, pin_location(design, p), shapes->of(q));
+          k += pin_reach(s.tracks, at.at, at.layer) == PinReach::None;
+        }
+      }
+      lost += k;
+    });
+    if (lost > 0)
+      HLOG_WARN_ID(log_grt, "GRT-0031", "{} pin(s) are on no track, and the LEF forbids the short wire against the layer's direction that would reach them; it is drawn anyway", lost.load());
+  }
   s.penalty = static_cast<float>(o.overflow_penalty);
   HLOG_DEBUG_ID(log_grt, "GRT-0001", "graph: {}x{} GCells ({}x{} DBU), {} layers ({}), {} edges, {:.3f} s",
                 s.g.nx(), s.g.ny(), grid.bin_width(), grid.bin_height(), s.g.num_layers(), s.g.stack().source,

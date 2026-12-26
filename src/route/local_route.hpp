@@ -4,14 +4,17 @@
 //
 // Every wire lies on a track of its layer and runs in the layer's direction.
 // Wires of different nets may lie on each other: that is for the detailed
-// router. The only exception is a pin that is on no track: a piece of at most
-// about half a pitch joins it to the nearest one, on TrackMap::jog (the bottom
-// routing layer), never higher. From there vias go up to the net's wire.
+// router. The only exception is a pin that is on no track of the layer it
+// joins: a piece of at most about half a pitch leads to the nearest one. It
+// runs in the direction of its layer if any layer allows that
+// (TrackMap::right_way_layer(): the pin's own, or one with a track through the
+// pin). Only else it runs against it, on TrackMap::jog (the bottom routing
+// layer) or below, never higher, and not where the LEF forbids that
+// (TrackMap::wrong_way_layer()). From there vias go up to the net's wire.
 //
 // Pins on higher layers are joined on their own layer: by a wire on it, along
 // the track through the pin, or by a via to a wire of the next layer whose
-// track crosses the pin. Only one that no track crosses needs vias down to
-// TrackMap::jog and the short piece there.
+// track crosses the pin.
 //
 // route_local(): nets whose pins all lie in one GCell. The GCell graph has no
 // edge for them: a Steiner tree whose L shapes are chosen together to share

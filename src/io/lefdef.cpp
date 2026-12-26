@@ -613,6 +613,8 @@ class LefParser {
           if (name == "LEF58_TYPE")
             if (const auto w = property_words(value); w.size() > 1 && w[0] == "TYPE") l.special = std::string(w[1]);
           if (name == "LEF58_BACKSIDE") l.special = "BACKSIDE";
+          // A piece against the direction would make a bend with the wire it joins.
+          if (name == "LEF58_RIGHTWAYONGRIDONLY" || name == "LEF58_RECTONLY") l.right_way_only = true;
         }
       } else if (t == "SPACINGTABLE") {
         parse_spacing_table(table, l);
@@ -2591,7 +2593,7 @@ class DefParser {
         layers.push_back({l.name, l.horizontal ? LayerDir::Horizontal : LayerDir::Vertical, dbu(l.pitch),
                           dbu(l.width), dbu(l.spacing), l.offset < 0 ? Dbu{-1} : dbu(l.offset), l.res_sq,
                           l.cap_area, l.cap_edge, dbu(l.eol_spacing), l.min_area * dbu_ * dbu_,
-                          l.special.empty() ? std::string() : "LEF type " + l.special});
+                          l.special.empty() ? std::string() : "LEF type " + l.special, l.right_way_only});
       }
       std::size_t partial = 0;
       for (RoutingLayer& l : layers) {

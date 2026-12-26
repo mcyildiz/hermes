@@ -1261,24 +1261,27 @@ PinSpot spot_of(const Design& d, const TrackMap& t, Id p) {
 }
 
 /// Every wire on a track of its layer, in the layer's direction; else a piece
-/// of at most half a pitch from a pin to a track, not above the bottom routing
-/// layer. Counts those.
+/// of at most half a pitch from a pin to a track, below the routing layers or,
+/// for a pin that is reached in no other way, against the direction of the
+/// bottom one. Counts those.
 bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<WireSegment>& w, std::size_t* short_pieces = nullptr) {
   const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
   for (const WireSegment& q : w) {
     const bool h = q.a.y == q.b.y;
     const LayerInfo& l = g.stack().layers[static_cast<std::size_t>(q.layer)];
+    const bool right = (l.dir == LayerDir::Horizontal) == h;
     // Direct ones below the routing layers run both ways.
-    if (q.layer < t.jog && t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) continue;
-    if (q.layer >= t.jog && (l.dir == LayerDir::Horizontal) == h) {
-      if (!t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) return false;
-      continue;
-    }
+    if ((right || q.layer < t.jog) && t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) continue;
+    if (q.layer > t.jog || (q.layer == t.jog && right)) return false;
     const auto pins = d.net_pins(net);
     // Two pins may share a track from both sides.
     const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
-    const bool at_pin = std::any_of(pins.begin(), pins.end(), [&](Id p) { const Point at = spot_of(d, t, p).at; return at == q.a || at == q.b; });
-    if (q.layer > t.jog || !at_pin || static_cast<double>(len) > l.pitch + 2) return false;
+    const auto at_pin = std::count_if(pins.begin(), pins.end(), [&](Id p) {
+      const PinSpot s = spot_of(d, t, p);
+      const bool on = s.at.x >= q.a.x && s.at.x <= q.b.x && s.at.y >= q.a.y && s.at.y <= q.b.y;
+      return on && (q.layer < t.jog || pin_reach(t, s.at, s.layer) == PinReach::WrongWay);
+    });
+    if (static_cast<double>(len) > static_cast<double>(at_pin) * (l.pitch + 2)) return false;
     if (short_pieces) ++*short_pieces;
   }
   return true;
@@ -1772,8 +1775,11 @@ void test_pin_spot() {
   // Narrower than a wire: its middle.
   CHECK(is(spot({1010, 1000}, {{-20, -200, 20, 200, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, false));
   // The higher layer wins, also when only the lower one has a crossing...
-  CHECK(is(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1090, 1090}, 2, PinSpot::Free, true));
-  // ...unless no wire fits on it.
+  CHECK(is(spot({1100, 1000}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1090, 1000}, 2, PinSpot::OneTrack, true));
+  // ...unless a wire against its layer's direction would be needed there...
+  CHECK(is(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1200, 1200}, 0, PinSpot::Crossing, true));
+  CHECK(is(spot({1100, 1100}, {{-50, -50, 50, 50, 2}}), {1090, 1090}, 2, PinSpot::Free, true));
+  // ...or no wire fits on it.
   CHECK(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-20, -20, 20, 20, 2}}).layer == 0);
   // On one layer, the shape with a crossing.
   CHECK(is(spot({1100, 1000}, {{-60, -200, 60, 200, 0}, {100, -100, 500, 100, 0}}), {1400, 1000}, 0, PinSpot::Crossing, true));
@@ -1781,6 +1787,105 @@ void test_pin_spot() {
   CHECK(is(spot({2100, 2100}, {{-500, -500, 500, 500, 4}}), {2000, 2000}, 4, PinSpot::Crossing, true));
   // No shapes: the point itself on the lowest metal.
   CHECK(is(spot({123, 456}, {}), {123, 456}, 0, PinSpot::Free, false));
+}
+
+// Pins off the tracks: no wire against its layer's direction where there is
+// another way, and none on a layer that forbids it.
+void test_right_way_pins() {
+  struct Out {
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    PinSpot spot;
+    PinReach reach = PinReach::Track;
+  };
+  using Box = PinShapes::Box;
+  // M1 runs in direction `m1`, M2 vertically, M3 horizontally, ...; tracks at multiples of 200, wires 80 wide.
+  const auto run = [](LayerDir m1, std::initializer_list<int> only, const std::vector<Box>& boxes, Point at, Point other, const char* direct = "0") {
+    Design d("right");
+    d.set_die({0, 0, 40000, 40000});
+    d.set_row_height(1000);
+    std::vector<RoutingLayer> ls;
+    std::vector<TrackGrid> ts;
+    for (int i = 0; i < 6; ++i) {
+      RoutingLayer m;
+      m.name = "M" + std::to_string(i + 1);
+      m.dir = i == 0 ? m1 : i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+      m.pitch = 200;
+      m.width = 80;
+      m.right_way_only = std::find(only.begin(), only.end(), i) != only.end();
+      ls.push_back(m);
+      for (const LayerDir dir : {LayerDir::Horizontal, LayerDir::Vertical}) ts.push_back({i, dir, 0, 200, 201});
+    }
+    d.set_routing_layers(ls);
+    d.set_tracks(ts);
+    auto shapes = std::make_shared<PinShapes>();
+    shapes->add(boxes);
+    d.set_pin_shapes(shapes);
+    const Id net = d.add_net("n");
+    for (const Point p : {at, other}) {
+      const Id c = d.add_cell(p == at ? "a" : "b", 100, 1000);
+      d.move_cell(c, p);
+      d.set_pin_shape(d.connect(c, net, "A", {0, 0}), 0);
+    }
+    d.flush();
+    Config c;
+    c.edit<GlobalRouterOptions>() = opts(10);
+    c.set("gr.user.direct_pin_connection_length", direct, "test");
+    GlobalRouter r(c.of<GlobalRouterOptions>());
+    r.route(d);
+    Out o;
+    r.net_shapes(d, net, o.w, &o.v);
+    const TrackMap t(d, r.graph()->stack(), r.graph()->h_layers(), r.graph()->v_layers());
+    o.spot = spot_of(d, t, d.net_pins(net)[0]);
+    o.reach = pin_reach(t, o.spot.at, o.spot.layer);
+    CHECK(local_net_ok(d, net, o.w, o.v, &t));
+    return o;
+  };
+  // Wires against the direction of their layer, by layer; M1 runs in direction m1.
+  const auto against = [](const Out& o, LayerDir m1) {
+    std::vector<int> n(6, 0);
+    for (const WireSegment& q : o.w) {
+      const bool h = q.a.y == q.b.y;
+      n[static_cast<std::size_t>(q.layer)] += h != (q.layer == 0 ? m1 == LayerDir::Horizontal : q.layer % 2 == 0);
+    }
+    return n;
+  };
+  const std::vector<int> none(6, 0);
+  const LayerDir H = LayerDir::Horizontal, V = LayerDir::Vertical;
+  for (const Point other : {Point{3090, 2090}, Point{30090, 25090}}) {  // in one GCell, and over several
+    // Of two shapes with one track each, the one on a track of M2.
+    Out o = run(H, {}, {{-60, 60, 60, 160, 0}, {60, -60, 160, 60, 0}}, {1090, 1090}, other);
+    CHECK(o.spot.at == (Point{1200, 1070}) && o.reach == PinReach::Track && against(o, H) == none);
+    // On a track of M3 only.
+    o = run(V, {}, {{-50, -50, 50, 160, 0}}, {1090, 1090}, other);
+    CHECK(o.spot.at.y == 1200 && o.spot.at.x != 1200 && o.reach == PinReach::Track && against(o, V) == none);
+    // On none: a piece on M1, in its direction or not, whatever M2 allows.
+    for (const std::initializer_list<int>& only : {std::initializer_list<int>{}, {1}, {1, 2}}) {
+      o = run(H, only, {{-50, -50, 50, 50, 0}}, {1090, 1090}, other);
+      CHECK(o.reach == PinReach::RightWay && against(o, H) == none);
+      CHECK(std::any_of(o.w.begin(), o.w.end(), [](const WireSegment& q) { return q.layer == 0; }));
+      o = run(V, only, {{-50, -50, 50, 50, 0}}, {1090, 1090}, other);
+      CHECK(o.reach == PinReach::RightWay && against(o, V) == none);
+    }
+    // A pin on M2: against the direction there, if that is allowed, or by no rule.
+    o = run(H, {}, {{-50, -50, 50, 50, 1}}, {1090, 1090}, other);
+    CHECK(o.reach == PinReach::WrongWay && against(o, H)[1] > 0);
+    o = run(H, {1}, {{-50, -50, 50, 50, 1}}, {1090, 1090}, other);
+    CHECK(o.reach == PinReach::None);
+    // Not if it has a lower shape with a way.
+    o = run(H, {}, {{-50, -50, 50, 50, 1}, {-50, -50, 50, 50, 0}}, {1090, 1090}, other);
+    CHECK(o.spot.layer == 0 && o.reach == PinReach::RightWay && against(o, H) == none);
+    // M1 with a rule: only on its tracks.
+    o = run(H, {0, 1}, {{-50, -50, 50, 50, 0}}, {1090, 1090}, other);
+    CHECK(o.reach == PinReach::None);
+  }
+  // Direct connections go both ways, except where the LEF forbids it.
+  Out o = run(H, {}, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1400}, "1x");
+  CHECK(o.v.empty() && against(o, H)[0] > 0);
+  o = run(H, {0}, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1400}, "1x");
+  CHECK(!o.v.empty() && against(o, H) == none);
+  o = run(H, {0}, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1000}, "1x");
+  CHECK(o.v.empty() && o.w.size() == 1 && against(o, H) == none);
 }
 
 // Pins with shapes on several layers: joined on their layer at the chosen
@@ -2362,6 +2467,7 @@ int main(int argc, char** argv) {
       {"short_wires_on_m1", test_short_wires_on_m1},
       {"routing_layer_range", test_routing_layer_range},
       {"pin_spot", test_pin_spot},
+      {"right_way_pins", test_right_way_pins},
       {"pins_on_their_layers", test_pins_on_their_layers},
       {"dense_spots", test_dense_spots},
       {"dense_spots_vias", test_dense_spots_vias},

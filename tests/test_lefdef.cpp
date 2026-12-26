@@ -475,8 +475,10 @@ void test_via_default() {
 
 void test_reserved_layers() {
   LefLibrary lib;
-  std::string lef = "PROPERTYDEFINITIONS\n LAYER LEF58_TYPE STRING ;\n LAYER LEF58_BACKSIDE STRING ;\nEND PROPERTYDEFINITIONS\n";
+  std::string lef = "PROPERTYDEFINITIONS\n LAYER LEF58_TYPE STRING ;\n LAYER LEF58_BACKSIDE STRING ;\n LAYER LEF58_RIGHTWAYONGRIDONLY STRING ;\n LAYER LEF58_RECTONLY STRING ;\nEND PROPERTYDEFINITIONS\n";
   const char* extra[] = {"", "", "", "", "PROPERTY LEF58_TYPE \"TYPE PADMETAL ;\" ;", "PROPERTY LEF58_BACKSIDE \"BACKSIDE ;\" ;"};
+  extra[1] = "PROPERTY LEF58_RIGHTWAYONGRIDONLY \"RIGHTWAYONGRIDONLY ;\" ;";
+  extra[2] = "PROPERTY LEF58_RECTONLY \"\n  RECTONLY ;\n\" ;";
   for (int i = 0; i < 6; ++i) {
     const std::string n = "m" + std::to_string(i + 1);
     lef += "LAYER " + n + "\n TYPE ROUTING ;\n DIRECTION " + (i % 2 ? "VERTICAL" : "HORIZONTAL") + " ;\n PITCH 0.2 ;\n WIDTH 0.1 ;\n " + extra[i] + "\nEND " + n + "\n";
@@ -493,6 +495,7 @@ void test_reserved_layers() {
   const auto check = [](const Design& x) {
     const auto L = x.routing_layers();
     CHECK(L.size() == 6 && L[0].reserved.empty() && L[1].reserved.empty() && L[2].reserved.empty());
+    for (std::size_t l = 0; l < L.size(); ++l) CHECK(L[l].right_way_only == (l == 1 || l == 2));
     CHECK(L[3].reserved == "DEF blockage over the whole die" && L[4].reserved == "LEF type PADMETAL" && L[5].reserved == "LEF type BACKSIDE");
   };
   check(d);

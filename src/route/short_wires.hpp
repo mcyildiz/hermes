@@ -8,7 +8,7 @@
 // one, M1 to M1 or M1 to a pin above it, never two pins that are both higher.
 // "Close" is GlobalRouterOptions::direct_pin_connection_gcells or
 // direct_pin_connection_length. Such a wire lies on that layer's tracks and may
-// run both ways there. These layers have no congestion count: a detailed router
+// run both ways there, unless the LEF forbids that. These layers have no congestion count: a detailed router
 // finds the way for wires this short.
 //
 // In designs with a LEF both pins must be in the same row: the power and
@@ -43,7 +43,7 @@ class ShortWires {
   bool on_layer(int l) const { return l < 32 && ((layers_ >> l) & 1u) != 0; }
   /// May a direct wire join these pins?
   bool joins(const RoutePin& a, const RoutePin& b) const {
-    return on_layer(layer(a, b)) && gap(a.at, b.at) < length_ && (row_height_ <= 0 || row(a.at) == row(b.at));
+    return on_layer(layer(a, b)) && straight(a.at, b.at, layer(a, b)) && gap(a.at, b.at) < length_ && (row_height_ <= 0 || row(a.at) == row(b.at));
   }
   static Dbu gap(Point a, Point b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y); }
   /// Takes GCells out of `nodes` (y * nx + x of the net's pins, sorted) that
@@ -51,10 +51,17 @@ class ShortWires {
   void drop(const Design& d, const BinGrid& g, Id net, std::vector<int>& nodes) const;
 
  private:
+  /// Layers without wires against their direction: only pins on one track.
+  bool straight(Point a, Point b, int l) const {
+    if (((only_h_ | only_v_) >> l & 1u) == 0) return true;
+    const bool h = (only_h_ >> l & 1u) != 0;
+    return (h ? a.y == b.y : a.x == b.x) && tracks_[static_cast<std::size_t>(l)].axis(h, l).on(h ? a.y : a.x);
+  }
   Dbu row(Point p) const { return (p.y - row_lo_) / row_height_; }
   Dbu length_ = 0, row_lo_ = 0, row_height_ = 0;
   bool lef_ = false;
   std::uint32_t layers_ = 0;  // bit l: such wires may be on layer l
+  std::uint32_t only_h_ = 0, only_v_ = 0;  // bit l: only horizontal / vertical ones
   TrackMap up_;
   std::vector<TrackMap> tracks_;
 };

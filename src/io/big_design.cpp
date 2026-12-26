@@ -894,6 +894,7 @@ class Generator {
       Point offset;
       PinDir dir;
       Id name;
+      std::int32_t shape;
     };
     std::vector<P> in, out;
   };
@@ -938,6 +939,15 @@ class Generator {
     f.close();
     Design d = read_lef_def({dir + "/design.lef"}, path);
     std::filesystem::remove(path);
+    // The ports, not in the sample, all have one shape (port() above): the last entry.
+    const auto ls = d.routing_layers();
+    const auto m5 = std::ranges::find(ls, "metal5", &RoutingLayer::name);
+    if (d.pin_shapes() && m5 != ls.end()) {
+      auto shapes = std::make_shared<PinShapes>(*d.pin_shapes());
+      const PinShapes::Box box{-100, -100, 100, 100, static_cast<std::int32_t>(m5 - ls.begin())};
+      shapes->add({&box, 1});
+      d.set_pin_shapes(std::move(shapes));
+    }
     kinds.assign(2 * used.size(), {});
     for (std::size_t i = 0; i < kind.size(); ++i) {
       const Id c = static_cast<Id>(i);
@@ -946,7 +956,7 @@ class Generator {
       k.master = d.cell_master_ids()[i];
       for (const Id p : d.cell_pins(c)) {
         const Pin& q = d.pin(p);
-        (q.dir == PinDir::Output ? k.out : k.in).push_back({q.offset, q.dir, d.pin_name_ids()[static_cast<std::size_t>(p)]});
+        (q.dir == PinDir::Output ? k.out : k.in).push_back({q.offset, q.dir, d.pin_name_ids()[static_cast<std::size_t>(p)], q.shape});
       }
     }
     return d;
@@ -1156,6 +1166,10 @@ class Generator {
       return static_cast<std::uint8_t>(p.out ? PinDir::Output : PinDir::Input);
     }));
     replace(pin_col<Id>("pin.name", 0, [&](std::size_t, PinRef p) { return p.cell == kNone ? port_name[p.slot] : lib_pin(p).name; }));
+    if (sample.pin_shapes()) {
+      const auto port_shape = static_cast<std::int32_t>(sample.pin_shapes()->size()) - 1;
+      replace(pin_col<std::int32_t>("pin.shape", 0, [&, port_shape](std::size_t, PinRef p) { return p.cell == kNone ? port_shape : lib_pin(p).shape; }));
+    }
     replace(out_col<u32>("net_pins.sizes", nn, 0, [&](std::size_t n) {
       return first_[net_driver_[n] + 1] - first_[net_driver_[n]] + 1;
     }));

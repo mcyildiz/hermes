@@ -60,14 +60,26 @@ struct TrackMap {
   /// Layer of the short pieces from pins to a track: the lowest routing
   /// layer, but never above the second metal.
   int jog = 0;
+  std::vector<Dbu> width;               ///< [layer]: default wire width.
 
   TrackMap() = default;
   TrackMap(const Design& d, const LayerStack& stack, std::span<const int> h_layers, std::span<const int> v_layers);
   const TrackAxis& axis(bool horizontal, int layer) const {
     return (horizontal ? h : v)[static_cast<std::size_t>(layer)];
   }
+  /// Where a via on a pin of `layer` meets the tracks: the layers whose
+  /// vertical (x) and horizontal (y) tracks count. For pins up to the lowest
+  /// routing layer the lowest one of each direction, else the pin's layer and
+  /// the next one across it (above if there is one).
+  struct Crossing {
+    int x, y;
+  };
+  Crossing crossing_layers(int layer) const { return cross_[static_cast<std::size_t>(layer)]; }
   /// A layer of that direction between two others, else the lowest one.
   int between(int a, int b, bool horizontal) const;
+
+ private:
+  std::vector<Crossing> cross_;
 };
 
 }  // namespace hermes

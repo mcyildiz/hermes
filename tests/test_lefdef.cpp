@@ -180,6 +180,76 @@ void test_orient_offset_roundtrip() {
   CHECK(orient_offset(p, w, h, Orient::FW) == (Point{3, 1}));
 }
 
+std::vector<PinShapes::Box> boxes_of(const Design& d, const std::string& cell, const std::string& pin) {
+  const Pin* p = find_pin(d, cell, pin);
+  if (!p || !d.pin_shapes()) return {};
+  const auto b = d.pin_shapes()->of(p->shape);
+  std::vector<PinShapes::Box> v(b.begin(), b.end());
+  std::sort(v.begin(), v.end());
+  return v;
+}
+
+void test_pin_shapes() {
+  using Boxes = std::vector<PinShapes::Box>;
+  const LefLibrary lib = sample_lib();
+  Design d = read_def(kData + "/sample.def", lib);
+  // Relative to the pin's location, turned with the cell.
+  CHECK(boxes_of(d, "u1", "A") == (Boxes{{-100, -400, 100, 400, 0}}));
+  CHECK(boxes_of(d, "u2", "Z") == (Boxes{{-100, -800, 100, 0, 0}, {-100, 0, 100, 800, 0}}));
+  CHECK(boxes_of(d, "u4", "A") == (Boxes{{-400, -100, 400, 100, 0}}));
+  CHECK(boxes_of(d, "ram0", "D") == (Boxes{{-400, -200, 400, 200, 1}}));
+  CHECK(boxes_of(d, "", "in1") == (Boxes{{-200, -100, 200, 100, 1}}));
+  // Every pin, after a round trip through a design file and through a DEF.
+  const auto same = [&](const Design& e) {
+    for (Id c = -1; c < static_cast<Id>(d.num_cells()); ++c)
+      for (const Id p : c < 0 ? d.io_pins() : d.cell_pins(c)) {
+        const std::string cell = c < 0 ? "" : std::string(d.cell_name(c)), pin(d.pin_name(p));
+        if (boxes_of(d, cell, pin).empty() || boxes_of(d, cell, pin) != boxes_of(e, cell, pin)) return false;
+      }
+    return true;
+  };
+  const auto base = std::filesystem::temp_directory_path() / "hermes_test_pins";
+  save_design(d, base.string() + ".hdb");
+  CHECK(same(load_design(base.string() + ".hdb")));
+  write_def(d, base.string() + ".def");
+  CHECK(same(read_def(base.string() + ".def", lib)));
+  std::filesystem::remove(base.string() + ".hdb");
+  std::filesystem::remove(base.string() + ".def");
+
+  // Polygons, several layers and ports; an I/O pin with two ports.
+  LefLibrary l2;
+  read_lef_string(
+      "UNITS DATABASE MICRONS 1000 ; END UNITS\n"
+      "LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ; END M1\n"
+      "LAYER V1 TYPE CUT ; END V1\n"
+      "LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.2 ; WIDTH 0.1 ; END M2\n"
+      "MACRO X CLASS CORE ; SIZE 4 BY 4 ;\n"
+      "  PIN A DIRECTION INPUT ;\n"
+      "    PORT LAYER M1 ; POLYGON 1 1 3 1 3 2 2 2 2 3 1 3 ; LAYER V1 ; RECT 1.4 1.4 1.6 1.6 ; END\n"
+      "    PORT LAYER M2 ; RECT 1 1 2 3 ; END\n  END A\nEND X\nEND LIBRARY\n",
+      l2, "x.lef");
+  const Design e = read_def_string(
+      "DESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 10000 10000 ) ;\n"
+      "COMPONENTS 1 ;\n- x X + PLACED ( 0 0 ) N ;\nEND COMPONENTS\n"
+      "PINS 1 ;\n- p + NET n + DIRECTION INPUT\n"
+      "  + PORT + LAYER M1 ( -50 0 ) ( 50 200 ) + FIXED ( 1000 0 ) N\n"
+      "  + PORT + LAYER M2 ( -50 0 ) ( 50 200 ) + FIXED ( 3000 10000 ) S ;\nEND PINS\n"
+      "NETS 1 ;\n- n ( PIN p ) ( x A ) ;\nEND NETS\nEND DESIGN\n",
+      l2, nullptr, {}, "x.def");
+  const auto absolute = [&](const std::string& cell, const std::string& pin) {
+    Boxes b = boxes_of(e, cell, pin);
+    const Pin* p = find_pin(e, cell, pin);
+    for (auto& r : b) {  // the cell is at the origin
+      r.xlo += static_cast<std::int32_t>(p->offset.x), r.xhi += static_cast<std::int32_t>(p->offset.x);
+      r.ylo += static_cast<std::int32_t>(p->offset.y), r.yhi += static_cast<std::int32_t>(p->offset.y);
+    }
+    std::sort(b.begin(), b.end());
+    return b;
+  };
+  CHECK(absolute("x", "A") == (Boxes{{1000, 1000, 2000, 3000, 1}, {1000, 1000, 3000, 2000, 0}, {1000, 2000, 2000, 3000, 0}}));
+  CHECK(absolute("", "p") == (Boxes{{950, 0, 1050, 200, 0}, {2950, 9800, 3050, 10000, 1}}));
+}
+
 void test_errors() {
   const LefLibrary lib = sample_lib();
   bool threw = false;
@@ -469,6 +539,7 @@ bool same_design(const Design& a, const Design& b) {
   for (Id p = 0; p < static_cast<Id>(a.num_pins()); ++p) {
     const Pin &x = a.pin(p), &y = b.pin(p);
     ok &= x.cell == y.cell && x.net == y.net && x.offset == y.offset && x.dir == y.dir;
+    ok &= a.pin_shapes() && b.pin_shapes() && x.shape >= 0 && std::ranges::equal(a.pin_shapes()->of(x.shape), b.pin_shapes()->of(y.shape));
   }
   for (std::size_t r = 0; r < a.rows().size(); ++r)
     ok &= a.rows()[r].origin == b.rows()[r].origin && a.rows()[r].num_sites == b.rows()[r].num_sites &&
@@ -576,6 +647,7 @@ int main() {
       {"lef_library", test_lef_library},
       {"def_design", test_def_design},
       {"orient_offset", test_orient_offset_roundtrip},
+      {"pin_shapes", test_pin_shapes},
       {"errors", test_errors},
       {"cell_edge_rules", test_cell_edge_rules},
       {"pad_ring_is_fixed", test_pad_ring_is_fixed},

@@ -423,6 +423,54 @@ void test_ndr_wires() {
   CHECK(lines.size() == pins.size() - 1);
 }
 
+// Pins with shapes: the route may end anywhere in the shape, and a pin on a
+// higher layer has no via down to M1. No guide lines, unless the cell moved.
+void test_guides_with_pin_shapes() {
+  Design d = small(5000);
+  std::vector<RoutingLayer> ls;
+  for (int i = 0; i < 6; ++i) {
+    RoutingLayer m;
+    m.name = "M" + std::to_string(i + 1);
+    m.dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+    m.pitch = 200;
+    m.width = 80;
+    ls.push_back(m);
+  }
+  d.set_routing_layers(ls);
+  auto shapes = std::make_shared<PinShapes>();
+  for (int l : {0, 2, 3}) {
+    const PinShapes::Box b{-150, -250, 350, 250, l};
+    shapes->add({&b, 1});
+  }
+  d.set_pin_shapes(shapes);
+  for (Id p = 0; p < static_cast<Id>(d.num_pins()); ++p) d.set_pin_shape(p, p % 3);
+  d.flush();
+  const auto r = route(d);
+  auto sc = build_scene(snap_of(d), {});
+  std::vector<Instance> lines;
+  std::size_t nets = 0, off = 0;
+  Id some = kInvalidId;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    if (r->wires(n).empty()) continue;
+    ++nets;
+    net_guides(r.get(), n, *sc, lines);
+    const Id c = d.pin(d.net_pins(n)[0]).cell;
+    if (some == kInvalidId && c != kInvalidId && d.cell(c).movable()) some = n;
+    for (Id p : d.net_pins(n)) off += std::ranges::none_of(r->vias(n), [&](const RouteShapes::Via& v) {
+        return Point{v.x, v.y} + Point{r->grid().region().xlo, r->grid().region().ylo} == pin_location(d, p);
+      });
+  }
+  CHECK(nets > 1000 && off > 1000 && lines.empty());
+  CHECK(some != kInvalidId);
+  if (some == kInvalidId) return;
+  const Id cell = d.pin(d.net_pins(some)[0]).cell;
+  d.move_cell(cell, d.cell(cell).loc + Point{0, d.cell(cell).loc.y > d.die().center().y ? -5000 : 5000});
+  d.flush();
+  auto sc2 = build_scene(snap_of(d), {});
+  net_guides(r.get(), some, *sc2, lines);
+  CHECK(!lines.empty());
+}
+
 void test_worker_latest_wins() {
   Design d = small(20000);
   SnapshotPublisher pub(d);
@@ -879,6 +927,7 @@ int main() {
       {"layer_info", test_layer_info},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},
+      {"guides_with_pin_shapes", test_guides_with_pin_shapes},
       {"worker_latest_wins", test_worker_latest_wins},
       {"session_flow_nonblocking", test_session_flow_nonblocking},
       {"session_open_hdb", test_session_open_hdb},

@@ -142,6 +142,7 @@ std::shared_ptr<const DesignSnapshot::Topology> SnapshotPublisher::borrow_topolo
   t->rows = d_.rows_;
   t->routing_layers = d_.routing_layers_;
   t->route_rules = d_.route_rules_;
+  t->pin_shapes = d_.pin_shapes_;
   return t;
 }
 

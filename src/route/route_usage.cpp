@@ -114,13 +114,30 @@ struct PinWay {
 /// The ways out of cells that block whole GCells. The obstructions of a macro
 /// leave its pins open: a wire reaches a pin from the nearest side, although
 /// the tracks there are blocked from GCell center to GCell center. Without
-/// this, a macro that blocks all layers could not be connected. The pins'
-/// layers are not kept, so the wire is taken to be on the lowest layer of its
-/// direction.
+/// this, a macro that blocks all layers could not be connected. The wire is on
+/// the pin's own layer if that runs towards the side, else on the next layer
+/// that does, above if there is one. A pin without shapes is on the lowest.
 std::vector<PinWay> pin_ways(const Design& d, const MasterShapes& ms, const LayerStack& stack, const BinGrid& g) {
-  int low_h = -1, low_v = -1;
-  for (int l = stack.num_layers() - 1; l >= 0; --l)
-    if (const LayerInfo& li = stack.layers[static_cast<std::size_t>(l)]; li.routable) (li.dir == LayerDir::Horizontal ? low_h : low_v) = l;
+  const PinShapes* pin_shapes = d.pin_shapes().get();
+  const auto runs = [&](int l, bool h) {
+    const LayerInfo& li = stack.layers[static_cast<std::size_t>(l)];
+    return li.routable && (li.dir == LayerDir::Horizontal) == h;
+  };
+  const auto way_layer = [&](const Pin& pin, bool h) {
+    int own = -1, top = 0;
+    if (pin_shapes)
+      for (const PinShapes::Box& b : pin_shapes->of(pin.shape)) {
+        if (b.layer < 0 || b.layer >= stack.num_layers()) continue;
+        top = std::max(top, static_cast<int>(b.layer));
+        if (runs(b.layer, h)) own = std::max(own, static_cast<int>(b.layer));
+      }
+    if (own >= 0) return own;
+    for (int l = top; l < stack.num_layers(); ++l)
+      if (runs(l, h)) return l;
+    for (int l = top - 1; l >= 0; --l)
+      if (runs(l, h)) return l;
+    return -1;
+  };
   std::vector<PinWay> out;
   const auto master = d.cell_master_ids();
   for (std::size_t p = 0; p < d.num_pins(); ++p) {
@@ -137,7 +154,7 @@ std::vector<PinWay> pin_ways(const Design& d, const MasterShapes& ms, const Laye
     const std::array<Dbu, 4> dist{at.x - b.xlo, b.xhi - at.x, at.y - b.ylo, b.yhi - at.y};
     const auto side = std::min_element(dist.begin(), dist.end()) - dist.begin();
     const bool h = side < 2, back = side % 2 == 0;
-    const int layer = h ? low_h : low_v;
+    const int layer = way_layer(pin, h);
     if (layer < 0) continue;
     int& q = h ? x : y;
     while (q + (back ? -1 : 1) >= 0 && q + (back ? -1 : 1) < (h ? g.nx() : g.ny())) {

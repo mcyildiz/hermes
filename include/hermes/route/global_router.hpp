@@ -47,7 +47,8 @@
 // net follow from its route: each straight wire goes to the track where it
 // makes the net shortest inside its row or column of GCells (nearest to the
 // median of the pins and wires it joins), and each pin is joined to the nearest
-// wire of the net. All wires are on tracks (hermes/route/tracks.hpp), but for
+// wire of the net, on the pin's own layer and at a point inside its shape
+// (hermes/route/pin_access.hpp). All wires are on tracks (hermes/route/tracks.hpp), but for
 // a short piece on M1 or M2 at a pin that is not; different nets may overlap.
 // The route itself does not change, nor does the overflow. Totals (wirelength,
 // vias), shapes and usage per layer are those of the real wires.

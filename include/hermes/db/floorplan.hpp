@@ -67,6 +67,35 @@ struct TrackGrid {
   bool operator==(const TrackGrid&) const = default;
 };
 
+/// Shapes of pins (LEF PIN PORT, DEF PINS), by layer. Input data that never
+/// changes while engines run, held by shared pointer like PgNetwork. Pins with
+/// equal shapes share one entry (Pin::shape): one per library pin and
+/// orientation, so large designs need no memory per pin. Boxes are relative to
+/// the pin's location (cell corner + Pin::offset).
+struct PinShapes {
+  struct Box {
+    std::int32_t xlo = 0, ylo = 0, xhi = 0, yhi = 0;
+    std::int32_t layer = 0;  ///< Index into Design::routing_layers().
+    auto operator<=>(const Box&) const = default;
+  };
+  std::vector<std::uint32_t> begin{0};  ///< Entry i: boxes [begin[i], begin[i + 1]).
+  std::vector<Box> boxes;
+  std::size_t size() const { return begin.size() - 1; }
+  std::span<const Box> of(std::int32_t shape) const {
+    const auto i = static_cast<std::size_t>(shape);
+    if (shape < 0 || i >= size()) return {};
+    return {boxes.data() + begin[i], boxes.data() + begin[i + 1]};
+  }
+  std::int32_t add(std::span<const Box> b) {
+    boxes.insert(boxes.end(), b.begin(), b.end());
+    begin.push_back(static_cast<std::uint32_t>(boxes.size()));
+    return static_cast<std::int32_t>(size()) - 1;
+  }
+  std::size_t memory_bytes() const {
+    return begin.capacity() * sizeof(std::uint32_t) + boxes.capacity() * sizeof(Box);
+  }
+};
+
 /// A non-default routing rule (LEF NONDEFAULTRULE, DEF NONDEFAULTRULES):
 /// wire widths and spacings that nets using it get instead of the layers'
 /// defaults. Lengths in DBU, indexed like Design::routing_layers(); 0 or a

@@ -9,6 +9,8 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <array>
+#include <unordered_map>
 #include <sstream>
 
 #include "hermes/db/design_access.hpp"
@@ -276,6 +278,31 @@ void add_via_shape(LefVia& v, const std::string& layer, const std::vector<double
     s.yhi = std::max(s.yhi, c[i + 1]);
   }
   v.shapes.push_back(std::move(s));
+}
+
+/// Cuts a polygon with axis-parallel edges into rectangles, one or more per
+/// band between two corner heights: f(xlo, ylo, xhi, yhi). Slanted edges are
+/// taken at the middle of a band, so their rectangles are approximate.
+template <class T, class F>
+void polygon_boxes(const std::vector<T>& c, F&& f) {
+  const std::size_t n = c.size() / 2;
+  std::vector<T> ys, xs;
+  for (std::size_t i = 0; i < n; ++i) ys.push_back(c[2 * i + 1]);
+  std::sort(ys.begin(), ys.end());
+  ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+  for (std::size_t b = 0; b + 1 < ys.size(); ++b) {
+    const double y = 0.5 * (static_cast<double>(ys[b]) + static_cast<double>(ys[b + 1]));
+    xs.clear();
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::size_t k = (i + 1) % n;
+      const double y0 = static_cast<double>(c[2 * i + 1]), y1 = static_cast<double>(c[2 * k + 1]);
+      if ((y0 < y) == (y1 < y)) continue;
+      const double x0 = static_cast<double>(c[2 * i]), x1 = static_cast<double>(c[2 * k]);
+      xs.push_back(static_cast<T>(x0 + (x1 - x0) * (y - y0) / (y1 - y0)));
+    }
+    std::sort(xs.begin(), xs.end());
+    for (std::size_t i = 0; i + 1 < xs.size(); i += 2) f(xs[i], ys[b], xs[i + 1], ys[b + 1]);
+  }
 }
 
 /// A via given by the parameters of a VIARULE GENERATE (LEF VIA and DEF VIAS
@@ -786,6 +813,7 @@ class LefParser {
       p.x += ox;
       p.y += oy;
       shift(p.shapes);
+      for (LefPin::Box& s : p.boxes) s.xlo += ox, s.xhi += ox, s.ylo += oy, s.yhi += oy;
       m.add_pin(std::move(p));
     }
     lib_.add_macro(std::move(m));
@@ -824,9 +852,18 @@ class LefParser {
     if (p.has_shape) {
       p.x = 0.5 * (xlo + xhi);
       p.y = 0.5 * (ylo + yhi);
+      for (const LefShape& s : p.shapes) {
+        const std::vector<double>& v = s.points;
+        if (!s.via.empty()) continue;
+        if (v.size() == 4)
+          p.boxes.push_back({s.layer, std::min(v[0], v[2]), std::min(v[1], v[3]), std::max(v[0], v[2]), std::max(v[1], v[3])});
+        else
+          polygon_boxes(v, [&](double x0, double y0, double x1, double y1) { p.boxes.push_back({s.layer, x0, y0, x1, y1}); });
+      }
     }
-    // Other nets keep clear of a signal pin's metal too, but its own wire
-    // takes that track anyway.
+    // The boxes say where wires join the pin; the shapes block tracks. Other
+    // nets keep clear of a signal pin's metal too, but its own wire takes that
+    // track anyway.
     if (p.use != PinUse::Power && p.use != PinUse::Ground) p.shapes = {};
     return p;
   }
@@ -964,6 +1001,11 @@ struct IoPin {
   Point loc;
   bool placed = false;
   bool connected = false;
+  struct Shape {
+    std::string layer;
+    Rect box;
+  };
+  std::vector<Shape> shapes;    // Where they are in the design.
 };
 
 class DefParser {
@@ -1353,6 +1395,14 @@ class DefParser {
     Point shape_center;
     Point place;
     Orient o = Orient::N;
+    std::vector<IoPin::Shape> port;  // of the current port, before placement
+    auto end_port = [&] {
+      for (IoPin::Shape& s : port) {
+        const Point a = place + orient_about_origin({s.box.xlo, s.box.ylo}, o), b = place + orient_about_origin({s.box.xhi, s.box.yhi}, o);
+        io.shapes.push_back({std::move(s.layer), {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}});
+      }
+      port.clear();
+    };
     for (std::string_view t = lx_.expect_any(";"); t != ";";) {
       if (t != "+") {
         t = lx_.expect_any(";");
@@ -1365,16 +1415,31 @@ class DefParser {
         const std::string_view d = lx_.expect_any("direction");
         // Net-side view: a chip input drives the net.
         io.dir = d == "INPUT" ? PinDir::Output : d == "OUTPUT" ? PinDir::Input : PinDir::Inout;
-      } else if (kw == "LAYER" && !have_shape) {
-        lx_.expect_any("layer name");
+      } else if (kw == "PORT") {
+        if (io.placed) end_port();
+        port.clear();
+      } else if (kw == "LAYER" || kw == "POLYGON") {
+        const std::string layer(lx_.expect_any("layer name"));
         while (lx_.peek() != "(") {
           lx_.next();  // MASK n | SPACING d | DESIGNRULEWIDTH d
           lx_.next();
         }
-        const Point a = point();
-        const Point b = point(a);
-        shape_center = {(a.x + b.x) / 2, (a.y + b.y) / 2};
-        have_shape = true;
+        if (kw == "POLYGON") {
+          std::vector<Dbu> c;
+          Point a{};
+          while (lx_.peek() == "(") {
+            a = point(a);
+            c.push_back(a.x);
+            c.push_back(a.y);
+          }
+          polygon_boxes(c, [&](Dbu x0, Dbu y0, Dbu x1, Dbu y1) { port.push_back({layer, {x0, y0, x1, y1}}); });
+        } else {
+          const Point a = point();
+          const Point b = point(a);
+          if (!have_shape) shape_center = {(a.x + b.x) / 2, (a.y + b.y) / 2};
+          have_shape = true;
+          port.push_back({layer, {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}});
+        }
       } else if (kw == "PLACED" || kw == "FIXED" || kw == "COVER") {
         place = point();
         o = orient();
@@ -1384,6 +1449,7 @@ class DefParser {
       while (t != "+" && t != ";") t = lx_.expect_any(";");
     }
     if (io.placed) {
+      end_port();
       io.loc = place + (have_shape ? orient_about_origin(shape_center, o) : Point{});
     } else {
       HERMES_DEF_WARN("DEF-0003", "I/O pin '" + name + "' is not placed; using (0, 0)");
@@ -2157,6 +2223,7 @@ class DefParser {
     std::vector<Id>& name_ids = DA::pin_name_ids(design_);
     std::vector<std::uint8_t> flag(nconn, 0);  // bit0 io, bit1 star, bit2 no lef pin, bit3 dropped
     par::parallel_invoke([&] { pins.resize(nconn); }, [&] { name_ids.resize(nconn); });
+    build_pin_shapes(macro_list);
     pt.lap("pin arrays");
     std::atomic<std::size_t> bad_comp{std::numeric_limits<std::size_t>::max()};
     using Special = std::vector<std::uint32_t>;
@@ -2196,6 +2263,7 @@ class DefParser {
               const Point raw = lp->has_shape ? Point{um(lp->x), um(lp->y)}
                                               : Point{um(m->width / 2), um(m->height / 2)};
               p.offset = orient_offset(raw, um(m->width), um(m->height), cell.orient);
+              p.shape = shape_of(*m, *lp, cell.orient);
               nid = pin_names.find(c.pin);
             } else {
               flag[k] = 4;
@@ -2247,6 +2315,7 @@ class DefParser {
           p.cell = kInvalidId;
           p.offset = io.loc;
           p.dir = io.dir;
+          p.shape = add_io_shape(io);
           name_ids[k] = pin_names.intern(c.pin);
         } else {
           if (f & 4) {
@@ -2309,6 +2378,75 @@ class DefParser {
     DA::finish(design_);
   }
 
+  // --- Pin shapes: one entry per macro pin and orientation in use, and per
+  // different I/O pin.
+  std::int32_t routing_layer(std::string_view name) const {
+    for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i)
+      if (lib_.routing_layers[i].name == name) return static_cast<std::int32_t>(i);
+    return -1;
+  }
+  std::int32_t add_shape(std::vector<PinShapes::Box>& b) {
+    if (b.empty()) return -1;
+    std::sort(b.begin(), b.end());
+    b.erase(std::unique(b.begin(), b.end()), b.end());
+    const auto [it, added] = shape_ids_.try_emplace(b, static_cast<std::int32_t>(shapes_.size()));
+    if (added) shapes_.add(b);
+    return it->second;
+  }
+  static PinShapes::Box rel_box(Point a, Point b, Point at, std::int32_t layer) {
+    const auto i32 = [](Dbu v) { return static_cast<std::int32_t>(v); };
+    return {i32(std::min(a.x, b.x) - at.x), i32(std::min(a.y, b.y) - at.y), i32(std::max(a.x, b.x) - at.x),
+            i32(std::max(a.y, b.y) - at.y), layer};
+  }
+  template <class Macros>
+  void build_pin_shapes(const Macros& macros) {
+    if (lib_.routing_layers.empty()) return;
+    std::unordered_map<const LefMacro*, unsigned> used;  // bit per orientation
+    for (const LefMacro* m : macros) used.emplace(m, 0u);
+    const std::span<const Cell> cells = design_.cells();
+    const LefMacro* last = nullptr;
+    unsigned* mask = nullptr;
+    for (std::size_t i = 0; i < comp_macro_.size(); ++i) {
+      if (!comp_macro_[i]) continue;
+      if (comp_macro_[i] != last) mask = &used[last = comp_macro_[i]];
+      *mask |= 1u << static_cast<unsigned>(cells[i].orient);
+    }
+    std::vector<PinShapes::Box> b;
+    for (const LefMacro* m : macros) {  // in this order: the ids depend on it
+      const auto [it, added] = macro_shapes_.try_emplace(m);
+      if (!added) continue;
+      const Dbu w = um(m->width), h = um(m->height);
+      for (unsigned o = 0; o < 8; ++o) {
+        if (!(used[m] >> o & 1)) continue;
+        auto& ids = it->second[o];
+        for (const LefPin& p : m->pins()) {
+          const Orient orient = static_cast<Orient>(o);
+          const Point at = orient_offset({um(p.x), um(p.y)}, w, h, orient);
+          b.clear();
+          for (const LefPin::Box& s : p.boxes)
+            if (const std::int32_t l = routing_layer(s.layer); l >= 0)
+              b.push_back(rel_box(orient_offset({um(s.xlo), um(s.ylo)}, w, h, orient),
+                                  orient_offset({um(s.xhi), um(s.yhi)}, w, h, orient), at, l));
+          ids.push_back(add_shape(b));
+        }
+      }
+    }
+  }
+  std::int32_t shape_of(const LefMacro& m, const LefPin& p, Orient o) const {
+    const auto it = macro_shapes_.find(&m);
+    if (it == macro_shapes_.end()) return -1;
+    const auto& ids = it->second[static_cast<std::size_t>(o)];
+    const auto i = static_cast<std::size_t>(&p - m.pins().data());
+    return i < ids.size() ? ids[i] : -1;
+  }
+  std::int32_t add_io_shape(const IoPin& io) {
+    std::vector<PinShapes::Box> b;
+    for (const IoPin::Shape& s : io.shapes)
+      if (const std::int32_t l = routing_layer(s.layer); l >= 0)
+        b.push_back(rel_box({s.box.xlo, s.box.ylo}, {s.box.xhi, s.box.yhi}, io.loc, l));
+    return add_shape(b);
+  }
+
   Id net_id(const std::string& name) {
     const Id id = design_.find_net(name);
     return id != kInvalidId ? id : design_.add_net(name);
@@ -2316,7 +2454,8 @@ class DefParser {
 
   void connect_io(const std::string& pin_name, IoPin& io, Id net) {
     if (io.connected) return;
-    design_.connect(kInvalidId, net, pin_name, io.loc, io.dir);
+    const Id pin = design_.connect(kInvalidId, net, pin_name, io.loc, io.dir);
+    if (const std::int32_t s = add_io_shape(io); s >= 0) detail::DesignAccess::pins(design_)[static_cast<std::size_t>(pin)].shape = s;
     io.connected = true;
     ++rep_.num_pins;
   }
@@ -2370,6 +2509,7 @@ class DefParser {
           }
       if (!tracks.empty()) design_.set_tracks(std::move(tracks));
       design_.set_routing_layers(std::move(layers));
+      if (shapes_.size() > 0) design_.set_pin_shapes(std::make_shared<const PinShapes>(std::move(shapes_)));
       pg_.spacing = spacing_tables();
       if (!pg_.empty()) {
         std::string no_eol, no_area;
@@ -2403,6 +2543,9 @@ class DefParser {
   Rect die_;
   bool have_die_ = false;
   std::vector<const LefMacro*> comp_macro_;
+  PinShapes shapes_;
+  std::map<std::vector<PinShapes::Box>, std::int32_t> shape_ids_;
+  std::unordered_map<const LefMacro*, std::array<std::vector<std::int32_t>, 8>> macro_shapes_;
   StringMap<IoPin> io_pins_;
   std::map<std::pair<Dbu, Dbu>, std::size_t> site_count_;
   std::vector<Row> rows_;
@@ -2616,7 +2759,20 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     mid += d.net_name(p.net);
     // Stored from the net's side: a chip input drives its net.
     mid += p.dir == PinDir::Output ? " + DIRECTION INPUT" : p.dir == PinDir::Input ? " + DIRECTION OUTPUT" : " + DIRECTION INOUT";
-    mid += " + USE SIGNAL + PLACED ";
+    mid += " + USE SIGNAL";
+    if (d.pin_shapes()) {
+      // The reader takes the center of the first shape as the location.
+      const auto boxes = d.pin_shapes()->of(p.shape);
+      std::vector<PinShapes::Box> b(boxes.begin(), boxes.end());
+      std::stable_partition(b.begin(), b.end(), [](const PinShapes::Box& q) { return (q.xlo + q.xhi) / 2 == 0 && (q.ylo + q.yhi) / 2 == 0; });
+      for (const PinShapes::Box& q : b) {
+        mid += " + LAYER " + d.routing_layers()[static_cast<std::size_t>(q.layer)].name + ' ';
+        put_pt(mid, {q.xlo, q.ylo});
+        mid += ' ';
+        put_pt(mid, {q.xhi, q.yhi});
+      }
+    }
+    mid += " + PLACED ";
     put_pt(mid, p.offset);
     mid += " N ;\n";
   }

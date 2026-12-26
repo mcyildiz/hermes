@@ -484,15 +484,27 @@ void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Insta
     }
     return;
   }
-  // Every pin has a via on it that is part of the route, unless its cell moved
-  // since: then a line to the nearest wire. Not for huge nets, where the
-  // search is too slow.
+  // The route has a via or a wire on every pin, unless its cell moved since:
+  // then a line to the nearest wire. Not for huge nets, where the search is
+  // too slow.
   const auto vs = R->vias(net);
   if (pins.size() * (ws.size() + vs.size()) > 40000000) return;
   const Point o{R->grid().region().xlo, R->grid().region().ylo};
   for (Id p : pins) {
     const Point q = s.pin_location(p) - o;
-    if (std::any_of(vs.begin(), vs.end(), [&](const RouteShapes::Via& v) { return v.x == q.x && v.y == q.y; })) continue;
+    const auto boxes = s.pin_boxes(p);
+    const auto joined = [&](int lo, int hi, Dbu x0, Dbu y0, Dbu x1, Dbu y1) {
+      return std::any_of(boxes.begin(), boxes.end(), [&](const PinShapes::Box& b) {
+        return b.layer >= lo && b.layer <= hi && x0 <= q.x + b.xhi && x1 >= q.x + b.xlo && y0 <= q.y + b.yhi && y1 >= q.y + b.ylo;
+      });
+    };
+    if (std::any_of(vs.begin(), vs.end(), [&](const RouteShapes::Via& v) {
+          return (v.x == q.x && v.y == q.y) || joined(v.lo, v.hi, v.x, v.y, v.x, v.y);
+        }) ||
+        (!boxes.empty() && std::any_of(ws.begin(), ws.end(), [&](const RouteShapes::Wire& w) {
+          return joined(w.layer, w.layer, w.x, w.y, w.x1(), w.y1());
+        })))
+      continue;
     Point to;
     Dbu best = std::numeric_limits<Dbu>::max();
     for (const RouteShapes::Wire& w : ws) {

@@ -76,6 +76,7 @@ Design::Design(const Design& o)
       cell_edge_rules_(o.cell_edge_rules_),
       pg_(o.pg_),
       master_shapes_(o.master_shapes_),
+      pin_shapes_(o.pin_shapes_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
       tracking_(o.tracking_),
@@ -117,6 +118,7 @@ Design::Design(Design&& o) noexcept
       cell_edge_rules_(std::move(o.cell_edge_rules_)),
       pg_(std::move(o.pg_)),
       master_shapes_(std::move(o.master_shapes_)),
+      pin_shapes_(std::move(o.pin_shapes_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
       tracking_(o.tracking_),
@@ -155,6 +157,7 @@ Design& Design::operator=(Design&& o) noexcept {
   cell_edge_rules_ = std::move(o.cell_edge_rules_);
   pg_ = std::move(o.pg_);
   master_shapes_ = std::move(o.master_shapes_);
+  pin_shapes_ = std::move(o.pin_shapes_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
   tracking_ = o.tracking_;
@@ -247,6 +250,28 @@ void Design::set_cell_edge_rules(CellEdgeRules rules) {
     for (std::int32_t c : *v) ok = ok && c >= 0 && static_cast<std::size_t>(c) < std::max<std::size_t>(n, 1);
   if (!ok) throw std::invalid_argument("Design: inconsistent cell edge rules");
   cell_edge_rules_ = std::move(rules);
+  pending_.floorplan = true;
+}
+
+void Design::set_pin_shapes(std::shared_ptr<const PinShapes> shapes) {
+  if (shapes) {
+    bool ok = !shapes->begin.empty() && shapes->begin.front() == 0 && shapes->begin.back() == shapes->boxes.size() &&
+              std::is_sorted(shapes->begin.begin(), shapes->begin.end());
+    for (const PinShapes::Box& b : shapes->boxes)
+      ok = ok && b.xlo <= b.xhi && b.ylo <= b.yhi && b.layer >= 0 && static_cast<std::size_t>(b.layer) < routing_layers_.size();
+    if (!ok) throw std::invalid_argument("Design: inconsistent pin shapes");
+    if (shapes->boxes.empty()) shapes.reset();
+  }
+  pin_shapes_ = std::move(shapes);
+  pending_.floorplan = true;
+}
+
+void Design::set_pin_shape(Id pin, std::int32_t shape) {
+  const std::size_t n = pin_shapes_ ? pin_shapes_->size() : 0;
+  if (pin < 0 || static_cast<std::size_t>(pin) >= pins_.size() || shape < -1 || (shape >= 0 && static_cast<std::size_t>(shape) >= n))
+    throw std::out_of_range("Design: set_pin_shape");
+  edit_pins()[static_cast<std::size_t>(pin)].shape = shape;
+  if (tracking_active()) pending_.pins.mark(pin);
   pending_.floorplan = true;
 }
 
@@ -513,7 +538,8 @@ std::size_t Design::memory_bytes() const {
          pins_.capacity() * sizeof(Pin) + net_pins_.memory_bytes() + cell_pins_.memory_bytes() +
          io_pins_.capacity() * sizeof(Id) + name_memory_bytes() + pending_.cells.memory_bytes() +
          pending_.nets.memory_bytes() + pending_.pins.memory_bytes() +
-         undo_.capacity() * sizeof(UndoRecord) + (pg_ ? pg_->memory_bytes() : 0);
+         undo_.capacity() * sizeof(UndoRecord) + (pg_ ? pg_->memory_bytes() : 0) +
+         (pin_shapes_ ? pin_shapes_->memory_bytes() : 0);
 }
 
 // ---------------------------------------------------------------------------

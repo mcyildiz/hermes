@@ -546,6 +546,17 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
   s.push_back(out_col<Dbu>("pin.dy", np, kShuffle, [pins](std::size_t i) { return pins[i].offset.y; }));
   s.push_back(out_col<std::uint8_t>("pin.dir", np, kNoFilter,
                                     [pins](std::size_t i) { return static_cast<std::uint8_t>(pins[i].dir); }));
+  if (const PinShapes* ps = d.pin_shapes().get()) {  // only designs with LEF pins
+    s.push_back(out_col<std::int32_t>("pin.shape", np, kShuffle, [pins](std::size_t i) { return pins[i].shape; }));
+    s.push_back(out_span<std::uint32_t>("pin.shape.begin", std::span<const std::uint32_t>(ps->begin), kDelta | kShuffle));
+    static_assert(sizeof(PinShapes::Box) == 5 * sizeof(std::int32_t));
+    const std::span<const PinShapes::Box> b = ps->boxes;
+    s.push_back(out_col<std::int32_t>("pin.shape.box", b.size() * 5, kShuffle, [b](std::size_t i) {
+      const PinShapes::Box& q = b[i / 5];
+      const std::int32_t v[5] = {q.xlo, q.ylo, q.xhi, q.yhi, q.layer};
+      return v[i % 5];
+    }));
+  }
   s.push_back(out_span<Id>("pin.name", d.pin_name_ids(), kShuffle));
   // Connectivity pools: list sizes + items in list order (holes dropped).
   auto add_pool = [&](const std::string& tag, const IdListPool& pool) {
@@ -1091,6 +1102,11 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   sinks["pin.dx"] = field_sink<Dbu>(pins, np, "pin.dx", [](Pin& p, Dbu v) { p.offset.x = v; });
   sinks["pin.dy"] = field_sink<Dbu>(pins, np, "pin.dy", [](Pin& p, Dbu v) { p.offset.y = v; });
   sinks["pin.dir"] = field_sink<std::uint8_t>(pins, np, "pin.dir", [](Pin& p, std::uint8_t v) { p.dir = static_cast<PinDir>(v); });
+  sinks["pin.shape"] = field_sink<std::int32_t>(pins, np, "pin.shape", [](Pin& p, std::int32_t v) { p.shape = v; }, false);
+  PinShapes pin_shapes;
+  std::vector<std::int32_t> pin_boxes;
+  sinks["pin.shape.begin"] = vec_sink(pin_shapes.begin, false);
+  sinks["pin.shape.box"] = vec_sink(pin_boxes, false);
   sinks["pin.name"] = vec_sink(DA::pin_name_ids(d));
   sinks["net_pins.sizes"] = vec_sink(net_sizes);
   sinks["net_pins.data"] = vec_sink(net_data);
@@ -1272,6 +1288,19 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
       info.vias = std::move(pg.vias);
       try {
         d.set_pg(std::make_shared<const PgNetwork>(std::move(info)));
+      } catch (const std::invalid_argument& e) {
+        throw ParseError(path + ": " + e.what());
+      }
+    }
+    if (layout.count("pin.shape")) {
+      if (pin_boxes.size() % 5) throw ParseError(path + ": bad pin.shape.box section");
+      for (std::size_t i = 0; i < pin_boxes.size(); i += 5)
+        pin_shapes.boxes.push_back({pin_boxes[i], pin_boxes[i + 1], pin_boxes[i + 2], pin_boxes[i + 3], pin_boxes[i + 4]});
+      const auto n = static_cast<std::int64_t>(pin_shapes.begin.size()) - 1;
+      for (const Pin& p : d.pins())
+        if (p.shape < -1 || p.shape >= n) throw ParseError(path + ": pin with an unknown shape");
+      try {
+        d.set_pin_shapes(std::make_shared<const PinShapes>(std::move(pin_shapes)));
       } catch (const std::invalid_argument& e) {
         throw ParseError(path + ": " + e.what());
       }

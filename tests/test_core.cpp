@@ -225,6 +225,44 @@ void test_macro_halo() {
   CHECK(d.cell(m).loc == (Point{120, 0}));
 }
 
+void test_macro_nearest_position() {
+  // One macro among random fixed ones: no free position is nearer than the one
+  // it gets, checked against every position in the die.
+  std::mt19937 rng(11);
+  auto pick = [&](Dbu a, Dbu b) { return std::uniform_int_distribution<Dbu>(a, b)(rng); };
+  for (int trial = 0; trial < 200; ++trial) {
+    Design d;
+    d.set_die({0, 0, 100, 100});
+    const Dbu rh = trial % 2 ? 5 : 0;
+    if (rh > 0) d.set_row_height(rh);
+    const int n = static_cast<int>(pick(1, 14));
+    for (int i = 0; i < n; ++i) {
+      const Id f = d.add_cell("f" + std::to_string(i), pick(1, 30), pick(1, 30), true);
+      d.move_cell(f, {pick(-10, 95), pick(-10, 95)});
+      d.set_fixed(f, true);
+    }
+    const Dbu w = pick(5, 30), h = pick(5, 30);
+    const Id m = d.add_cell("m", w, h, true);
+    const Point t{pick(0, 100 - w), pick(0, 100 - h)};
+    d.move_cell(m, t);
+    MacroLegalizerOptions o;
+    o.halo = trial % 3;
+    Dbu nearest = -1;
+    for (Dbu y = 0; y <= 100 - h; y += rh > 0 ? rh : 1) {
+      for (Dbu x = 0; x <= 100 - w; ++x) {
+        const Rect r{x - o.halo, y - o.halo, x + w + o.halo, y + h + o.halo};
+        bool free = true;
+        for (Id f = 0; f < n && free; ++f) free = !r.overlaps(d.cell(f).bbox());
+        const Dbu cost = std::abs(x - t.x) + std::abs(y - t.y);
+        if (free && (nearest < 0 || cost < nearest)) nearest = cost;
+      }
+    }
+    const MacroLegalizeResult r = legalize_macros(d, o);
+    CHECK((r.unresolved == 0) == (nearest >= 0));
+    if (nearest >= 0) CHECK(r.max_displacement == nearest);
+  }
+}
+
 void test_macro_unresolvable() {
   Design d;
   d.set_die({0, 0, 100, 100});
@@ -534,7 +572,7 @@ void test_refine_after_macro_legalization() {
     Design d = chain_through_macro();
     PlacerOptions o;
     o.detailed_placement = false;
-    if (!refine) o.refine_iterations = 0;
+    o.refine_iterations = refine ? 200 : 0;
     MixedSizePlacer p(o);
     const PlacementResult r = p.run(d, nullptr, nullptr);
     CHECK(legal(d, 1000));
@@ -1393,6 +1431,7 @@ int main() {
       {"macro_overlap_removal", test_macro_overlap_removal},
       {"macro_minimal_displacement", test_macro_minimal_displacement},
       {"macro_halo", test_macro_halo},
+      {"macro_nearest_position", test_macro_nearest_position},
       {"macro_unresolvable", test_macro_unresolvable},
       {"abacus_cluster_optimum", test_abacus_cluster_optimum},
       {"abacus_keeps_legal_placement", test_abacus_keeps_legal_placement},

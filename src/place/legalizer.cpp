@@ -30,6 +30,60 @@ bool is_movable_std(const Cell& c) { return !c.is_macro && c.movable(); }
 // Macro legalization
 // ===========================================================================
 
+namespace {
+
+/// The obstacles of macro legalization in a uniform grid of bins, so that a
+/// position is checked against its neighborhood and not against everything.
+class ObstacleGrid {
+ public:
+  ObstacleGrid(const Rect& area, std::size_t expected) : area_(area) {
+    const Dbu n = std::clamp<Dbu>(static_cast<Dbu>(std::sqrt(static_cast<double>(expected))), 1, 256);
+    bw_ = std::max<Dbu>(1, (area.width() + n - 1) / n);
+    bh_ = std::max<Dbu>(1, (area.height() + n - 1) / n);
+    n_ = static_cast<int>(n);
+    bins_.resize(static_cast<std::size_t>(n) * static_cast<std::size_t>(n));
+  }
+
+  void add(const Rect& r) {
+    for_bins(r, [&](std::size_t b) { bins_[b].push_back(r); });
+  }
+
+  /// If `r` overlaps an obstacle: true, with the smallest left and the largest
+  /// right edge among those it overlaps.
+  bool clash(const Rect& r, Dbu& left, Dbu& right) const {
+    bool any = false;
+    left = std::numeric_limits<Dbu>::max();
+    right = std::numeric_limits<Dbu>::min();
+    for_bins(r, [&](std::size_t b) {
+      for (const Rect& o : bins_[b]) {
+        if (!r.overlaps(o)) continue;
+        any = true;
+        left = std::min(left, o.xlo);
+        right = std::max(right, o.xhi);
+      }
+    });
+    return any;
+  }
+
+ private:
+  // Anything outside the area counts to the bins at its edge.
+  int bin_x(Dbu x) const { return static_cast<int>(std::clamp<Dbu>((x - area_.xlo) / bw_, 0, n_ - 1)); }
+  int bin_y(Dbu y) const { return static_cast<int>(std::clamp<Dbu>((y - area_.ylo) / bh_, 0, n_ - 1)); }
+  template <class F>
+  void for_bins(const Rect& r, F&& f) const {
+    const int x0 = bin_x(r.xlo), x1 = bin_x(r.xhi), y1 = bin_y(r.yhi);
+    for (int y = bin_y(r.ylo); y <= y1; ++y)
+      for (int x = x0; x <= x1; ++x) f(static_cast<std::size_t>(y) * static_cast<std::size_t>(n_) + static_cast<std::size_t>(x));
+  }
+
+  Rect area_;
+  Dbu bw_ = 1, bh_ = 1;
+  int n_ = 1;
+  std::vector<std::vector<Rect>> bins_;
+};
+
+}  // namespace
+
 MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions& opts) {
   MacroLegalizeResult res;
   design.own_cells();  // `cells` is read again after the moves.
@@ -52,6 +106,9 @@ MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions&
     return cells[a].width * cells[a].height > cells[b].width * cells[b].height;
   });
 
+  ObstacleGrid grid(die, placed.size() + movable.size());
+  for (const Rect& p : placed) grid.add(p);
+
   for (Id mi : movable) {
     const Cell& m = cells[mi];
     const Point target = m.loc;
@@ -59,53 +116,98 @@ MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions&
     const Dbu xmax = std::max(die.xlo, die.xhi - w);
     const Dbu ymax = std::max(die.ylo, die.yhi - h);
 
-    std::vector<Dbu> xs{target.x, die.xlo, die.xhi - w};
-    std::vector<Dbu> ys{target.y, die.ylo, die.yhi - h};
-    for (const Rect& p : placed) {
-      xs.push_back(p.xhi + opts.halo);
-      xs.push_back(p.xlo - opts.halo - w);
-      ys.push_back(p.yhi + opts.halo);
-      ys.push_back(p.ylo - opts.halo - h);
-    }
-    for (Dbu& x : xs) x = std::clamp(x, die.xlo, xmax);
-    if (snap) {
-      // Row-aligned macro rows: try the grid point on either side of each y.
-      std::vector<Dbu> snapped;
-      snapped.reserve(ys.size() * 2);
-      for (Dbu y : ys) {
-        snapped.push_back(row_floor(y, die.ylo, rh));
-        snapped.push_back(row_ceil(y, die.ylo, rh));
-      }
-      ys = std::move(snapped);
-      const Dbu ymax_aligned = row_floor(ymax, die.ylo, rh);
-      for (Dbu& y : ys) y = std::clamp(y, die.ylo, std::max(die.ylo, ymax_aligned));
-    } else {
-      for (Dbu& y : ys) y = std::clamp(y, die.ylo, ymax);
-    }
-    std::sort(xs.begin(), xs.end());
-    xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
-    std::sort(ys.begin(), ys.end());
-    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-
-    // Pass 1: cheapest overlap-free candidate.
-    // Pass 2 (only if pass 1 fails): least total overlap, then displacement.
+    // Pass 1: the overlap-free position with the least displacement (ties: the
+    // lowest, then the leftmost). In each row, taken outward from the target,
+    // it is the first free x on either side of the target; a blocked x jumps
+    // straight past the obstacles that block it.
     Point best = target;
     Dbu best_cost = std::numeric_limits<Dbu>::max();
     bool found = false;
-    for (Dbu y : ys) {
-      for (Dbu x : xs) {
-        const Point p{x, y};
-        const Dbu cost = manhattan(p, target);
-        if (cost >= best_cost) continue;
-        const Rect r = grow(Rect{x, y, x + w, y + h}, opts.halo);
-        bool clash = false;
-        for (const Rect& o : placed) {
-          if (r.overlaps(o)) { clash = true; break; }
-        }
-        if (!clash) { best = p; best_cost = cost; found = true; }
+    const Dbu x0 = std::clamp(target.x, die.xlo, xmax);
+    auto offer = [&](Dbu x, Dbu y) {
+      const Dbu cost = manhattan({x, y}, target);
+      if (cost > best_cost) return;
+      if (cost == best_cost && (y != best.y ? y > best.y : x >= best.x)) return;
+      best = {x, y};
+      best_cost = cost;
+      found = true;
+    };
+    auto try_row = [&](Dbu y) {
+      const Dbu dy = std::llabs(y - target.y);
+      const Dbu reach = best_cost - dy;  // An x further away cannot win.
+      const Dbu ylo = y - opts.halo, yhi = y + h + opts.halo;
+      Dbu left = 0, right = 0;
+      auto blocked = [&](Dbu x) { return grid.clash({x - opts.halo, ylo, x + w + opts.halo, yhi}, left, right); };
+      if (!blocked(x0)) return offer(x0, y);
+      Dbu lx = left - opts.halo - w, rx = right + opts.halo;
+      while (lx >= die.xlo && std::llabs(lx - target.x) <= reach) {
+        if (!blocked(lx)) { offer(lx, y); break; }
+        lx = left - opts.halo - w;
+      }
+      while (rx <= xmax && std::llabs(rx - target.x) <= reach) {
+        if (!blocked(rx)) { offer(rx, y); break; }
+        rx = right + opts.halo;
+      }
+    };
+    if (snap) {
+      const Dbu ytop = std::max(die.ylo, row_floor(ymax, die.ylo, rh));
+      Dbu down = std::clamp(row_floor(target.y, die.ylo, rh), die.ylo, ytop);
+      Dbu up = down + rh;
+      while (down >= die.ylo || up <= ytop) {
+        const bool lower = up > ytop || (down >= die.ylo && std::llabs(down - target.y) <= std::llabs(up - target.y));
+        Dbu& y = lower ? down : up;
+        if (std::llabs(y - target.y) > best_cost) break;
+        try_row(y);
+        y += lower ? -rh : rh;
+      }
+    } else {
+      // Without rows, y is the target's own or the edge of an obstacle.
+      std::vector<Dbu> ys{target.y, die.ylo, die.yhi - h};
+      for (const Rect& p : placed) {
+        ys.push_back(p.yhi + opts.halo);
+        ys.push_back(p.ylo - opts.halo - h);
+      }
+      for (Dbu& y : ys) y = std::clamp(y, die.ylo, ymax);
+      std::sort(ys.begin(), ys.end(), [&](Dbu a, Dbu b) {
+        const Dbu da = std::llabs(a - target.y), db = std::llabs(b - target.y);
+        return da != db ? da < db : a < b;
+      });
+      ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+      for (Dbu y : ys) {
+        if (std::llabs(y - target.y) > best_cost) break;
+        try_row(y);
       }
     }
+    // Pass 2 (only if there is none): the obstacle edge position with the
+    // least total overlap, then displacement.
     if (!found) {
+      std::vector<Dbu> xs{target.x, die.xlo, die.xhi - w};
+      std::vector<Dbu> ys{target.y, die.ylo, die.yhi - h};
+      for (const Rect& p : placed) {
+        xs.push_back(p.xhi + opts.halo);
+        xs.push_back(p.xlo - opts.halo - w);
+        ys.push_back(p.yhi + opts.halo);
+        ys.push_back(p.ylo - opts.halo - h);
+      }
+      for (Dbu& x : xs) x = std::clamp(x, die.xlo, xmax);
+      if (snap) {
+        // Row-aligned macro rows: try the grid point on either side of each y.
+        std::vector<Dbu> snapped;
+        snapped.reserve(ys.size() * 2);
+        for (Dbu y : ys) {
+          snapped.push_back(row_floor(y, die.ylo, rh));
+          snapped.push_back(row_ceil(y, die.ylo, rh));
+        }
+        ys = std::move(snapped);
+        const Dbu ymax_aligned = row_floor(ymax, die.ylo, rh);
+        for (Dbu& y : ys) y = std::clamp(y, die.ylo, std::max(die.ylo, ymax_aligned));
+      } else {
+        for (Dbu& y : ys) y = std::clamp(y, die.ylo, ymax);
+      }
+      std::sort(xs.begin(), xs.end());
+      xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+      std::sort(ys.begin(), ys.end());
+      ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
       Dbu best_ov = std::numeric_limits<Dbu>::max();
       for (Dbu y : ys) {
         for (Dbu x : xs) {
@@ -123,6 +225,7 @@ MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions&
 
     design.move_cell(mi, best);
     placed.push_back(m.bbox());
+    grid.add(placed.back());
     ++res.moved;
     const Dbu d = manhattan(best, target);
     res.total_displacement += static_cast<double>(d);

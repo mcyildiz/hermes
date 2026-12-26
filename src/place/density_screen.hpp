@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "hermes/db/bin_grid.hpp"
-#include "hermes/route/route_graph.hpp"
+#include "hermes/route/global_router.hpp"
 #include "row_area.hpp"
 
 namespace hermes {
@@ -32,8 +32,8 @@ struct DensityScreen {
   bool empty() const { return rent_p <= 0.0; }
 };
 
-/// `graph`: the GCell graph with its track capacities. Windows up to
+/// `router`: for the GCells, their tracks and the nets that need them. Windows up to
 /// max_size GCells a side; `usable`: share of the border's tracks counted.
-DensityScreen density_screen(const Design& d, const RouteGraph& graph, const RowArea& rows, int max_size, double usable, double closed);
+DensityScreen density_screen(const Design& d, const GlobalRouter& router, const RowArea& rows, int max_size, double usable, double closed);
 
 }  // namespace hermes

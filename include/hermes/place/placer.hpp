@@ -71,7 +71,7 @@ struct PlacerOptions {
   int pin_density_interval = 20;             ///< Iterations between checks.
   int pin_density_rounds = 4;                ///< Most checks that enlarge cells.
   int pin_density_window = 32;               ///< Largest window side, GCells.
-  double pin_density_usable = 0.95;          ///< Share of the tracks counted (DenseSpotOptions::usable).
+  double pin_density_usable = 0.85;          ///< Share of the tracks counted (DenseSpotOptions::usable).
 
   /// Density screen: from early in global placement, areas get a lower
   /// density limit where the cells they could hold have more nets than the
@@ -82,7 +82,7 @@ struct PlacerOptions {
   double screen_start_overflow = 0.8;  ///< Set up below this density overflow, then updated
   double screen_stop_overflow = 0.3;   ///< every screen_interval iterations down to this one.
   int screen_interval = 25;            ///< (Not where the cells have hardly spread since.)
-  double screen_closed = 0.6;          ///< 1: every area.
+  double screen_closed = 0.5;          ///< 1: every area.
   int screen_window = 32;              ///< Largest area looked at, GCells per side.
   double screen_usable = 0.85;         ///< Share of the tracks counted on.
 

@@ -272,14 +272,17 @@ print(report.placement.hpwl, report.global_route.total_overflow)
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
 * **Density screen** (`screen=`, on by default; needs `routability` above 0):
-  areas with few routing tracks inside and leading out, mostly between macros,
-  get a lower density limit from early in global placement. The limit is the
+  areas that are hard to leave, mostly between macros, get a lower density
+  limit from early in global placement: those where macros, obstructions and
+  power leave at most half of the tracks across the border
+  (`pl.private.screen_closed`). Other areas get none, however dense they are.
+  The limit is the
   number of cells whose nets need 85% of the tracks across the border, for
   areas up to 32x32 GCells, by Rent's rule fitted to the design's own cells.
   It is updated until the density overflow is below 0.3.
 * **Pin density** (`pin_density=`, on by default; needs `routability` above 0):
   a second look near the end: where more nets must still leave an area than
-  95% of the tracks across its border, its cells take more space, at most four
+  85% of the tracks across its border, its cells take more space, at most four
   times. What is left in the result, counting all tracks, overflows whatever
   the routing: `place` lists it in warning PLC-0008.
 * **Cell padding** (`padding=`, default 1 site): free sites between
@@ -756,6 +759,15 @@ Every run ends with a quality report, printed and written to
   no layers yet and works with an estimate from the pattern routes; after layer
   assignment the real vias count, and new overflow is repaired.
   `db.model.user.stacked_via_tracks = false` turns this off.
+* **Short wires on M1**: routing starts on M2, but two pins of a net closer
+  than `gr.user.m1_length` are joined right on M1 if one of them is on M1, so
+  they need no via up. The limit is a multiple of the GCell side (`1x`, the
+  default) or a length (`1.5um`, `300dbu`); `0` turns it off. Two pins above M1 are
+  never joined that way. The wires lie on M1 tracks, may run both ways, and
+  take no capacity: a detailed router finds the way for wires this short. In
+  LEF designs both pins must be in the same row, because the power rails
+  between rows are on M1. A GCell whose pins all join pins in other GCells
+  needs no route. Not used with a contest's `.route` grid.
 * **Pin density**: where more nets must leave a window of 1x1 to 4x4 GCells
   than tracks cross its border, the excess overflows whatever the routes are;
   only moving cells helps. Rip-up and reroute does not work on that part once
@@ -763,6 +775,10 @@ Every run ends with a quality report, printed and written to
   while nets passing through still move away, and long connections are still
   rerouted for overflow elsewhere. The result says how much of the overflow it
   is and where the worst spot is (`gr.private.dense_spot_size = 0` turns it off).
+  Before routing (in placement), a single GCell also pays for its vias: nets
+  fill the lower layers first, and each one that climbs takes part of a track on
+  every layer it passes. GCells without room for the vias themselves, such as
+  cells under a macro, are listed apart (`DenseSpots::no_via_room`).
 * **Wirelength (3-D)**: HPWL (and weighted), routed length per layer, vias
   per cut layer.
 * **Maps** for heatmaps (GUI, dashboard): `density.util`,

@@ -46,6 +46,9 @@ struct DenseSpots {
   double via_excess = 0.0;
 };
 
+/// The pin GCells (RouteGraph::node()) of a net, sorted, each once.
+using NetPinNodes = std::function<void(Id, std::vector<int>&)>;
+
 struct DenseSpotOptions {
   int max_size = 4;
   /// Only windows of 1, 2, 3, 4, 6, 8, 12, 16, ... GCells, at steps of a quarter of their
@@ -64,10 +67,10 @@ struct DenseSpotOptions {
   bool routed = false;
   /// Count vias. Not if the graph has a routing's vias: its capacities know them then.
   bool vias = true;
+  /// Takes the GCells out of a net's sorted pin GCells where it needs no
+  /// track, such as pins joined on M1. Called from several threads at once.
+  NetPinNodes drop;
 };
-
-/// The pin GCells (RouteGraph::node()) of a net, sorted, each once.
-using NetPinNodes = std::function<void(Id, std::vector<int>&)>;
 
 /// `pins` is called from several threads at once.
 /// `high`: [layer][GCell] pins on that layer or above (empty: none), whose

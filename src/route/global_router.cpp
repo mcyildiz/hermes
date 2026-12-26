@@ -1,6 +1,7 @@
 #include "hermes/route/global_router.hpp"
 
 #include "local_route.hpp"
+#include "short_wires.hpp"
 #include "hermes/route/pin_access.hpp"
 #include "net_tree.hpp"
 
@@ -323,6 +324,7 @@ struct GlobalRouter::State {
 
   RouteGraph g;
   TrackMap tracks;  // of the graph's layers: where real wires go
+  ShortWires m1;    // and short ones on M1
   std::vector<std::uint8_t> shape_layer;  // per PinShapes entry (pin_layers())
   /// pin_nodes() and pin_masks() of all nets, only while route() runs: each of
   /// its stages needs them, and finding them touches every pin's cell.
@@ -335,6 +337,12 @@ struct GlobalRouter::State {
     };
     std::vector<Block> blocks;
   } pins;
+  // The same for the nets one update() reroutes (sorted), while it runs.
+  struct FewPins {
+    std::vector<Id> nets;
+    std::vector<std::size_t> begin;
+    std::vector<int> nodes;
+  } few_pins;
   bool routed = false;
   std::vector<std::vector<std::uint32_t>> edges;
   std::vector<std::vector<std::uint8_t>> layers;
@@ -387,7 +395,7 @@ struct GlobalRouter::State {
 
   State() { listener.s = this; }
   State(const State& o)
-      : g(o.g), tracks(o.tracks), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
+      : g(o.g), tracks(o.tracks), m1(o.m1), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
         macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), layered(o.layered), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
@@ -1464,7 +1472,17 @@ std::span<const std::uint32_t> pin_masks(const GlobalRouter::State& s, const Des
 void pin_nodes(const GlobalRouter::State& s, const Design& d, Id net, std::vector<int>& out) {
   constexpr std::size_t kB = GlobalRouter::State::PinCache::kBlock;
   const std::size_t n = static_cast<std::size_t>(net);
-  if (n / kB >= s.pins.blocks.size()) return pin_nodes(d, s.g, net, out);
+  if (n / kB >= s.pins.blocks.size()) {
+    const auto& f = s.few_pins;
+    if (const auto it = std::lower_bound(f.nets.begin(), f.nets.end(), net); it != f.nets.end() && *it == net) {
+      const std::size_t k = static_cast<std::size_t>(it - f.nets.begin());
+      out.assign(f.nodes.begin() + static_cast<std::ptrdiff_t>(f.begin[k]), f.nodes.begin() + static_cast<std::ptrdiff_t>(f.begin[k + 1]));
+      return;
+    }
+    pin_nodes(d, s.g, net, out);
+    s.m1.drop(d, s.g.grid(), net, out);
+    return;
+  }
   const auto& b = s.pins.blocks[n / kB];
   out.assign(b.nodes.begin() + b.begin[n % kB], b.nodes.begin() + b.begin[n % kB + 1]);
 }
@@ -1483,6 +1501,7 @@ void cache_pins(GlobalRouter::State& s, const Design& d, std::size_t nn) {
       const std::size_t n = k * Cache::kBlock + i;
       if (n < nn && !d.net(static_cast<Id>(n)).removed) {
         pin_nodes(d, s.g, static_cast<Id>(n), pins);
+        s.m1.drop(d, s.g.grid(), static_cast<Id>(n), pins);
         const auto m = pin_masks(s, d, static_cast<Id>(n), pins);
         if (!m.empty() && !high) {
           high = true;
@@ -1780,23 +1799,9 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   const int hl = s.tracks.hl, vl = s.tracks.vl;
   pin_nodes(s, d, net, nodes);
   if (s.edges[i].empty() && (nodes.size() != 1 || pin_key(nodes) != s.key[i])) return r;
-  pts.clear();
-  // A pin belongs to the GCell of its location; the spot where it is joined
-  // may lie in the next one.
-  const PinShapes* shapes = g.stack().source == "lef" ? d.pin_shapes().get() : nullptr;
-  for (Id p : d.net_pins(net)) {
-    const Point at = pin_location(d, p);
-    const auto [x, y] = g.grid().bin_of(at);
-    const std::int32_t q = shapes ? d.pin(p).shape : -1;
-    if (q < 0) {
-      pts.push_back({at, 0, x, y});
-      continue;
-    }
-    const PinSpot spot = pin_spot(s.tracks, at, shapes->of(q));
-    pts.push_back({spot.at, spot.layer, x, y});
-  }
+  route_pins_of(d, g.grid(), s.tracks, g.stack().source == "lef", net, pts);
   if (s.edges[i].empty()) {
-    route_local(s.tracks, pts, r);
+    route_local(s.tracks, s.m1, pts, r);
     return r;
   }
   runs.clear();
@@ -1806,7 +1811,7 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
     if (h) runs.push_back({true, g.node_y(a), g.node_x(a), g.node_x(b), l});
     else runs.push_back({false, g.node_x(a), g.node_y(a), g.node_y(b), l});
   });
-  route_pins(g.grid(), s.tracks, runs, pts, static_cast<std::uint32_t>(net), r);
+  route_pins(g.grid(), s.tracks, runs, pts, s.m1, static_cast<std::uint32_t>(net), r);
   return r;
 }
 
@@ -1847,7 +1852,9 @@ LocalWires local_wires(const GlobalRouter::State& s, const LocalRoute& r, Id net
   LocalWires w;
   if (!s.edges[static_cast<std::size_t>(net)].empty() || r.wires.empty()) return w;
   w.node = node;
+  const int lowest = std::min(s.tracks.hl, s.tracks.vl);
   for (const WireSegment& q : r.wires) {
+    if (q.layer < lowest) continue;  // M1 is not counted
     w.h += static_cast<std::uint32_t>(q.b.x - q.a.x);
     w.v += static_cast<std::uint32_t>(q.b.y - q.a.y);
   }
@@ -1952,6 +1959,13 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   u.pg_mar_factor = o.pg_mar_factor;
   u.stacked_via_tracks = o.stacked_via_tracks;
   return u;
+}
+
+/// How far apart pins joined on M1 may be, in DBU; 0 = no such wires.
+double m1_reach(const Design& d, const GlobalRouterOptions& o, const BinGrid& g) {
+  if (!d.route_grid().empty()) return 0.0;
+  if (o.m1_length > 0) return o.m1_length * (o.m1_in_dbu || d.dbu_per_micron() <= 0 ? 1.0 : d.dbu_per_micron());
+  return o.m1_gcells * static_cast<double>(std::min(g.bin_width(), g.bin_height()));
 }
 
 /// Index of a layer by name, else by the number at the end of the name (M2
@@ -2103,7 +2117,13 @@ RouteGraph GlobalRouter::empty_graph(const Design& design, bool via_room) const 
 }
 
 DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOptions& o) const {
-  return find_dense_spots(design, empty_graph(design, o.vias), o);
+  const RouteGraph g = empty_graph(design, o.vias);
+  const BinGrid& grid = g.grid();
+  const ShortWires m1(design, g.stack(), TrackMap(design, g.stack(), g.h_layers(), g.v_layers()), m1_reach(design, opts_, grid));
+  if (!m1.on() || o.drop) return find_dense_spots(design, g, o);
+  DenseSpotOptions with = o;
+  with.drop = [&](Id net, std::vector<int>& nodes) { m1.drop(design, grid, net, nodes); };
+  return find_dense_spots(design, g, with);
 }
 
 // ---------------------------------------------------------------------------
@@ -2831,6 +2851,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
   s.tracks = TrackMap(design, s.g.stack(), s.g.h_layers(), s.g.v_layers());
+  s.m1 = ShortWires(design, s.g.stack(), s.tracks, m1_reach(design, o, grid));
   s.shape_layer = pin_layers(s.tracks, s.g.stack().source == "lef" ? design.pin_shapes().get() : nullptr);
   const std::size_t nn = design.num_nets();
   s.edges.assign(nn, {});
@@ -3513,7 +3534,8 @@ bool GlobalRouter::routes_current(const Design& design) const {
   const GlobalRouterOptions& m = s.made_with;
   if (m.first_routing_layer != opts_.first_routing_layer || m.macro_blocked_layers != opts_.macro_blocked_layers ||
       m.local_net_tracks != opts_.local_net_tracks || m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor ||
-      m.stacked_via_tracks != opts_.stacked_via_tracks)
+      m.stacked_via_tracks != opts_.stacked_via_tracks || m.m1_gcells != opts_.m1_gcells || m.m1_length != opts_.m1_length ||
+      m.m1_in_dbu != opts_.m1_in_dbu)
     return false;
   const BinGrid g = gcell_grid(design);
   if (g.nx() != s.g.nx() || g.ny() != s.g.ny() || g.region() != s.g.grid().region()) return false;
@@ -3710,10 +3732,12 @@ RerouteResult GlobalRouter::reroute_region(const Design& design, const Rect& are
   req.report = report;
   const std::size_t nn = design.num_nets();
   std::vector<std::uint8_t> pick(nn, 0);
+  // The boxes leave out pins joined on M1: those are this close.
+  const int m1 = s.m1.on() ? 2 + static_cast<int>(s.m1.length() / std::max<Dbu>(1, std::min(s.g.grid().bin_width(), s.g.grid().bin_height()))) : 0;
   par::parallel_for(0, nn, 2048, [&](std::size_t lo, std::size_t hi) {
     std::vector<int> pins;
     for (std::size_t n = lo; n < hi; ++n) {
-      if (design.net(static_cast<Id>(n)).removed || !s.box[n].overlaps(F)) continue;
+      if (design.net(static_cast<Id>(n)).removed || !s.box[n].expanded(m1, s.g.nx(), s.g.ny()).overlaps(F)) continue;
       bool hit = false;
       for (std::uint32_t e : s.edges[n])
         if (s.edge_in(e, F)) {
@@ -3722,8 +3746,14 @@ RerouteResult GlobalRouter::reroute_region(const Design& design, const Rect& are
         }
       if (!hit) {
         pin_nodes(s, design, static_cast<Id>(n), pins);
-        if (pins.size() >= 2 || place_key(design, static_cast<Id>(n)) != s.place[n])
+        const bool moved = place_key(design, static_cast<Id>(n)) != s.place[n];
+        if (pins.size() >= 2 || moved)
           for (int p : pins) hit = hit || F.contains(s.g.node_x(p), s.g.node_y(p));
+        if (!hit && moved && m1 > 0)
+          for (Id p : design.net_pins(static_cast<Id>(n))) {
+            const auto [x, y] = s.g.grid().bin_of(pin_location(design, p));
+            hit = hit || F.contains(x, y);
+          }
       }
       pick[n] = hit;
     }
@@ -3783,11 +3813,42 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
     for (std::size_t n = 0; n < nn; ++n)
       if (changed[n]) (changed[n] == 1 ? cand : inside).push_back(static_cast<Id>(n));
   } else {
-    std::vector<int> pins;
-    for (Id n : s.dirty.ids())
-      if (const std::uint8_t c = static_cast<std::size_t>(n) < nn ? check(n, pins) : 0) (c == 1 ? cand : inside).push_back(n);
-    std::sort(cand.begin(), cand.end());
+    std::vector<Id> ids(s.dirty.ids().begin(), s.dirty.ids().end());
+    std::sort(ids.begin(), ids.end());
+    constexpr std::size_t kNets = 64;
+    struct Part {
+      std::vector<Id> cand, inside;
+      std::vector<std::size_t> sizes;
+      std::vector<int> nodes;
+    };
+    std::vector<Part> parts((ids.size() + kNets - 1) / kNets);
+    par::parallel_for_each(0, parts.size(), [&](std::size_t k) {
+      Part& q = parts[k];
+      std::vector<int> pins;
+      for (std::size_t i = k * kNets; i < std::min(ids.size(), (k + 1) * kNets); ++i) {
+        pins.clear();
+        const std::uint8_t c = static_cast<std::size_t>(ids[i]) < nn ? check(ids[i], pins) : 0;
+        if (c == 2) q.inside.push_back(ids[i]);
+        if (c != 1) continue;
+        q.cand.push_back(ids[i]);
+        q.sizes.push_back(pins.size());
+        q.nodes.insert(q.nodes.end(), pins.begin(), pins.end());
+      }
+    });
+    auto& f = s.few_pins;
+    f.begin.assign(1, 0);
+    for (const Part& q : parts) {
+      cand.insert(cand.end(), q.cand.begin(), q.cand.end());
+      inside.insert(inside.end(), q.inside.begin(), q.inside.end());
+      for (std::size_t z : q.sizes) f.begin.push_back(f.begin.back() + z);
+      f.nodes.insert(f.nodes.end(), q.nodes.begin(), q.nodes.end());
+    }
+    f.nets = cand;
   }
+  struct DropPins {
+    State& s;
+    ~DropPins() { s.few_pins = {}; }
+  } drop_pins{s};
   const std::size_t checked = all ? nn : s.dirty.size();
   s.dirty.clear();
   s.dirty_all = false;
@@ -4128,6 +4189,22 @@ void parse_gcell_tracks(const std::string& text, GlobalRouterOptions& r) {
   r.gcell_layer = w[1];
 }
 
+/// "1x" (GCell sides), "1.5um", "300dbu", or 0.
+void parse_m1_length(const std::string& text, GlobalRouterOptions& r) {
+  std::string t;
+  for (char c : text)
+    if (!std::isspace(static_cast<unsigned char>(c))) t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  std::size_t n = t.size();
+  while (n > 0 && std::isalpha(static_cast<unsigned char>(t[n - 1]))) --n;
+  const std::string unit = t.substr(n);
+  const double v = n > 0 ? OptionValue::number(t.substr(0, n)) : -1.0;
+  if (n == 0 || !(v >= 0) || (unit != "x" && unit != "um" && unit != "dbu" && !(unit.empty() && v == 0)))
+    throw ConfigError("expected a multiple of the GCell side such as 1x, or a length such as 1.5um or 300dbu, or 0, got '" + text + "'");
+  r.m1_gcells = unit == "x" ? v : 0.0;
+  r.m1_length = unit == "x" ? 0.0 : v;
+  r.m1_in_dbu = unit == "dbu";
+}
+
 const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, [](auto& o) {
   using R = GlobalRouterOptions;
   o.user("grid_x", &R::grid_x, "GCells across; 0 = automatic", at_least(0)).shorts({"grid"});
@@ -4140,6 +4217,14 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
       .shorts({"gcell_tracks"});
   o.user("local_net_tracks", &R::local_net_tracks, "Nets inside one GCell use up tracks").shorts({"local_net_tracks"});
   o.user("first_routing_layer", &R::first_routing_layer, "Lowest layer used for routing; 0 = the bottom one", at_least(0));
+  o.custom(OptionLevel::User, "m1_length", "LENGTH",
+           [](R& r, const OptionValue& v) { parse_m1_length(v.as_text(), r); },
+           [](const R& r) {
+             if (r.m1_length > 0) return std::format("{:.6g}{}", r.m1_length, r.m1_in_dbu ? "dbu" : "um");
+             return r.m1_gcells > 0 ? std::format("{:.6g}x", r.m1_gcells) : std::string("0");
+           },
+           "Join pins closer than this on M1 if one of them is on it, without counting tracks: 1x = one GCell side, or a length such as 1.5um or 300dbu; 0 = off")
+      .shorts({"m1_length"});
   o.user("max_iterations", &R::max_iterations, "Most rip-up and reroute iterations of a full route", at_least(0)).shorts({"rrr_iters"});
   o.user("stall_iterations", &R::stall_iterations, "Stop when this many iterations gain too little; 0 = never", at_least(0));
   o.user("stall_min_gain", &R::stall_min_gain, "The overflow reduction those iterations must reach (0.03 = 3%)", at_least(0));

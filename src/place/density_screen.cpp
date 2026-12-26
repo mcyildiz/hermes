@@ -30,7 +30,8 @@ struct Sums {
 
 }  // namespace
 
-DensityScreen density_screen(const Design& d, const RouteGraph& graph, const RowArea& rows, int max_size, double usable, double closed) {
+DensityScreen density_screen(const Design& d, const GlobalRouter& router, const RowArea& rows, int max_size, double usable, double closed) {
+  const RouteGraph graph = router.empty_graph(d);
   DensityScreen r;
   r.grid = graph.grid();
   const BinGrid& g = r.grid;
@@ -102,7 +103,7 @@ DensityScreen density_screen(const Design& d, const RouteGraph& graph, const Row
 
   // Nets that must leave each window now, where they take over kKnown of the tracks.
   constexpr double kKnown = 0.5;
-  const DenseSpots now = find_dense_spots(d, graph, {.max_size = max_size, .coarse = true, .usable = kKnown, .vias = false});
+  const DenseSpots now = router.dense_spots(d, {.max_size = max_size, .coarse = true, .usable = kKnown, .vias = false});
   std::vector<std::vector<const DenseSpot*>> known(static_cast<std::size_t>(max_size) + 1);
   for (const DenseSpot& w : now.spots) known[static_cast<std::size_t>(w.size)].push_back(&w);
 

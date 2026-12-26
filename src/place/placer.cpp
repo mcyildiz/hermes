@@ -835,6 +835,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     constexpr double kSpread = 0.06;  // no update before the density overflow fell by this
     double screen_overflow = 1.0;
     std::vector<float> screen_limits;
+    bool screened = false;  // the last screen set limits
     for (int it = 1; it <= opts_.max_iterations; ++it) {
       if (ctl && ctl->cancelled()) {
         res.cancelled = true;
@@ -886,7 +887,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
         last_screen = it;
         screen_overflow = gp.overflow();
         gp.write_back();
-        DensityScreen s = density_screen(design, router->empty_graph(design), gp.rows(), opts_.screen_window, opts_.screen_usable, opts_.screen_closed);
+        DensityScreen s = density_screen(design, *router, gp.rows(), opts_.screen_window, opts_.screen_usable, opts_.screen_closed);
         // Limits follow the cells and the cells the limits: change them gradually.
         if (screen_limits.size() == s.cells_per_area.size() && !s.empty())
           for (std::size_t i = 0; i < screen_limits.size(); ++i) {
@@ -895,8 +896,11 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
           }
         screen_limits = s.cells_per_area;
         const double used = gp.set_screen(s);
-        gp.set_inflation(state_.inflation);
-        changed = true;
+        if (used > 0.0 || screened) {  // else there was and is no limit
+          gp.set_inflation(state_.inflation);
+          changed = true;
+        }
+        screened = used > 0.0;
         HLOG_VERBOSE(log_rd, "density screen: nets = {:.3g} * cells^{:.3f}, takes {:.1f}% of the free room", s.rent_c, s.rent_p, 100.0 * used);
         clock.stage("global placement");
       }

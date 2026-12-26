@@ -122,6 +122,15 @@ struct GlobalRouterOptions {
   /// of a track there (stacked_via_demand()). Rip-up and reroute has no layers
   /// yet: it works with an estimate from the pattern routes.
   bool stacked_via_tracks = true;
+  /// Two pins of a net closer than this may be joined on the lowest metal (M1)
+  /// if one of them is on it, although routing starts on first_routing_layer.
+  /// Such wires take no tracks. The limit is m1_gcells times the GCell side,
+  /// or, if m1_length > 0, that length: in microns, or with m1_in_dbu (and
+  /// where the design has no microns) in design units. Both 0: off. Not used
+  /// with a contest's .route grid, which wants every pin's GCell reached.
+  double m1_gcells = 1.0;
+  double m1_length = 0.0;
+  bool m1_in_dbu = false;
 
   // --- Routing --------------------------------------------------------------
   int initial_rounds = 8;           ///< Pattern-route rounds (each reads the usage of the previous ones).
@@ -314,7 +323,9 @@ class GlobalRouter {
   // --- Incremental ------------------------------------------------------------
   RerouteResult reroute(const Design& design, const RerouteRequest& req, RunControl* ctl = nullptr);
   /// Reroutes, inside `area`, every net that has a pin in it or a route
-  /// through it. Routes outside `area` are untouched.
+  /// through it. Routes outside `area` are untouched. A net that would need
+  /// new wire outside keeps its route until update(): one with a pin outside
+  /// that was joined on M1 to a pin that has moved away, too.
   RerouteResult reroute_region(const Design& design, const Rect& area, bool repair = true,
                                RunControl* ctl = nullptr, bool report = false);
   /// Brings the routes up to date with the design: routes new nets, drops

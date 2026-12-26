@@ -618,6 +618,21 @@ iteration in which it overflows. Routing stops at zero overflow, after
 `gr.user.max_iterations` (100), or when `gr.user.stall_iterations` iterations
 gain less than `gr.user.stall_min_gain`.
 
+**Shorter wires.** After that, one round (`gr.user.shorten_passes`) takes out each
+connection of the nets that are longer than the half-perimeter of their pins
+and joins the two parts again by the shortest way over free tracks, from any
+point to any point. It removes detours that are no longer needed and never adds
+overflow. In both searches a bend costs as much as one GCell of wire
+(`gr.private.maze_bend_cost`), because it needs a via.
+
+**Layers.** The layers of all wires of a net are chosen together, by dynamic
+programming over its tree, so that its vias are counted where wires and pins
+meet. Nets with many pins for little wire choose first, because they gain most
+from the low layers. A nearly full track costs up to `gr.private.layer_fill`
+vias, and a long run one layer too low `gr.private.layer_length`, so long wires
+still tend to go up. `gr.user.layer_passes = 1` lets every net choose again: a
+little fewer vias for about twice the time of this step.
+
 **Nets inside one GCell** have no edge in the GCell graph. They get a Steiner
 tree on their real pin positions, with L shapes that share wire, on the lowest
 routing layer of each direction. By default they take no tracks from the graph.

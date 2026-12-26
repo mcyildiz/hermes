@@ -33,8 +33,9 @@
 // overlap, then committed one by one in a fixed order. A route that would
 // overflow an edge on which the chunk's earlier commits took tracks is
 // dropped and the net retried in the next chunk. Costs are updated between
-// chunks, so the result does not depend on the thread count. Finally each straight run of a net is put on the layer of
-// its direction with the least overflow, then the least utilization.
+// chunks, so the result does not depend on the thread count. Then connections
+// that can be shorter over free tracks are made so, and the layers of each net
+// are chosen together for the fewest vias without overflow.
 //
 // Nets with all pins in one GCell have no edge in that graph. They get a
 // Steiner tree on their real pin positions, with L shapes that share wire, on
@@ -151,7 +152,12 @@ struct GlobalRouterOptions {
   int max_retries = 8;              ///< Conflicts after which a net's route is taken anyway.
   double bend_cost = 0.5;           ///< Pattern route: cost per bend (fewer vias).
   int big_net_pins = 64;            ///< Larger nets search from the connection's pin only, not the tree.
+  double maze_bend_cost = 1.0;      ///< Rip-up and reroute: cost per bend (fewer vias).
+  int shorten_passes = 1;           ///< After it: rounds that shorten wires where tracks are free (no new overflow).
   bool layer_assignment = true;
+  int layer_passes = 0;             ///< Layer assignment: more rounds in which every net chooses its layers again.
+  double layer_fill = 1.0;          ///< Layer assignment: cost of the last free track of a layer, in vias.
+  double layer_length = 0.25;       ///< Layer assignment: cost, in vias, per layer a run is off the one for its length.
 
   // --- Incremental ------------------------------------------------------------
   int repair_margin = 4;            ///< GCells around rerouted nets searched for overflow to repair.

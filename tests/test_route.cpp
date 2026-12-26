@@ -702,6 +702,7 @@ void test_dense_spots() {
   const RouteGraph& g = *r.graph();
   const DenseSpots after = find_dense_spots(d, g), routed = find_dense_spots(d, g, {.routed = true});
   CHECK(after.overflow > 0 && after.overflow <= res.total_overflow + 1e-3);
+  CHECK(res.pin_overflow == after.overflow && res.dense_spots == after.spots.size());
   CHECK(routed.overflow == after.overflow && routed.spots.size() == after.spots.size());
   std::size_t want = 0;
   std::vector<std::vector<int>> pins;
@@ -725,8 +726,21 @@ void test_dense_spots() {
       }
   CHECK(after.spots.size() == want);
   std::printf("  %zu dense windows, overflow at least %.0f of %.0f; %zu before routing\n", want, after.overflow, res.total_overflow, found.spots.size());
+  // Left alone at the pins, the router ends sooner and about as good; the
+  // result does not depend on the threads.
+  CHECK(all_connected(d, r) && usage_consistent(d, r));
+  GlobalRouterOptions o = opts();
+  o.dense_spot_size = 0;
+  GlobalRouter off(o);
+  const GlobalRouteResult plain = off.route(d);
+  CHECK(plain.pin_overflow == 0.0);
+  CHECK(res.total_overflow <= 1.1 * plain.total_overflow);
+  std::printf("  overflow %.0f, %.0f if rerouted at the pins, too\n", res.total_overflow, plain.total_overflow);
+  const auto want_routes = routes(d, r);
   par::set_num_threads(1);
   CHECK(r.dense_spots(d).overflow == found.overflow);
+  r.route(d);
+  CHECK(routes(d, r) == want_routes);
   par::set_num_threads(0);
   // One GCell holds everything: nothing has to leave.
   GlobalRouterOptions one = opts(1);
@@ -1830,8 +1844,9 @@ void test_layers_of_whole_nets() {
 
 // Shortening keeps every net connected, saves wire and never adds overflow.
 void test_shorten_wires() {
-  Design d = make(20000, 1100);
-  GlobalRouterOptions o = opts();
+  Design d = make(20000, 1500);
+  // Without the vias' tracks: those follow the layers, which are chosen later.
+  GlobalRouterOptions o = opts_wires_only();
   o.shorten_passes = 0;
   GlobalRouter off(o);
   o.shorten_passes = 2;

@@ -745,6 +745,13 @@ Every run ends with a quality report, printed and written to
   no layers yet and works with an estimate from the pattern routes; after layer
   assignment the real vias count, and new overflow is repaired.
   `db.model.user.stacked_via_tracks = false` turns this off.
+* **Pin density**: where more nets must leave a window of 1x1 to 4x4 GCells
+  than tracks cross its border, the excess overflows whatever the routes are;
+  only moving cells helps. Rip-up and reroute does not work on that part once
+  no track of the border is free: a net with a pin inside keeps its way out,
+  while nets passing through still move away, and long connections are still
+  rerouted for overflow elsewhere. The result says how much of the overflow it
+  is and where the worst spot is (`gr.private.dense_spot_size = 0` turns it off).
 * **Wirelength (3-D)**: HPWL (and weighted), routed length per layer, vias
   per cut layer.
 * **Maps** for heatmaps (GUI, dashboard): `density.util`,

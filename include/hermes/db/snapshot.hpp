@@ -79,6 +79,10 @@ class DesignSnapshot {
   std::span<const Row> rows() const { return topo_->rows; }
   std::span<const RoutingLayer> routing_layers() const { return topo_->routing_layers; }
   std::span<const RouteRule> route_rules() const { return topo_->route_rules; }
+  /// The pin's shapes, relative to pin_location() (empty: just a point).
+  std::span<const PinShapes::Box> pin_boxes(Id pin) const {
+    return topo_->pin_shapes ? topo_->pin_shapes->of(this->pin(pin).shape) : std::span<const PinShapes::Box>{};
+  }
 
   std::size_t num_cells() const { return cells_.size(); }
   std::size_t num_nets() const { return nets_.size(); }
@@ -143,6 +147,7 @@ class DesignSnapshot {
     std::vector<Row> rows;
     std::vector<RoutingLayer> routing_layers;
     std::vector<RouteRule> route_rules;
+    std::shared_ptr<const PinShapes> pin_shapes;
   };
 
   std::uint64_t version_ = 0;

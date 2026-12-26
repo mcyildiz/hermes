@@ -18,11 +18,13 @@
 // the same routed state.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -34,6 +36,7 @@
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/route/global_router.hpp"
+#include "hermes/route/pin_access.hpp"
 #include "hermes/route/tracks.hpp"
 
 using namespace hermes;
@@ -98,6 +101,47 @@ void report_tracks(const Design& d, const GlobalRouter& r) {
   }
   std::printf("tracks: %zu wires on a track, %zu off; %zu short pieces at %zu pins (%zu above M2), %.4g long together, longest %lld (pitch %.4g)\n",
               on, off, pieces, pinned, high, sum, static_cast<long long>(longest), g.stack().layers[static_cast<std::size_t>(t.jog)].pitch);
+}
+
+/// How pins are joined: by their metal, tracks through the spot, and margin.
+void report_pins(const Design& d, const GlobalRouter& r) {
+  if (!d.pin_shapes()) return;
+  const RouteGraph& g = *r.graph();
+  const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
+  std::map<int, std::array<std::size_t, 9>> n;
+  std::size_t points = 0, lost = 0;
+  std::vector<WireSegment> w;
+  std::vector<ViaShape> v;
+  for (Id net = 0; net < static_cast<Id>(d.num_nets()); ++net) {
+    if (d.net_pins(net).size() < 2) continue;
+    w.clear();
+    v.clear();
+    r.net_shapes(d, net, w, &v);
+    const bool check = d.net_pins(net).size() <= 200;
+    Point first;
+    int layer = -1;  // of the net's first pin; pins on one spot need no metal
+    for (Id p : d.net_pins(net)) {
+      const auto boxes = d.pin_shapes()->of(d.pin(p).shape);
+      if (boxes.empty()) {
+        ++points;
+        continue;
+      }
+      const PinSpot s = pin_spot(t, pin_location(d, p), boxes);
+      ++n[s.layer][static_cast<std::size_t>(3 * s.fit + s.room)];
+      const auto on = [&](const WireSegment& q) {
+        return q.layer == s.layer && s.at.x >= q.a.x && s.at.x <= q.b.x && s.at.y >= q.a.y && s.at.y <= q.b.y;
+      };
+      const bool here = layer < 0 || (s.at == first && s.layer == layer);
+      if (layer < 0) first = s.at, layer = s.layer;
+      if (here && w.empty() && v.empty()) continue;
+      lost += check && std::none_of(v.begin(), v.end(), [&](const ViaShape& q) { return q.at == s.at && q.from <= s.layer && q.to >= s.layer; }) &&
+              std::none_of(w.begin(), w.end(), on);
+    }
+  }
+  std::printf("pins: %zu points, %zu not joined on their layer. By margin: under half a wire / half a wire / half a track\n", points, lost);
+  for (const auto& [l, c] : n)
+    std::printf("  %-8s crossing %zu / %zu / %zu   one track %zu / %zu / %zu   none %zu / %zu / %zu\n",
+                g.stack().layers[static_cast<std::size_t>(l)].name.c_str(), c[6], c[7], c[8], c[3], c[4], c[5], c[0], c[1], c[2]);
 }
 
 }  // namespace
@@ -210,6 +254,7 @@ int main(int argc, char** argv) {
     if (t == threads.back()) best = std::move(r);
   }
   report_tracks(d, best);
+  report_pins(d, best);
   if (full_only) return 0;
   // GCell size sweep at the last thread count.
   std::printf("\nGCell size (threads %d)\n", par::num_threads());

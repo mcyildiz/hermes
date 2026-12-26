@@ -1,6 +1,7 @@
 #include "hermes/route/global_router.hpp"
 
 #include "local_route.hpp"
+#include "hermes/route/pin_access.hpp"
 #include "net_tree.hpp"
 
 #include <algorithm>
@@ -1445,7 +1446,7 @@ void gcell_route(const Design& d, const GlobalRouter::State& s, Id net, std::spa
 /// The reference is valid until the thread's next call.
 const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id net) {
   thread_local LocalRoute r;
-  thread_local std::vector<Point> pts;
+  thread_local std::vector<RoutePin> pts;
   thread_local std::vector<int> nodes;
   thread_local std::vector<GcellRun> runs;
   thread_local std::vector<std::size_t> hs, vs;
@@ -1458,7 +1459,20 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   pin_nodes(d, g, net, nodes);
   if (s.edges[i].empty() && (nodes.size() != 1 || pin_key(nodes) != s.key[i])) return r;
   pts.clear();
-  for (Id p : d.net_pins(net)) pts.push_back(pin_location(d, p));
+  // A pin belongs to the GCell of its location; the spot where it is joined
+  // may lie in the next one.
+  const PinShapes* shapes = g.stack().source == "lef" ? d.pin_shapes().get() : nullptr;
+  for (Id p : d.net_pins(net)) {
+    const Point at = pin_location(d, p);
+    const auto [x, y] = g.grid().bin_of(at);
+    const std::int32_t q = shapes ? d.pin(p).shape : -1;
+    if (q < 0) {
+      pts.push_back({at, 0, x, y});
+      continue;
+    }
+    const PinSpot spot = pin_spot(s.tracks, at, shapes->of(q));
+    pts.push_back({spot.at, spot.layer, x, y});
+  }
   if (s.edges[i].empty()) {
     route_local(s.tracks, pts, r);
     return r;

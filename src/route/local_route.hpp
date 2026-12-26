@@ -8,6 +8,11 @@
 // about half a pitch joins it to the nearest one, on TrackMap::jog (M2, or M1
 // if wires use it), never higher. From there vias go up to the net's wire.
 //
+// Pins on higher layers are joined on their own layer: by a wire on it, along
+// the track through the pin, or by a via to a wire of the next layer whose
+// track crosses the pin. Only one that no track crosses needs vias down to
+// TrackMap::jog and the short piece there.
+//
 // route_local(): nets whose pins all lie in one GCell. The GCell graph has no
 // edge for them: a Steiner tree whose L shapes are chosen together to share
 // wire, on the lowest routing layer of each direction.
@@ -27,14 +32,21 @@ namespace hermes {
 
 struct LocalRoute {
   std::vector<WireSegment> wires;  ///< No two overlap; they may cross or touch. Widths are left 0.
-  std::vector<ViaShape> vias;      ///< Pins are on layer 0.
+  std::vector<ViaShape> vias;      ///< Down (or up) to the layers of the pins.
   long long length() const;
   std::uint32_t via_count() const;
 };
 
+/// A place to connect: on a pin (pin_spot()), on metal `layer`.
+struct RoutePin {
+  Point at;
+  int layer = 0;
+  int gx = 0, gy = 0;  ///< GCell the graph's route has for it (route_pins()).
+};
+
 /// Routes pins at `pins` (any order, repeats allowed). The result depends
 /// only on the set of positions. Fewer than two distinct ones: empty.
-void route_local(const TrackMap& tracks, std::span<const Point> pins, LocalRoute& out);
+void route_local(const TrackMap& tracks, std::span<const RoutePin> pins, LocalRoute& out);
 
 /// A straight piece of a route on the GCell graph, on one layer: GCells lo to
 /// hi (lo < hi) of row `at` (horizontal) or column `at`.
@@ -47,7 +59,7 @@ struct GcellRun {
 /// ordered by `at`, then `lo`. Pins in a GCell the route does not reach are
 /// left out. `seed` (the net id) spreads the wires of different nets where
 /// their position does not matter.
-void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs, std::span<const Point> pins,
-                std::uint32_t seed, LocalRoute& out);
+void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs,
+                std::span<const RoutePin> pins, std::uint32_t seed, LocalRoute& out);
 
 }  // namespace hermes

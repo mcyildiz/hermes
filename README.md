@@ -43,7 +43,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
 | `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
-| `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted (see Congestion) |
+| `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [clock=PS]` | STA on the current placement: WNS / TNS |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
@@ -696,9 +696,10 @@ Every run ends with a quality report, printed and written to
   target density and above 100%.
 * **Congestion (3-D)**: one model for everything, the GCell *track* model of
   `route/route_usage.hpp`. Per metal layer and GCell, capacity is the number
-  of tracks crossing it (extent / pitch, reduced under blockages and
-  power/ground metal, see below) and demand
-  is the wire length on that layer inside it divided by the GCell length.
+  of tracks crossing it (extent / pitch, less those that macros, cell
+  obstructions and power/ground metal block, see below) and demand
+  is the wire length on that layer inside it divided by the GCell length,
+  plus the vias that pass through the layer.
   Per layer: capacity, demand, overflow, average and max utilization,
   overflowed GCells; totals per direction, ACE(0.5/1/2/5%) and RC (DAC 2012
   style, on GCells), the 10 worst GCells, and the RUDY estimate the placer
@@ -719,6 +720,24 @@ Every run ends with a quality report, printed and written to
   share of the tracks free: `db.model.user.pg_reserve = 20`, or one percentage per
   layer from the bottom, `[0, 0, 10, 10, 20, 20]`. The factor is
   `db.model.user.pg_mar_factor`; `global_route` takes both by their short names.
+* **Obstructions** (LEF MACRO OBS, and the power/ground pins of the cells) take
+  tracks in the same way, shape by shape and layer by layer, each with its
+  spacing: the layer's minimum spacing for OBS (`USEMINSPACING OBS OFF`,
+  `SPACING` and `DESIGNRULEWIDTH` are honored). Metal of PG shapes and cells
+  on the same track counts once. The edge between two GCells has the tracks
+  that are open from one center to the other. The pins of a macro that blocks
+  every layer stay reachable: one track from the nearest side for each. Macros
+  without OBS in the library, and all macros of Bookshelf designs, block the
+  lowest `db.model.user.macro_blocked_layers` layers (4) completely, or the
+  layers that the route file lists.
+* **Stacked vias**: a via that passes through a layer on which its net has no
+  wire takes part of a track there: the shortest metal the layer allows
+  (minimum area / width) plus the end-of-line spacing, over the GCell's
+  length. It counts as one track wide, also where it is off track because the
+  layers have different pitches; the vias are not moved. Rip-up and reroute has
+  no layers yet and works with an estimate from the pattern routes; after layer
+  assignment the real vias count, and new overflow is repaired.
+  `db.model.user.stacked_via_tracks = false` turns this off.
 * **Wirelength (3-D)**: HPWL (and weighted), routed length per layer, vias
   per cut layer.
 * **Maps** for heatmaps (GUI, dashboard): `density.util`,

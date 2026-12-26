@@ -10,10 +10,12 @@
 //
 //   capacity(layer, g) = tracks crossing GCell g in the layer's direction
 //                        (GCell height / pitch for a horizontal layer),
-//                        reduced under blockages and by the tracks that
-//                        power/ground metal takes (src/route/pg_capacity.hpp)
+//                        less those that macros, cell obstructions and
+//                        power/ground metal block (src/route/blocked_tracks.hpp)
 //   demand(layer, g)   = wire length on the layer inside g / GCell length
-//                        along the direction (1.0 = one full track used)
+//                        along the direction (1.0 = one full track used),
+//                        plus the metal of vias that pass through the layer
+//                        (stacked_via_demand())
 //
 // Today the global router is a stub (star decomposition, L-shapes, no layer
 // assignment, no rip-up), so build_route_usage() adds a greedy, congestion-
@@ -67,7 +69,8 @@ struct RouteUsageOptions {
   /// Layers below this index carry no routing (0-based; 1 = M1 is pin access
   /// only). Ignored with a route file, whose capacities say it.
   int first_routing_layer = 1;
-  /// Macros block layers [0, macro_blocked_layers) (clamped so the top two
+  /// Macros without obstructions in the library (every macro of a Bookshelf
+  /// design) block layers [0, macro_blocked_layers) (clamped so the top two
   /// layers stay open). Ignored with a route file that lists blockages.
   int macro_blocked_layers = 4;
   /// Share of each layer's tracks kept free for power/ground on designs that
@@ -80,6 +83,9 @@ struct RouteUsageOptions {
   /// one (minimum area / width) fits between its two end-of-line spacings.
   /// Shorter ones are legal but too hard for a router to hit.
   double pg_mar_factor = 2.0;
+  /// Count vias that pass through a layer on which their net has no wire
+  /// (stacked_via_demand()).
+  bool stacked_via_tracks = true;
 };
 
 /// The layer stack for a design: LEF routing layers, else the route file's
@@ -111,14 +117,25 @@ struct RouteUsage3D {
 BinGrid route_gcell_grid(const Design& d, const RouteUsageOptions& o = {});
 
 /// Capacity in tracks per [layer][gcell] on `grid`: tracks of the layer's
-/// direction crossing the GCell, reduced by blockages (route-file blockages,
-/// else macros on the lowest layers) and by power/ground: the PG shapes of
-/// the design, or RouteUsageOptions::pg_reserve. GCells blocked to within 1e-4 of fully
-/// get exactly 0 (no near-zero capacities that blow up utilization). The
+/// direction crossing the GCell, less those that metal in the way blocks, each
+/// shape with its spacing: obstructions and power/ground pins of the cells
+/// (LEF OBS), whole macros where there are none (route-file blockages, else
+/// the lowest layers), and power/ground: the PG shapes of the design, or
+/// RouteUsageOptions::pg_reserve. Fully blocked GCells get exactly 0. The
 /// global router and build_route_usage() share it, so routed and estimated
-/// usage have the same capacities.
+/// usage have the same capacities. `edge`, if given, gets the tracks open from
+/// each GCell's center to the next GCell's center along the layer (0 for the
+/// last one), not rounded.
 std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack& stack, const BinGrid& grid,
-                                               const RouteUsageOptions& o = {});
+                                               const RouteUsageOptions& o = {},
+                                               std::vector<std::vector<float>>* edge = nullptr);
+
+/// Tracks of a GCell that a via takes on a layer its net only passes through:
+/// a via needs metal there of the layer's minimum area (at least a square of
+/// the wire's width) and the end-of-line spacing to the next wire, over the
+/// length of a GCell. One track wide, also where the via is off track because
+/// the pitches of the layers differ.
+double stacked_via_demand(const Design& d, const LayerStack& stack, const BinGrid& grid, int layer);
 
 /// Estimated usage without a router (used by the QoR report when no routed
 /// usage is given). Routes every net as the old stub router did (star from the driver,

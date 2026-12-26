@@ -292,6 +292,75 @@ void test_pad_ring_is_fixed() {
 }
 
 /// PG metal of SPECIALNETS: wires, shapes, vias, layer rules, .hdb round trip.
+// MACRO OBS and power/ground pins: every shape, from the cell's corner.
+void test_obstructions() {
+  LefLibrary lib = sample_lib();
+  CHECK(lib.obs_min_spacing);
+  const std::string def =
+      "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+      "COMPONENTS 3 ;\n- r RAM + FIXED ( 10000 20000 ) N ;\n- i INV + PLACED ( 0 0 ) N ;\n- n NAND2 + PLACED ( 2000 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n";
+  Design d = read_def_string(def, lib);
+  const auto ms = d.master_shapes();
+  CHECK(ms != nullptr);
+  if (!ms) return;
+  const auto of = [&](const MasterShapes& s, const Design& e, const char* cell) {
+    return s.masters[static_cast<std::size_t>(e.cell_master_ids()[static_cast<std::size_t>(e.find_cell(cell))])];
+  };
+  const auto has = [&](const MasterShapes& s, const MasterShapes::Master& m, const Rect& r, int layer, Dbu rule, Dbu spacing) {
+    int n = 0;
+    for (std::uint32_t k = m.begin; k < m.end; ++k) {
+      const auto& q = s.shapes[k];
+      n += q.box.xlo == r.xlo && q.box.ylo == r.ylo && q.box.xhi == r.xhi && q.box.yhi == r.yhi && q.layer == layer && q.rule_width == rule && q.spacing == spacing;
+    }
+    return n;
+  };
+  const auto check = [&](const MasterShapes& s, const Design& e) {
+    // ORIGIN 1 2 moves all shapes of the RAM.
+    const auto ram = of(s, e, "r");
+    CHECK(ram.has_obs && ram.width == 20000 && ram.height == 10000);
+    CHECK(has(s, ram, {0, 0, 20000, 10000}, 0, 0, -1) == 1);
+    CHECK(has(s, ram, {2000, 3000, 3000, 4000}, 1, 0, 300) == 1);       // SPACING
+    CHECK(has(s, ram, {9000, 2800, 9200, 5200}, 1, 0, -1) == 0);
+    CHECK(has(s, ram, {6800, 2800, 9200, 3200}, 1, 0, -1) == 1);        // PATH, 0.4 wide
+    CHECK(has(s, ram, {8800, 2800, 9200, 5200}, 1, 0, -1) == 1);
+    int grid = 0;                                                      // ITERATE 2 x 3
+    for (Dbu x : {11000, 12000})
+      for (Dbu y : {3000, 5000, 7000}) grid += has(s, ram, {x, y, x + 500, y + 1000}, 1, 0, -1);
+    CHECK(grid == 6);
+    CHECK(has(s, ram, {12950, 7950, 13050, 8050}, 0, 0, -1) == 1 && has(s, ram, {12950, 7950, 13050, 8050}, 1, 0, -1) == 1);  // VIA
+    CHECK(has(s, ram, {1000, 2000, 1500, 10000}, 1, -1, -1) == 1);      // ground pin: real metal
+    double area = 0.0;                                                 // POLYGON, as rectangles
+    for (std::uint32_t k = ram.begin; k < ram.end; ++k)
+      if (s.shapes[k].rule_width == 500) area += static_cast<double>(s.shapes[k].box.width()) * static_cast<double>(s.shapes[k].box.height());
+    CHECK(area == 3e6);
+    // The cut layer and the signal pins are left out.
+    int metal2 = 0;
+    for (std::uint32_t k = ram.begin; k < ram.end; ++k) metal2 += s.shapes[k].layer == 1 && s.shapes[k].rule_width != 500;
+    CHECK(metal2 == 1 + 2 + 6 + 1 + 1);
+    const auto inv = of(s, e, "i");
+    CHECK(inv.has_obs && inv.end - inv.begin == 2 && has(s, inv, {250, 200, 350, 1800}, 0, 0, -1) == 1);
+    const auto nand = of(s, e, "n");
+    CHECK(!nand.has_obs && nand.begin == nand.end);
+  };
+  check(*ms, d);
+  // Copies share them; a design file keeps them.
+  const Design copy = d;
+  CHECK(copy.master_shapes() == ms);
+  const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_obs.hdb").string();
+  save_design(d, path);
+  const Design e = load_design(path);
+  std::filesystem::remove(path);
+  CHECK(e.master_shapes() != nullptr);
+  if (e.master_shapes()) check(*e.master_shapes(), e);
+  // USEMINSPACING OBS OFF: spacing as next to metal of that size.
+  lib.obs_min_spacing = false;
+  const Design real = read_def_string(def, lib);
+  CHECK(has(*real.master_shapes(), of(*real.master_shapes(), real, "r"), {0, 0, 20000, 10000}, 0, -1, -1) == 1);
+  LefLibrary off;
+  read_lef_string("VERSION 5.8 ;\nUSEMINSPACING OBS OFF ;\nUSEMINSPACING PIN ON ;\nEND LIBRARY\n", off);
+  CHECK(!off.obs_min_spacing);
+}
+
 void test_pg_network() {
   const LefLibrary lib = sample_lib();
   const std::string def =
@@ -511,6 +580,7 @@ int main() {
       {"cell_edge_rules", test_cell_edge_rules},
       {"pad_ring_is_fixed", test_pad_ring_is_fixed},
       {"pg_network", test_pg_network},
+      {"obstructions", test_obstructions},
       {"flow_on_sample", test_flow_on_sample},
       {"big_design", test_big_design},
   };

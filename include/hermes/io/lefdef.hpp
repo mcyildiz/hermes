@@ -7,8 +7,9 @@
 //        NONDEFAULTRULE (layer widths and spacings), the cell edge spacing
 //        properties (LEF58_CELLEDGESPACINGTABLE, LEF58_EDGETYPE for left and
 //        right edges), SITE (size), MACRO (class, size, origin, pin direction/use and
-//        pin shapes), VIA (metal shapes). Other technology sections (VIARULE,
-//        SPACING, ...) and OBS are skipped.
+//        pin shapes, OBS), USEMINSPACING OBS, VIA (metal shapes). Other
+//        technology sections (VIARULE, SPACING, ...) are skipped.
+//        OBS and power/ground pins become Design::master_shapes().
 //   DEF: DESIGN, UNITS, DIEAREA, ROW, TRACKS, NONDEFAULTRULES (layer widths and
 //        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
 //        NONDEFAULTRULE), VIAS and SPECIALNETS (power/ground wires, vias,
@@ -52,6 +53,16 @@ using StringMap = std::unordered_map<std::string, V, StringHash, std::equal_to<>
 
 enum class PinUse : unsigned char { Signal, Clock, Power, Ground, Analog, Other };
 
+/// Metal in a LEF MACRO: a rectangle, polygon or path (as rectangles), or a
+/// via, in microns from the macro's lower-left corner.
+struct LefShape {
+  std::string layer;                 ///< Empty for a via.
+  std::vector<double> points;        ///< x0 y0 x1 y1 ...: two corners, the corners of a polygon, or a via's place.
+  std::string via;
+  double spacing = -1.0;             ///< OBS LAYER ... SPACING (< 0 = not given).
+  double design_rule_width = -1.0;   ///< OBS LAYER ... DESIGNRULEWIDTH (< 0 = not given).
+};
+
 struct LefPin {
   std::string name;
   PinDir dir = PinDir::Input;
@@ -61,6 +72,7 @@ struct LefPin {
   double x = 0.0;
   double y = 0.0;
   bool has_shape = false;
+  std::vector<LefShape> shapes;      ///< Power and ground pins only.
 };
 
 struct LefMacro {
@@ -71,6 +83,7 @@ struct LefMacro {
   /// Edge types of the left / right edge (PROPERTY LEF58_EDGETYPE). Usually
   /// one; a multi-height macro may give one per row or range.
   std::vector<std::string> left_edge_types, right_edge_types;
+  std::vector<LefShape> obs;         ///< OBS.
   bool is_block() const { return cls.rfind("BLOCK", 0) == 0; }
   /// I/O pad or pad-ring corner: it belongs around the rows, never on them.
   bool is_io_ring() const {
@@ -153,6 +166,9 @@ struct LefVia {
 class LefLibrary {
  public:
   double database_microns = 0.0;   ///< LEF `UNITS DATABASE MICRONS` (0 if absent).
+  /// USEMINSPACING OBS (default ON): obstructions need the layer's minimum
+  /// spacing whatever their width; OFF: spacing as next to real metal.
+  bool obs_min_spacing = true;
   /// Routing layers in LEF order (bottom to top). A later definition of the
   /// same name replaces the earlier one in place.
   std::vector<LefLayer> routing_layers;

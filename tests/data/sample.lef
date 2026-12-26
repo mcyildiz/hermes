@@ -127,9 +127,28 @@ MACRO RAM
         RECT 18.8 6 19 7 ;
     END
   END Q
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER metal2 ;
+        RECT 0 0 0.5 8 ;
+    END
+  END VSS
   OBS
     LAYER metal1 ;
       RECT -1 -2 19 8 ;
+    LAYER metal2 SPACING 0.3 ;
+      RECT MASK 1 1 1 2 2 ;
+    LAYER metal2 DESIGNRULEWIDTH 0.5 ;
+      POLYGON 3 1 5 1 5 3 4 3 4 2 3 2 ;
+    LAYER metal2 ;
+      WIDTH 0.4 ;
+      PATH 6 1 8 1 8 3 ;
+      RECT ITERATE 10 1 10.5 2 DO 2 BY 3 STEP 1 2 ;
+    LAYER via1 ;
+      RECT 1 1 2 2 ;
+    VIA 12 6 via12 ;
   END
 END RAM
 

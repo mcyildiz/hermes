@@ -360,6 +360,11 @@ class LefParser {
         parse_property_definitions();
       } else if (t == "PROPERTY") {
         parse_properties(nullptr);
+      } else if (t == "USEMINSPACING") {
+        const bool obs = lx_.expect_any("OBS or PIN") == "OBS";
+        const std::string_view on = lx_.expect_any("ON or OFF");
+        if (obs) lib_.obs_min_spacing = on != "OFF";
+        if (on != ";") lx_.skip_statement();
       } else if (t == "SPACING" || t == "ARRAY" ||
                  t == "IRDROP" || t == "NOISETABLE" || t == "CORRECTIONTABLE" ||
                  t == "MAXVIASTACK" || t == "BEGINEXT") {
@@ -375,7 +380,7 @@ class LefParser {
         }
       } else {
         // VERSION, BUSBITCHARS, DIVIDERCHAR, MANUFACTURINGGRID, CLEARANCEMEASURE,
-        // USEMINSPACING, NAMESCASESENSITIVE, ...: single statements.
+        // NAMESCASESENSITIVE, ...: single statements.
         lx_.skip_statement();
       }
     }
@@ -763,18 +768,24 @@ class LefParser {
       } else if (t == "PIN") {
         pins.push_back(parse_pin());
       } else if (t == "OBS") {
-        skip_until_end();
+        parse_shapes(m.obs, [](double, double) {});
       } else if (t == "PROPERTY") {
         parse_properties(&m);
       } else {
         lx_.skip_statement();
       }
     }
+    const auto shift = [&](std::vector<LefShape>& v) {
+      for (LefShape& s : v)
+        for (std::size_t i = 0; i < s.points.size(); ++i) s.points[i] += i % 2 ? oy : ox;
+    };
+    shift(m.obs);
     // Shapes are in the macro's coordinate system; the macro's lower-left
     // corner sits at -ORIGIN in that system.
     for (LefPin& p : pins) {
       p.x += ox;
       p.y += oy;
+      shift(p.shapes);
       m.add_pin(std::move(p));
     }
     lib_.add_macro(std::move(m));
@@ -805,25 +816,7 @@ class LefParser {
         p.use = parse_use(lx_.expect_any("use"));
         lx_.skip_statement();
       } else if (t == "PORT") {
-        for (;;) {
-          const std::string_view s = lx_.expect_any("END");
-          if (s == "END") break;
-          if (s == "RECT" || s == "POLYGON") {
-            std::string_view w = lx_.peek();
-            if (w == "MASK") {
-              lx_.next();
-              lx_.next();
-            }
-            if (lx_.peek() == "ITERATE") lx_.fail("ITERATE shapes are not supported");
-            std::vector<double> v;
-            for (w = lx_.peek(); w != ";"; w = lx_.peek()) v.push_back(lx_.number("coordinate"));
-            lx_.next();
-            if (v.size() < 4 || v.size() % 2) lx_.fail("bad " + std::string(s) + " coordinates");
-            for (std::size_t i = 0; i + 1 < v.size(); i += 2) add_pt(v[i], v[i + 1]);
-          } else {
-            lx_.skip_statement();  // LAYER, WIDTH, PATH, VIA, CLASS ...
-          }
-        }
+        parse_shapes(p.shapes, add_pt);
       } else {
         lx_.skip_statement();
       }
@@ -832,12 +825,96 @@ class LefParser {
       p.x = 0.5 * (xlo + xhi);
       p.y = 0.5 * (ylo + yhi);
     }
+    // Other nets keep clear of a signal pin's metal too, but its own wire
+    // takes that track anyway.
+    if (p.use != PinUse::Power && p.use != PinUse::Ground) p.shapes = {};
     return p;
   }
 
-  // OBS ... END (no name after END).
-  void skip_until_end() {
-    for (std::string_view t = lx_.expect_any("END"); t != "END"; t = lx_.expect_any("END")) {}
+  /// Shapes up to END, of an OBS or a PORT: LAYER, WIDTH, RECT, POLYGON, PATH
+  /// and VIA, with MASK and ITERATE. `corner(x, y)` gets the points of
+  /// rectangles and polygons.
+  template <class F>
+  void parse_shapes(std::vector<LefShape>& out, F&& corner) {
+    LefShape at;         // the layer and its rules
+    double width = 0.0;  // WIDTH of the paths; 0 = the layer's
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END");
+      if (t == "END") return;
+      if (t == "LAYER") {
+        at = {};
+        width = 0.0;
+        at.layer = std::string(lx_.expect_any("layer name"));
+        for (std::string_view w = lx_.expect_any(";"); w != ";"; w = lx_.expect_any(";")) {
+          if (w == "SPACING") at.spacing = lx_.number("spacing");
+          else if (w == "DESIGNRULEWIDTH") at.design_rule_width = lx_.number("width");
+        }
+        continue;
+      }
+      if (t == "WIDTH") {
+        width = lx_.number("width");
+        lx_.skip_statement();
+        continue;
+      }
+      const bool rect = t == "RECT", polygon = t == "POLYGON", path = t == "PATH", via = t == "VIA";
+      if (!rect && !polygon && !path && !via) {
+        lx_.skip_statement();  // CLASS ...
+        continue;
+      }
+      const std::string what(t);
+      bool iterate = false;
+      LefShape s = via ? LefShape{} : at;
+      long nx = 1, ny = 1;
+      double sx = 0.0, sy = 0.0;
+      while (lx_.peek() != ";") {
+        const std::string_view w = lx_.peek();
+        if (w == "MASK") {
+          lx_.next();
+          lx_.next();
+        } else if (w == "ITERATE") {
+          lx_.next();
+          iterate = true;
+        } else if (w == "DO" && iterate) {
+          lx_.next();
+          nx = static_cast<long>(lx_.number("DO count"));
+          lx_.expect("BY");
+          ny = static_cast<long>(lx_.number("BY count"));
+          lx_.expect("STEP");
+          sx = lx_.number("STEP x");
+          sy = lx_.number("STEP y");
+          if (nx < 1 || ny < 1 || nx > 100000 || ny > 100000 || nx * ny > 1000000) lx_.fail("bad ITERATE count");
+        } else if (via && s.points.size() == 2 && s.via.empty()) {
+          s.via = std::string(lx_.next());
+        } else {
+          s.points.push_back(lx_.number("coordinate"));
+        }
+      }
+      lx_.next();
+      const std::size_t n = s.points.size();
+      if (n % 2 || n < (via || path ? 2u : 4u) || (via && s.via.empty())) lx_.fail("bad " + what + " coordinates");
+      for (long j = 0; j < ny; ++j)
+        for (long i = 0; i < nx; ++i) {
+          LefShape c = s;
+          for (std::size_t k = 0; k < n; ++k) c.points[k] += k % 2 ? static_cast<double>(j) * sy : static_cast<double>(i) * sx;
+          if (rect || polygon)
+            for (std::size_t k = 0; k < n; k += 2) corner(c.points[k], c.points[k + 1]);
+          if (!path) {
+            out.push_back(std::move(c));
+            continue;
+          }
+          double w = width;
+          for (const LefLayer& l : lib_.routing_layers)
+            if (w <= 0.0 && l.name == at.layer) w = l.width;
+          // One rectangle per segment (a point: a square), half a width longer at both ends.
+          for (std::size_t k = 0; k < std::max<std::size_t>(n - 2, 1); k += 2) {
+            const std::size_t e = std::min(k + 2, n - 2);
+            LefShape q = at;
+            q.points = {std::min(c.points[k], c.points[e]) - w / 2, std::min(c.points[k + 1], c.points[e + 1]) - w / 2,
+                        std::max(c.points[k], c.points[e]) + w / 2, std::max(c.points[k + 1], c.points[e + 1]) + w / 2};
+            out.push_back(std::move(q));
+          }
+        }
+    }
   }
 
   Lexer lx_;
@@ -1416,6 +1493,71 @@ class DefParser {
         g.abut_ok = g.abut_ok && g.min > 0;
       }
     design_.set_cell_edge_rules(std::move(e));
+  }
+
+  /// Obstructions and power/ground pins of the masters in use.
+  void build_master_shapes() {
+    if (lib_.routing_layers.empty() || dbu_ <= 0.0) return;
+    MasterShapes out;
+    const auto layer_of = [&](const std::string& name) {
+      for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i)
+        if (lib_.routing_layers[i].name == name) return static_cast<std::int32_t>(i);
+      return std::int32_t{-1};  // cut layers, OVERLAP
+    };
+    const auto add = [&](const std::string& layer, const Rect& r, Dbu rule_width, Dbu spacing) {
+      const std::int32_t l = layer_of(layer);
+      if (l >= 0 && r.xhi > r.xlo && r.yhi > r.ylo) out.shapes.push_back({r, l, rule_width, spacing});
+    };
+    const auto add_all = [&](const std::vector<LefShape>& v, bool obs) {
+      const Dbu any_width = obs && lib_.obs_min_spacing ? 0 : -1;
+      std::vector<Point> p;
+      std::vector<Rect> rects;
+      for (const LefShape& s : v) {
+        if (!s.via.empty()) {
+          const auto it = lib_.vias.find(s.via);
+          if (it == lib_.vias.end()) continue;
+          for (const LefVia::Shape& q : it->second.shapes)
+            add(q.layer, {um(s.points[0] + q.xlo), um(s.points[1] + q.ylo), um(s.points[0] + q.xhi), um(s.points[1] + q.yhi)}, any_width, -1);
+          continue;
+        }
+        p.clear();
+        rects.clear();
+        for (std::size_t i = 0; i + 1 < s.points.size(); i += 2) p.push_back({um(s.points[i]), um(s.points[i + 1])});
+        if (p.size() == 2) {
+          rects.push_back({std::min(p[0].x, p[1].x), std::min(p[0].y, p[1].y), std::max(p[0].x, p[1].x), std::max(p[0].y, p[1].y)});
+        } else {
+          polygon_rects(p, rects);
+        }
+        for (const Rect& r : rects)
+          add(s.layer, r, s.design_rule_width >= 0 ? um(s.design_rule_width) : any_width, s.spacing >= 0 ? um(s.spacing) : -1);
+      }
+    };
+    const NameTable& masters = design_.master_names();
+    for (Id k = 0; k < static_cast<Id>(masters.size()); ++k) {
+      MasterShapes::Master& x = out.masters.emplace_back();
+      x.begin = static_cast<std::uint32_t>(out.shapes.size());
+      if (const LefMacro* m = lib_.find_macro(masters.name(k))) {
+        x.width = um(m->width);
+        x.height = um(m->height);
+        x.has_obs = !m->obs.empty();
+        add_all(m->obs, true);
+        for (const LefPin& p : m->pins()) add_all(p.shapes, false);
+      }
+      x.end = static_cast<std::uint32_t>(out.shapes.size());
+    }
+    out.spacing = spacing_tables();
+    design_.set_master_shapes(std::make_shared<const MasterShapes>(std::move(out)));
+  }
+
+  std::vector<PgNetwork::SpacingTable> spacing_tables() const {
+    std::vector<PgNetwork::SpacingTable> v;
+    for (const LefLayer& l : lib_.routing_layers) {
+      PgNetwork::SpacingTable& t = v.emplace_back();
+      for (double x : l.table_widths) t.widths.push_back(um(x));
+      for (double x : l.table_lengths) t.lengths.push_back(um(x));
+      for (double x : l.table_spacing) t.spacing.push_back(um(x));
+    }
+    return v;
   }
 
   // --- VIAS and SPECIALNETS: power/ground metal ----------------------------
@@ -2228,12 +2370,7 @@ class DefParser {
           }
       if (!tracks.empty()) design_.set_tracks(std::move(tracks));
       design_.set_routing_layers(std::move(layers));
-      for (const LefLayer& l : lib_.routing_layers) {
-        PgNetwork::SpacingTable& t = pg_.spacing.emplace_back();
-        for (double v : l.table_widths) t.widths.push_back(um(v));
-        for (double v : l.table_lengths) t.lengths.push_back(um(v));
-        for (double v : l.table_spacing) t.spacing.push_back(um(v));
-      }
+      pg_.spacing = spacing_tables();
       if (!pg_.empty()) {
         std::string no_eol, no_area;
         for (const LefLayer& l : lib_.routing_layers) {
@@ -2250,6 +2387,7 @@ class DefParser {
       if (!pg_.empty()) design_.set_pg(std::make_shared<const PgNetwork>(std::move(pg_)));
     }
     build_edge_rules();
+    build_master_shapes();
     design_.compact();
     pt.lap("floorplan");
     return std::move(design_);

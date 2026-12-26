@@ -388,6 +388,70 @@ PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n) {
   return pg;
 }
 
+std::vector<std::uint8_t> master_shapes_blob(const MasterShapes& m) {
+  BlobWriter w;
+  w.put<std::uint64_t>(m.masters.size());
+  for (const auto& x : m.masters) {
+    w.put(x.begin);
+    w.put(x.end);
+    w.put(x.width);
+    w.put(x.height);
+    w.put(static_cast<std::uint8_t>(x.has_obs));
+  }
+  w.put<std::uint64_t>(m.shapes.size());
+  for (const auto& s : m.shapes) {
+    w.put(s.box.xlo);
+    w.put(s.box.ylo);
+    w.put(s.box.xhi);
+    w.put(s.box.yhi);
+    w.put(s.layer);
+    w.put(s.rule_width);
+    w.put(s.spacing);
+  }
+  w.put<std::uint64_t>(m.spacing.size());
+  for (const auto& t : m.spacing) {
+    w.vec(t.widths);
+    w.vec(t.lengths);
+    w.vec(t.spacing);
+  }
+  return std::move(w.b);
+}
+
+MasterShapes parse_master_shapes_blob(const std::uint8_t* p, std::size_t n) {
+  BlobReader r{p, n};
+  MasterShapes m;
+  const auto count = [&] {
+    const std::uint64_t k = r.get<std::uint64_t>();
+    if (k > n) throw ParseError("design file: bad cell.master_shapes section");
+    return static_cast<std::size_t>(k);
+  };
+  m.masters.resize(count());
+  for (auto& x : m.masters) {
+    x.begin = r.get<std::uint32_t>();
+    x.end = r.get<std::uint32_t>();
+    x.width = r.get<Dbu>();
+    x.height = r.get<Dbu>();
+    x.has_obs = r.get<std::uint8_t>() != 0;
+  }
+  m.shapes.resize(count());
+  for (auto& s : m.shapes) {
+    s.box.xlo = r.get<Dbu>();
+    s.box.ylo = r.get<Dbu>();
+    s.box.xhi = r.get<Dbu>();
+    s.box.yhi = r.get<Dbu>();
+    s.layer = r.get<std::int32_t>();
+    s.rule_width = r.get<Dbu>();
+    s.spacing = r.get<Dbu>();
+  }
+  m.spacing.resize(count());
+  for (auto& t : m.spacing) {
+    r.vec(t.widths);
+    r.vec(t.lengths);
+    r.vec(t.spacing);
+  }
+  return m;
+}
+
 RouteGrid parse_route_blob(const std::uint8_t* p, std::size_t n) {
   BlobReader r{p, n};
   RouteGrid g;
@@ -543,6 +607,7 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
   }
   if (!d.tracks().empty()) s.push_back(out_blob("route.tracks", tracks_blob(d.tracks())));
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
+  if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
   if (const PgNetwork* pg = d.pg().get()) {
     s.push_back(out_blob("pg.info", pg_blob(*pg)));
     const std::span<const PgNetwork::Wire> w = pg->wires;
@@ -1187,6 +1252,14 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
         parse_layer_rules_blob(b2.data(), b2.size(), layers);
       }
       d.set_routing_layers(std::move(layers));
+    }
+    if (layout.count("cell.master_shapes")) {
+      const auto b = read_whole("cell.master_shapes");
+      try {
+        d.set_master_shapes(std::make_shared<const MasterShapes>(parse_master_shapes_blob(b.data(), b.size())));
+      } catch (const std::invalid_argument& e) {
+        throw ParseError(path + ": " + e.what());
+      }
     }
     if (layout.count("pg.info")) {
       const auto b = read_whole("pg.info");

@@ -7,6 +7,14 @@
 // tracks, the excess overflows whatever the routes are: only moving cells
 // helps. Tested for all windows of 1x1 to max_size x max_size GCells, so dense
 // spots that need another shape or size to be proven are missed.
+//
+// Vias: without routes, a GCell on its own (1x1) also pays for the vias. Its
+// nets fill the layers from the bottom up, and each net that goes higher takes
+// part of a track (RouteGraph::stack_tracks()) on every layer it passes, so
+// fewer of the other nets fit there. In larger windows a net may climb where no track of
+// the border is lost, so nothing is taken off there. DenseSpots::no_via_room:
+// GCells where the vias themselves do not fit side by side. The router does
+// not see that as overflow; the detailed router would.
 
 #include <cstddef>
 #include <functional>
@@ -20,7 +28,7 @@ struct DenseSpot {
   int x = 0, y = 0, size = 1;  ///< GCells [x, x + size) x [y, y + size).
   Rect area;                   ///< The same in DBU.
   int nets = 0;                ///< Nets that must leave.
-  double tracks = 0.0;         ///< Tracks across the border.
+  double tracks = 0.0;         ///< Tracks across the border, less what the vias take: the nets that can leave.
   double excess() const { return nets - tracks; }
 };
 
@@ -31,6 +39,11 @@ struct DenseSpots {
   /// Overflow that every routing has at least: the sum over windows that
   /// share no border edge.
   double overflow = 0.0;
+  /// GCells with more nets than can leave if their vias need room, too, most
+  /// excess first (tracks: how many can), and the sum of what is not in the
+  /// excess on tracks alone.
+  std::vector<DenseSpot> no_via_room;
+  double via_excess = 0.0;
 };
 
 struct DenseSpotOptions {
@@ -49,17 +62,22 @@ struct DenseSpotOptions {
   std::vector<DenseSpot> near;
   /// The graph holds routes that connect all nets: windows where they fit are skipped early.
   bool routed = false;
+  /// Count vias. Not if the graph has a routing's vias: its capacities know them then.
+  bool vias = true;
 };
 
 /// The pin GCells (RouteGraph::node()) of a net, sorted, each once.
 using NetPinNodes = std::function<void(Id, std::vector<int>&)>;
 
 /// `pins` is called from several threads at once.
-DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const NetPinNodes& pins, const DenseSpotOptions& o = {});
+/// `high`: [layer][GCell] pins on that layer or above (empty: none), whose
+/// nets need no via through it.
+DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const NetPinNodes& pins, const DenseSpotOptions& o = {},
+                            const std::vector<std::vector<int>>& high = {});
 
 /// With the cells where they are now. The capacities are the graph's: without
-/// routes, they do not know the tracks that vias and short wires take, so
-/// fewer spots are found than after routing.
+/// routes, they do not know the tracks that short wires take and only some of
+/// those for vias, so fewer spots are found than after routing.
 DenseSpots find_dense_spots(const Design& d, const RouteGraph& g, const DenseSpotOptions& o = {});
 
 /// Calls f(edge, inner) for the edges across a window's border; inner: its

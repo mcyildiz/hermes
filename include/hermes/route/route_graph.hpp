@@ -79,6 +79,8 @@ class RouteGraph {
 
   // Per layer, indexed by edge id (only edges of the layer's direction).
   float layer_cap(int l, std::uint32_t e) const { return lcap_[static_cast<std::size_t>(l)][e]; }
+  /// Open tracks before rounding, without what wires and vias inside the GCells take.
+  float layer_open(int l, std::uint32_t e) const { return lcap0_[static_cast<std::size_t>(l)][e]; }
   std::int32_t layer_use(int l, std::uint32_t e) const { return luse_[static_cast<std::size_t>(l)][e]; }
   /// [layer][gcell] track capacities (layer_capacity()).
   const std::vector<std::vector<float>>& gcell_capacity() const { return gcap_; }
@@ -101,10 +103,16 @@ class RouteGraph {
   void refresh_capacity(std::uint32_t e);
   /// Tracks a via takes on layer l where its net has no wire (0: not counted).
   float stack_tracks(int l) const { return stack_tracks_[static_cast<std::size_t>(l)]; }
+  /// [layer][gcell] free area in tracks, with RouteUsageOptions::via_room.
+  const std::vector<std::vector<float>>& via_room() const { return via_room_; }
   /// Vias that pass through layer l in GCell n. refresh_capacity() as above.
   std::int32_t stacks(int l, int n) const {
     const auto& t = stacks_[static_cast<std::size_t>(l)];
     return t.empty() ? 0 : t[static_cast<std::size_t>(n)];
+  }
+  /// Does the graph know the stacked vias of a routing?
+  bool has_stacks() const {
+    return std::any_of(stacks_.begin(), stacks_.end(), [](const auto& t) { return !t.empty(); });
   }
   /// Counters of all GCells for a layer with stack_tracks(l) > 0.
   std::vector<std::int32_t>& stacks_vec(int l) {
@@ -167,7 +175,7 @@ class RouteGraph {
   std::vector<float> stack_tracks_;
   std::vector<std::uint8_t> on_h_, on_v_;  // [layer] carries horizontal / vertical edges
   std::vector<std::vector<std::int32_t>> luse_;
-  std::vector<std::vector<float>> gcap_;
+  std::vector<std::vector<float>> gcap_, via_room_;
 };
 
 }  // namespace hermes

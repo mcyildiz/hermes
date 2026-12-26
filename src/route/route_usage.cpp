@@ -174,7 +174,8 @@ std::vector<PinWay> pin_ways(const Design& d, const MasterShapes& ms, const Laye
 }  // namespace
 
 std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack& stack, const BinGrid& g,
-                                               const RouteUsageOptions& o, std::vector<std::vector<float>>* edge) {
+                                               const RouteUsageOptions& o, std::vector<std::vector<float>>* edge,
+                                               std::vector<std::vector<float>>* via_room) {
   const RouteGrid& rg = d.route_grid();
   const bool from_file = o.use_route_grid && !rg.empty() && stack.source == "route file";
   const int L = stack.num_layers();
@@ -182,6 +183,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
   const std::size_t ng = g.size();
   std::vector<std::vector<float>> capacity(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
   if (edge) edge->assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
+  if (via_room) via_room->assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
   // Power/ground and cell shapes index the LEF's layers.
   const bool lef = stack.source == "lef";
   const PgNetwork* pg = lef ? d.pg().get() : nullptr;
@@ -233,7 +235,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
       const Rect br = g.bin_rect(ix, iy);
       return keep * (file_tracks >= 0.0 ? file_tracks : static_cast<double>(horiz ? br.height() : br.width()) / li.pitch);
     };
-    const BlockedShare lost = blocked_tracks(d, li, static_cast<int>(l), lef, g, boxes[l], o.pg_mar_factor);
+    const BlockedShare lost = blocked_tracks(d, li, static_cast<int>(l), lef, g, boxes[l], o.pg_mar_factor, via_room != nullptr);
     for (int iy = 0; iy < ny; ++iy)
       for (int ix = 0; ix < nx; ++ix) {
         const std::size_t at = g.index(ix, iy);
@@ -243,6 +245,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
           return t < 1e-3 ? 0.0f : static_cast<float>(t);
         };
         capacity[l][at] = left(lost.share);
+        if (via_room) (*via_room)[l][at] = left(lost.metal);
         if (edge && (horiz ? ix + 1 < nx : iy + 1 < ny)) (*edge)[l][at] = left(lost.edge);
       }
     // One track for the wire to each pin inside a macro, half in each GCell.

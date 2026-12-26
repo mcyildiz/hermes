@@ -2097,7 +2097,9 @@ void GlobalRouter::estimate_congestion(const Design& design, CongestionMap& map)
 
 DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOptions& o) const {
   const BinGrid grid = gcell_grid(design);
-  return find_dense_spots(design, RouteGraph(design, grid, usage_options(opts_, grid)), o);
+  RouteUsageOptions u = usage_options(opts_, grid);
+  u.via_room = o.vias;
+  return find_dense_spots(design, RouteGraph(design, grid, u), o);
 }
 
 // ---------------------------------------------------------------------------

@@ -64,7 +64,7 @@ struct Group {
 }  // namespace
 
 BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, bool lef_layers, const BinGrid& g,
-                            const std::vector<Rect>& boxes, double mar_factor) {
+                            const std::vector<Rect>& boxes, double mar_factor, bool metal_share) {
   const bool horiz = li.dir == LayerDir::Horizontal;
   const auto lz = static_cast<std::size_t>(layer);
   const RoutingLayer rl = lef_layers ? d.routing_layers()[lz] : RoutingLayer{};
@@ -198,6 +198,7 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
   BlockedShare out;
   out.share.assign(g.size(), 0.0f);
   out.edge.assign(g.size(), 0.0f);
+  if (metal_share) out.metal.assign(g.size(), 0.0f);
 
   // Joins sorted spans that touch, or whose gap no wire fits in (they have
   // the spacing of a wire's end).
@@ -214,7 +215,7 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
     return 2 * c + (a >= half_at(2 * c + 1));
   };
   par::parallel_for(0, static_cast<std::size_t>(lanes), 4, [&](std::size_t first_lane, std::size_t last_lane) {
-    std::vector<double> lost(static_cast<std::size_t>(len)), lost_edge(static_cast<std::size_t>(len));
+    std::vector<double> lost(static_cast<std::size_t>(len)), lost_edge(static_cast<std::size_t>(len)), covered(static_cast<std::size_t>(len));
     std::vector<Group> groups;
     std::vector<Span> spans, now;
     std::vector<std::uint32_t> active;
@@ -247,6 +248,7 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
       const bool by_length = !tracks.any(lo, hi);
       std::fill(lost.begin(), lost.end(), 0.0);
       std::fill(lost_edge.begin(), lost_edge.end(), 0.0);
+      std::fill(covered.begin(), covered.end(), 0.0);
       active.clear();
       std::size_t next = 0;
       // Between two cuts all tracks see the same metal.
@@ -268,6 +270,11 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
         int done = 0, done_edge = 0;
         const auto cut = [&](const Span& s) {
           const Dbu a0 = s.a0, a1 = s.a1;
+          if (metal_share)
+            for (int i = half_of(a0) / 2; i <= half_of(a1 - 1) / 2; ++i) {
+              const Dbu c_lo = half_at(2 * i), c_hi = half_at(2 * i + 2);
+              covered[static_cast<std::size_t>(i)] += n * static_cast<double>(std::min(a1, c_hi) - std::max(a0, c_lo)) / static_cast<double>(c_hi - c_lo);
+            }
           int first = half_of(a0), last = half_of(a1 - 1);
           const bool from = s.cell0 && first % 2 == 0 && last > first && a0 > half_at(first);
           const bool to = s.cell1 && last % 2 == 1 && last > first && a1 < half_at(last + 1);
@@ -302,6 +309,7 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
         const std::size_t at = horiz ? g.index(i, l) : g.index(l, i);
         out.share[at] = part(lost[static_cast<std::size_t>(i)]);
         out.edge[at] = part(lost_edge[static_cast<std::size_t>(i)]);
+        if (metal_share) out.metal[at] = part(covered[static_cast<std::size_t>(i)]);
       }
     }
   });

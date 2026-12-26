@@ -55,12 +55,13 @@ namespace hermes {
 struct BlockedShare {
   std::vector<float> share;  ///< Per GCell: mean of its two halves.
   std::vector<float> edge;   ///< Per GCell: from its center to the center of the next GCell along the layer.
+  std::vector<float> metal;  ///< Per GCell: the length covered or too close, only if asked for.
 };
 
 /// What blocks `layer`: `boxes` (whole macros), and with `lef_layers` (the
 /// stack is the design's own, Design::routing_layers()) the shapes of its
 /// power/ground network and of its cells.
 BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, bool lef_layers, const BinGrid& g,
-                            const std::vector<Rect>& boxes, double mar_factor);
+                            const std::vector<Rect>& boxes, double mar_factor, bool metal = false);
 
 }  // namespace hermes

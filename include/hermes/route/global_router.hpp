@@ -28,7 +28,8 @@
 // of one to any point of another, in a window that grows each time the net is
 // tried. An edge costs 1, plus up to full_cost as it fills, plus its history,
 // plus the penalty per track of overflow.
-// Nets are rerouted in fixed-size chunks: all nets of a chunk in parallel
+// Nets are rerouted in chunks, larger where few nets share a congested spot
+// (the nets of a spot are spread over the chunks): all nets of a chunk in parallel
 // against the same frozen congestion, even where their search windows
 // overlap, then committed one by one in a fixed order. A route that would
 // overflow an edge on which the chunk's earlier commits took tracks is
@@ -177,6 +178,11 @@ struct GlobalRouterOptions {
   /// depends on it, but not on the thread count. Larger chunks go stale:
   /// more nets pick the same free tracks and must retry.
   int chunk_nets = 64;
+  /// Rip-up and reroute takes up to max_chunk_nets at once, as long as no more
+  /// than nets_per_spot of them, on average, leave the same congested spot
+  /// (threads wait at the end of each chunk). 0 = chunk_nets always.
+  int max_chunk_nets = 1024;
+  double nets_per_spot = 0.5;
   int max_retries = 8;              ///< Conflicts after which a net's route is taken anyway.
   double bend_cost = 0.5;           ///< Pattern route: cost per bend (fewer vias).
   int big_net_pins = 64;            ///< Larger nets search from the connection's pin only, not the tree.

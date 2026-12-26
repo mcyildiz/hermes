@@ -83,8 +83,9 @@ class TextSink : public Sink {
   void flush() override;
   void set_format(TextFormat fmt);
   TextFormat format() const;
-  /// Flush after every line (default true for console, false for files,
-  /// which flush on Warn/Error, on log::flush() and at exit).
+  /// Flush after every line (default), so a file can be followed while hermes
+  /// runs and keeps its last lines if hermes is killed. When off, it flushes
+  /// on Warn/Error, on log::flush() and at exit.
   void set_flush_each_line(bool on);
 
  private:
@@ -105,11 +106,13 @@ class JsonLinesSink : public Sink {
   ~JsonLinesSink() override;
   void write(const Record& rec) override;
   void flush() override;
+  void set_flush_each_line(bool on);  ///< As TextSink; default on.
 
  private:
   std::mutex mu_;
   std::FILE* f_;
   bool owned_;
+  bool flush_each_ = true;
   std::string buf_;
 };
 

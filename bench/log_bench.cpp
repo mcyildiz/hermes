@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -150,13 +151,20 @@ int main(int argc, char** argv) {
     }, 3);
     std::printf("  enabled HLOG_DEBUG to a null sink:          %7.1f ns per message\n", t);
     lg::remove_sink(id);
-    auto devnull = std::make_shared<lg::TextSink>(std::string("/dev/null"));
-    const auto id2 = lg::add_sink(devnull);
-    const double t2 = best_ns_per_iter(m, [&] {
-      for (std::size_t i = 0; i < m; ++i) HLOG_DEBUG(log_bench, "i={} x={}", i, 0.5 * i);
-    }, 3);
-    std::printf("  enabled HLOG_DEBUG to a text file sink:     %7.1f ns per message\n", t2);
-    lg::remove_sink(id2);
+    // A real file: line by line (the default) and buffered.
+    const auto path = (std::filesystem::temp_directory_path() / "hermes_log_bench.txt").string();
+    for (const bool each : {true, false}) {
+      auto file = std::make_shared<lg::TextSink>(path);
+      file->set_flush_each_line(each);
+      const auto id2 = lg::add_sink(file);
+      const double t2 = best_ns_per_iter(m, [&] {
+        for (std::size_t i = 0; i < m; ++i) HLOG_DEBUG(log_bench, "i={} x={}", i, 0.5 * i);
+      }, 3);
+      std::printf("  enabled HLOG_DEBUG to a file, %-13s %7.1f ns per message\n",
+                  each ? "each line:" : "buffered:", t2);
+      lg::remove_sink(id2);
+    }
+    std::filesystem::remove(path);
     lg::clear_level("bench");
   }
   return 0;

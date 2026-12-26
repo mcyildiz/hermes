@@ -258,6 +258,42 @@ void test_file_and_json_sinks() {
   std::filesystem::remove(js);
 }
 
+// Messages must reach the files while the sinks are still open, so that a log
+// can be followed during a run.
+void test_files_update_while_open() {
+  Capture cap;
+  const auto dir = std::filesystem::temp_directory_path();
+  const std::string txt = (dir / "hermes_log_live.txt").string();
+  const std::string js = (dir / "hermes_log_live.jsonl").string();
+  const auto lines = [](const std::string& path) {
+    std::ifstream f(path);
+    std::string l;
+    int n = 0;
+    while (std::getline(f, l)) ++n;
+    return n;
+  };
+  auto t = std::make_shared<lg::TextSink>(txt);
+  auto j = std::make_shared<lg::JsonLinesSink>(js);
+  const auto ti = lg::add_sink(t), ji = lg::add_sink(j);
+  HLOG_INFO(log_route, "one");
+  CHECK(lines(txt) == 1);
+  CHECK(lines(js) == 1);
+  t->set_flush_each_line(false);
+  j->set_flush_each_line(false);
+  HLOG_INFO(log_route, "two");
+  CHECK(lines(txt) == 1);
+  CHECK(lines(js) == 1);
+  lg::flush();
+  CHECK(lines(txt) == 2);
+  CHECK(lines(js) == 2);
+  lg::remove_sink(ti);
+  lg::remove_sink(ji);
+  t.reset();
+  j.reset();
+  std::filesystem::remove(txt);
+  std::filesystem::remove(js);
+}
+
 void test_threads_enabled_no_interleave() {
   Capture cap;
   const std::string txt =
@@ -376,6 +412,7 @@ int main() {
       {"configure_spec", test_configure_spec},
       {"text_format", test_text_format},
       {"file_and_json_sinks", test_file_and_json_sinks},
+      {"files_update_while_open", test_files_update_while_open},
       {"threads_enabled_no_interleave", test_threads_enabled_no_interleave},
       {"threads_cap_exact", test_threads_cap_exact},
       {"level_changes_while_logging", test_level_changes_while_logging},

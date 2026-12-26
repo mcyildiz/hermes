@@ -94,7 +94,7 @@ TextSink::TextSink(std::FILE* stream, TextFormat fmt)
     : f_(stream), owned_(false), flush_each_(true), fmt_(fmt) {}
 
 TextSink::TextSink(const std::string& path, bool append, TextFormat fmt)
-    : f_(open_or_throw(path, append)), owned_(true), flush_each_(false), fmt_(fmt) {}
+    : f_(open_or_throw(path, append)), owned_(true), flush_each_(true), fmt_(fmt) {}
 
 TextSink::~TextSink() {
   if (owned_) std::fclose(f_);
@@ -177,12 +177,17 @@ void JsonLinesSink::write(const Record& r) {
   json_escape(buf_, r.text);
   buf_ += "}\n";
   std::fwrite(buf_.data(), 1, buf_.size(), f_);
-  if (r.level <= Level::Warn) std::fflush(f_);
+  if (flush_each_ || r.level <= Level::Warn) std::fflush(f_);
 }
 
 void JsonLinesSink::flush() {
   std::lock_guard lk(mu_);
   std::fflush(f_);
+}
+
+void JsonLinesSink::set_flush_each_line(bool on) {
+  std::lock_guard lk(mu_);
+  flush_each_ = on;
 }
 
 // ---------------------------------------------------------------------------

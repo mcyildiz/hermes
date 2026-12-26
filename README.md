@@ -1150,6 +1150,7 @@ HERMES_LOG="info,io.def=off,msg:*=20" ./build/hermes design --no-gui -c flow   #
 
 In the option file: `log.user.levels`, `log.user.messages = ["DEF-0002=5"]`,
 `log.user.file`, `log.user.json_file`, `log.user.timestamps`, `log.user.quiet`.
+Both files are updated after every message, so `tail -f` works during a run.
 `set log.user.levels ...` changes the levels while hermes runs.
 
 ```python

@@ -5,10 +5,11 @@
 // Fixed layers come first (die, rows, cells, macros, pins, ...), then one
 // layer per routing (metal) layer of the design's stack, then vias, the
 // GCell grid, the tracks (drawn for the visible routing layers, in their colors)
-// Wires, one switch for the wires and vias of all routing layers, and PG, one
-// for the power/ground metal of the visible routing layers. Each layer has a color, a visible flag and a selectable flag;
+// Wires, one switch for the wires and vias of all routing layers, and PG and
+// Obstructions, one each for the power/ground metal and the cells' obstructions
+// (LEF OBS) on the visible routing layers. Each layer has a color, a visible flag and a selectable flag;
 // picking ignores layers that are hidden or not selectable. Rows, routing
-// layers, vias, the grid, the tracks and PG start hidden.
+// layers, vias, the grid, the tracks, PG and obstructions start hidden.
 
 #include <array>
 #include <cstdint>
@@ -24,7 +25,7 @@ struct Color {
   float r = 1, g = 1, b = 1, a = 1;
 };
 
-enum class LayerKind : std::uint8_t { Die, Rows, StdCells, FixedCells, Macros, IoPins, Pins, Metal, Vias, GcellGrid, Tracks, Wires, Pg };
+enum class LayerKind : std::uint8_t { Die, Rows, StdCells, FixedCells, Macros, IoPins, Pins, Metal, Vias, GcellGrid, Tracks, Wires, Pg, Obstructions };
 
 struct DisplayLayer {
   std::string name;
@@ -42,7 +43,7 @@ class LayerSet {
   static constexpr int kMaxLayers = 32;  ///< Fits the renderer's 32-bit visibility mask.
   // Fixed layer ids.
   static constexpr int kDie = 0, kRows = 1, kStdCells = 2, kFixedCells = 3, kMacros = 4, kIoPins = 5,
-                       kPins = 6, kVias = 7, kGcellGrid = 8, kTracks = 9, kWires = 10, kPg = 11, kFirstMetal = 12;
+                       kPins = 6, kVias = 7, kGcellGrid = 8, kTracks = 9, kWires = 10, kPg = 11, kObs = 12, kFirstMetal = 13;
 
   LayerSet();
   /// Rebuilds the metal layers from a layer stack. New ones start hidden;

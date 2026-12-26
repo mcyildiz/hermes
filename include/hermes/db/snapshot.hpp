@@ -115,6 +115,11 @@ class DesignSnapshot {
                ? topo_->master_names.name(topo_->cell_master[c])
                : std::string_view();
   }
+  /// Index of the cell's master in Design::master_names() (kInvalidId if none).
+  Id cell_master_id(Id id) const {
+    const std::size_t c = static_cast<std::size_t>(id);
+    return c < topo_->cell_master.size() ? topo_->cell_master[c] : kInvalidId;
+  }
   Id find_cell(std::string_view n) const { return topo_->cell_names.find(n); }
   Id find_net(std::string_view n) const { return topo_->net_names.find(n); }
 

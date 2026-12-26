@@ -196,7 +196,8 @@ struct MasterShapes {
     Dbu spacing = -1;  ///< OBS ... SPACING: this spacing instead; -1 = none.
   };
   struct Master {
-    std::uint32_t begin = 0, end = 0;  ///< Its shapes.
+    std::uint32_t begin = 0, end = 0;  ///< Its shapes: obstructions [begin, obs_end), then power/ground pins.
+    std::uint32_t obs_end = 0;
     Dbu width = 0, height = 0;         ///< In orientation N.
     bool has_obs = false;              ///< The library lists obstructions for it, on any layer.
   };

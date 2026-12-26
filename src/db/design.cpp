@@ -297,7 +297,7 @@ void Design::set_master_shapes(std::shared_ptr<const MasterShapes> shapes) {
   if (shapes) {
     bool ok = true;
     for (const auto& s : shapes->shapes) ok = ok && s.layer >= 0 && static_cast<std::size_t>(s.layer) < routing_layers_.size();
-    for (const auto& m : shapes->masters) ok = ok && m.begin <= m.end && m.end <= shapes->shapes.size();
+    for (const auto& m : shapes->masters) ok = ok && m.begin <= m.end && m.obs_end <= m.end && m.end <= shapes->shapes.size();
     for (const auto& t : shapes->spacing) ok = ok && t.spacing.size() == t.widths.size() * t.lengths.size();
     if (!ok) throw std::invalid_argument("Design: inconsistent shapes of library cells");
   }

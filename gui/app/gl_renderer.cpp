@@ -69,6 +69,7 @@ uniform float u_fill_alpha;
 uniform float u_border_px;
 uniform int u_outline_only;
 uniform float u_alpha;
+uniform float u_pattern_px;
 out vec4 o_color;
 void main() {
   float d = min(min(v_local.x, v_size.x - v_local.x), min(v_local.y, v_size.y - v_local.y));
@@ -86,6 +87,14 @@ void main() {
       float s = mod(gl_FragCoord.x + gl_FragCoord.y, 9.0);
       a *= s < 2.0 ? 1.7 : 0.55;
     }
+  }
+  // Power/ground metal and obstructions: a pattern at any size, so that thin
+  // ones are dashed or dotted lines, not solid ones like wires.
+  if (!marker && (v_flags & 12288u) != 0u && !(big && d < u_border_px)) {
+    float s = (gl_FragCoord.x + gl_FragCoord.y) / u_pattern_px;
+    float t = (gl_FragCoord.x - gl_FragCoord.y) / u_pattern_px;
+    if ((v_flags & 4096u) != 0u) a = mod(s, 9.0) < 4.5 ? 0.95 : 0.14;
+    else a = mod(s, 12.0) < 1.5 || mod(t, 12.0) < 1.5 ? 0.9 : 0.05;
   }
   if ((v_flags & 1024u) != 0u) a *= 0.45;  // unplaced
   o_color = vec4(c.rgb, c.a * a * u_alpha);
@@ -246,7 +255,7 @@ struct Program {
   GLuint id = 0;
   GLint scale = -1, offset = -1, px2ndc = -1, palette = -1, mask = -1, min_px = -1, grow_px = -1, override_ = -1,
         color = -1, fill_alpha = -1, border_px = -1, outline_only = -1, line_px = -1, alpha = -1, rect = -1, tex = -1,
-        lut = -1, vmin = -1, vmax = -1, mono = -1, zero = -1, div = -1;
+        lut = -1, pattern = -1, vmin = -1, vmax = -1, mono = -1, zero = -1, div = -1;
   void locate() {
     auto L = [&](const char* n) { return glGetUniformLocation(id, n); };
     scale = L("u_scale");
@@ -262,6 +271,7 @@ struct Program {
     border_px = L("u_border_px");
     outline_only = L("u_outline_only");
     line_px = L("u_line_px");
+    pattern = L("u_pattern_px");
     alpha = L("u_alpha");
     rect = L("u_rect");
     tex = L("u_tex");
@@ -431,6 +441,7 @@ class GlRenderer final : public Renderer {
     glUniform1f(rect_.grow_px, s.grow_px);
     glUniform1f(rect_.fill_alpha, s.fill_alpha);
     glUniform1f(rect_.border_px, s.border_px);
+    glUniform1f(rect_.pattern, s.pattern_px);
     glUniform1i(rect_.outline_only, s.outline_only ? 1 : 0);
     bind(b, first);
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(count));

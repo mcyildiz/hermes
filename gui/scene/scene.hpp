@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -48,6 +49,10 @@ inline constexpr std::uint32_t kMarker = 1u << 8;    ///< Pixel-sized marker at 
 inline constexpr std::uint32_t kFixed = 1u << 9;     ///< Fixed object (drawn hatched / dimmer).
 inline constexpr std::uint32_t kUnplaced = 1u << 10; ///< Location not meaningful yet.
 inline constexpr std::uint32_t kNdr = 1u << 11;      ///< Wire whose width is not its layer's default.
+/// Rectangles only: metal that is not a signal wire, in its layer's color but
+/// filled with a pattern (wires are solid), at any size on screen.
+inline constexpr std::uint32_t kPgMetal = 1u << 12;   ///< Power/ground: wide diagonal stripes.
+inline constexpr std::uint32_t kObsMetal = 1u << 13;  ///< Obstruction: thin crossed lines.
 /// Wires carry their width in the top 20 bits (so an Instance stays 20 bytes):
 /// in DBU, or in 1/256 DBU if the highest bit is set (an assumed width need not
 /// be whole). 0 = no width (die outline, rows, grid lines). The segment shader
@@ -83,6 +88,7 @@ struct TechInfo {
   std::vector<bool> tracks_derived;  ///< Per layer: from the pitch, not from the input.
   Rect die;
   std::shared_ptr<const PgNetwork> pg;  ///< Power/ground metal; layers index the stack. Null if none.
+  std::shared_ptr<const MasterShapes> obs;  ///< Obstructions by master, the same way. Null if none.
 };
 
 /// A float image over a world rectangle (row-major, y up).
@@ -157,6 +163,9 @@ struct DetailOptions {
   std::shared_ptr<const RouteShapes> routes;
   /// Power/ground metal to include (layers of layer_mask only); null = none.
   std::shared_ptr<const PgNetwork> pg;
+  /// Obstructions of the cells to include (layers of layer_mask only); null = none.
+  std::shared_ptr<const MasterShapes> obs;
+  bool cell_obs = true;           ///< Those of std cells, too, not only of macros.
   std::size_t max_segments = 4000000;  ///< Budget (wires; vias too); Detail::truncated if exceeded.
 };
 
@@ -173,6 +182,8 @@ struct Detail {
   std::vector<Instance> vias;     ///< Markers (Vias layer).
   std::vector<Instance> pg;       ///< PG rectangles as read (vias: their pads), sorted by display layer.
   std::vector<std::uint32_t> pg_begin;  ///< As layer_begin, for pg.
+  std::vector<Instance> obs;      ///< Obstructions as read, sorted by display layer.
+  std::vector<std::uint32_t> obs_begin;  ///< As layer_begin, for obs.
   std::size_t nets = 0;           ///< Nets with a wire or via here.
   std::size_t ndr_wires = 0;      ///< Wires with style::kNdr.
   bool truncated = false;
@@ -193,10 +204,24 @@ void net_guides(const RouteShapes* routes, Id net, const Scene& scene, std::vect
 // --- Picking ---------------------------------------------------------------
 
 struct PickResult {
-  enum class Kind : std::uint8_t { None, Cell, Net, Pin } kind = Kind::None;
+  /// Pg: id is an index into PgNetwork::wires or, from wires.size() on, vias;
+  /// part the pad of the via. Obs: id is the cell, part an index into
+  /// MasterShapes::shapes.
+  enum class Kind : std::uint8_t { None, Cell, Net, Pin, Pg, Obs } kind = Kind::None;
   Id id = kInvalidId;
   std::int32_t wire = -1;   ///< Kind::Net: index of the wire hit in Detail::wires.
+  std::int32_t part = -1;   ///< Kind::Pg, Kind::Obs: see above.
 };
+
+/// The rectangle of a picked power/ground shape or obstruction, and its layer
+/// (LayerStack index).
+struct MetalShape {
+  Rect box;
+  int layer = 0;
+};
+/// Empty if there is no such shape (any more).
+std::optional<MetalShape> metal_shape(const TechInfo& tech, const DesignSnapshot& snap, PickResult::Kind kind, Id id,
+                                      std::int32_t part);
 
 struct PickContext {
   const Scene* scene = nullptr;
@@ -204,10 +229,12 @@ struct PickContext {
   const LayerSet* layers = nullptr;
   double world_per_px = 1.0;
   double tolerance_px = 4.0;
+  const TechInfo* tech = nullptr;   ///< Needed to pick power/ground metal and obstructions.
 };
 
 /// The object under world point p, honoring layer visibility and
-/// selectability. Order: pins, wires, std cells, macros (the smallest
+/// selectability. Order: pins, wires, power/ground metal,
+/// obstructions (both: the top layer wins), std cells, macros (the smallest
 /// object wins; make wires unselectable to click through them).
 PickResult pick(const PickContext& ctx, Point p);
 

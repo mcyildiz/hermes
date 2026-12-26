@@ -27,6 +27,7 @@ namespace hermes::gui {
 struct Selection {
   PickResult::Kind kind = PickResult::Kind::None;
   Id id = kInvalidId;
+  std::int32_t part = -1;   ///< PickResult::part.
   bool empty() const { return kind == PickResult::Kind::None; }
   bool operator==(const Selection&) const = default;
 };
@@ -191,6 +192,10 @@ class App final : public ViewApi {
   /// Rubber band being dragged: 0 = left (Shift, or drawing the region), 1 = right, -1 = none.
   int box_button() const;
   std::string describe(const Selection& s) const;
+  /// The rectangle of a selected power/ground shape or obstruction.
+  std::optional<MetalShape> metal_of(const Selection& s) const;
+  /// "power net VDD", "ground net VSS", ... of a selected power/ground shape.
+  std::string pg_net_text(const Selection& s) const;
   double now_ms() const;
   void toast(std::string text, int kind = 0);
   double dbu_per_um() const;

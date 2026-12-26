@@ -435,6 +435,8 @@ std::vector<std::uint8_t> master_shapes_blob(const MasterShapes& m) {
     w.vec(t.lengths);
     w.vec(t.spacing);
   }
+  // At the end: files from before obs_end was kept stop here.
+  for (const auto& x : m.masters) w.put(x.obs_end);
   return std::move(w.b);
 }
 
@@ -469,6 +471,16 @@ MasterShapes parse_master_shapes_blob(const std::uint8_t* p, std::size_t n) {
     r.vec(t.widths);
     r.vec(t.lengths);
     r.vec(t.spacing);
+  }
+  if (r.pos < n) {
+    for (auto& x : m.masters) x.obs_end = r.get<std::uint32_t>();
+  } else {  // An older file: only obstructions have a rule of their own (USEMINSPACING OBS ON).
+    for (auto& x : m.masters) {
+      x.obs_end = x.begin;
+      while (x.obs_end < x.end && x.end <= m.shapes.size() &&
+             (m.shapes[x.obs_end].rule_width >= 0 || m.shapes[x.obs_end].spacing >= 0))
+        ++x.obs_end;
+    }
   }
   return m;
 }

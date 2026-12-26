@@ -1020,6 +1020,23 @@ route to the pins, and the inspector lists the net's rule and
 wire widths per layer. `App::click_target` is the one place that decides what a
 click on a wire selects. Console: `click x y` (um).
 
+### Power and obstructions
+
+Two switches, both off at first, show metal that is not a signal wire, on the
+routing layers that are on and in their colors. Signal wires are solid; these
+have a fill pattern at any zoom, shown next to the switch:
+
+* **PG** (`layer PG on`): rails, straps and via metal of DEF `SPECIALNETS`, in
+  wide diagonal stripes.
+* **Obstructions** (`layer obstructions on`): the LEF `OBS` shapes of macros and
+  cells at their real size, in thin crossed lines. Those of standard cells show
+  once you zoom in as far as for pins. Power pins inside cells are not drawn,
+  and neither are designs without `OBS` (Bookshelf), DEF routing blockages, or
+  the spacing that the router keeps around the shapes.
+
+A click on one says what it is, its layer and its size, and for an obstruction
+the cell it belongs to. The top layer wins; turn **pick** off to click through.
+
 ### Heatmaps
 
 *Cell density (live)* and *Pin density (live)* are computed from each

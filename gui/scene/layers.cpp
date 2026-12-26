@@ -43,7 +43,8 @@ LayerSet::LayerSet() {
   layers_[kVias] = {"Vias", LayerKind::Vias, hex(0xeeeeee), false, false, true, -1, "Routing"};
   layers_[kGcellGrid] = {"GCell grid", LayerKind::GcellGrid, hex(0x9fb4d8), false, false, false, -1, "Routing"};
   layers_[kTracks] = {"Tracks", LayerKind::Tracks, hex(0x9fb4d8), false, false, false, -1, "Routing"};
-  layers_[kPg] = {"PG", LayerKind::Pg, hex(0x9fb4d8), false, false, false, -1, "Routing"};
+  layers_[kPg] = {"PG", LayerKind::Pg, hex(0x9fb4d8), false, true, true, -1, "Routing"};
+  layers_[kObs] = {"Obstructions", LayerKind::Obstructions, hex(0x9fb4d8), false, true, true, -1, "Routing"};
   layers_[kWires] = {"Wires", LayerKind::Wires, hex(0x9fb4d8), true, false, false, -1, "Routing"};
 }
 

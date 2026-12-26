@@ -265,6 +265,89 @@ void test_pg_layer() {
   CHECK(build_detail(*sc, o)->pg.empty());
 }
 
+// Obstructions of the cells: on their layers, turned with the cell, never the
+// power pins; and what a click on PG metal or an obstruction finds.
+void test_obstruction_layer() {
+  LayerSet ls;
+  CHECK(ls.find("obstructions") == LayerSet::kObs && !ls.visible(LayerSet::kObs));
+  Design d;
+  d.set_die({0, 0, 20000, 10000});
+  RoutingLayer m;
+  m.name = "M1";
+  m.pitch = 200;
+  m.width = m.spacing = 100;
+  std::vector<RoutingLayer> rl{m, m};
+  rl[1].name = "M2";
+  rl[1].dir = LayerDir::Vertical;
+  d.set_routing_layers(rl);
+  const Id ram = d.add_cell("ram", 4000, 2000, true), inv = d.add_cell("inv", 400, 1000);
+  d.set_cell_master(ram, "RAM");
+  d.set_cell_master(inv, "INV");
+  d.move_cell(ram, {10000, 5000});
+  d.set_orient(ram, Orient::S);
+  d.move_cell(inv, {1000, 1000});
+  auto ms = std::make_shared<MasterShapes>();
+  ms->masters.resize(d.master_names().size());
+  auto& a = ms->masters[static_cast<std::size_t>(d.cell_master_ids()[static_cast<std::size_t>(ram)])];
+  a = {0, 3, 2, 4000, 2000, true};  // two obstructions and a power pin
+  auto& b = ms->masters[static_cast<std::size_t>(d.cell_master_ids()[static_cast<std::size_t>(inv)])];
+  b = {3, 4, 4, 400, 1000, true};
+  ms->shapes = {{{0, 0, 4000, 2000}, 0}, {{0, 0, 1000, 500}, 1}, {{0, 1900, 4000, 2000}, 1, -1}, {{100, 100, 300, 900}, 0}};
+  d.set_master_shapes(ms);
+  auto pg = std::make_shared<PgNetwork>();
+  pg->nets.push_back({"VDD", PgNetwork::Use::Power});
+  pg->via_defs.push_back({"v", {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}}});
+  pg->wires.push_back({{0, 0, 20000, 400}, 0, 0});
+  pg->vias.push_back({{1000, 200}, 0, 0});
+  d.set_pg(pg);
+  d.flush();
+  const auto snap = snap_of(d);
+  const auto sc = build_scene(snap);
+  const auto tech = make_tech_info(d);
+  CHECK(tech->obs == d.master_shapes());
+  DetailOptions o;
+  o.window = d.die();
+  o.obs = tech->obs;
+  o.pg = tech->pg;
+  auto det = build_detail(*sc, o);
+  CHECK(det->obs.size() == 3 && det->obs_begin[LayerSet::kFirstMetal + 1] == 2);
+  const Instance& turned = det->obs.back();  // M2, orientation S: the opposite corner
+  CHECK(turned.x0 == 13000 && turned.y0 == 6500 && turned.x1 == 14000 && turned.y1 == 7000);
+  CHECK(!(turned.style & style::kPgMetal) && (turned.style & style::kObsMetal) && (det->pg[0].style & style::kPgMetal));
+
+  ls.set_metals(tech->stack);
+  ls.show_metals(true);
+  PickContext ctx{sc.get(), det.get(), &ls, 1.0, 4.0, tech.get()};
+  CHECK(pick(ctx, {13500, 6700}).kind == PickResult::Kind::Cell);  // switched off
+  ls[LayerSet::kObs].visible = ls[LayerSet::kPg].visible = true;
+  const auto hit = [&](Point p, PickResult::Kind kind, Id id, int layer) {
+    const PickResult r = pick(ctx, p);
+    const auto s = metal_shape(*tech, *snap, r.kind, r.id, r.part);
+    CHECK(r.kind == kind && r.id == id && s && s->layer == layer && s->box.contains(p));
+  };
+  hit({13500, 6700}, PickResult::Kind::Obs, ram, 1);  // the upper layer
+  hit({10500, 5500}, PickResult::Kind::Obs, ram, 0);
+  hit({1200, 1500}, PickResult::Kind::Obs, inv, 0);
+  hit({5000, 200}, PickResult::Kind::Pg, 0, 0);       // the wire
+  hit({1000, 200}, PickResult::Kind::Pg, 1, 1);       // the via's upper pad
+  ls[LayerSet::kFirstMetal + 1].visible = false;
+  hit({13500, 6700}, PickResult::Kind::Obs, ram, 0);
+  hit({1000, 200}, PickResult::Kind::Pg, 1, 0);
+  ls[LayerSet::kObs].selectable = false;
+  CHECK(pick(ctx, {13500, 6700}).kind == PickResult::Kind::Cell);
+  // Zoomed out: only macros, drawn and picked.
+  ls[LayerSet::kObs].selectable = true;
+  o.cell_obs = false;
+  det = build_detail(*sc, o);
+  ctx.detail = det.get();
+  CHECK(det->obs.size() == 2 && pick(ctx, {1200, 1500}).kind == PickResult::Kind::Cell);
+  // A budget smaller than the shapes.
+  o.max_segments = 1;
+  det = build_detail(*sc, o);
+  CHECK(det->truncated && det->obs.size() == 1 && det->obs_begin.back() == 1);
+  CHECK(!metal_shape(*tech, *snap, PickResult::Kind::Obs, ram, 2));  // a power pin is none
+}
+
 // The layer report marks what the input does not give, and tracks come from
 // the design's TRACKS or else from the pitch.
 void test_layer_info() {
@@ -970,6 +1053,7 @@ int main() {
       {"scene_identical_across_threads", test_scene_identical_across_threads},
       {"detail_window", test_detail_window},
       {"pg_layer", test_pg_layer},
+      {"obstruction_layer", test_obstruction_layer},
       {"layer_info", test_layer_info},
       {"fractional_width", test_fractional_width},
       {"pick", test_pick},

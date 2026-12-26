@@ -387,6 +387,7 @@ void test_obstructions() {
   const auto check = [&](const MasterShapes& s, const Design& e) {
     // ORIGIN 1 2 moves all shapes of the RAM.
     const auto ram = of(s, e, "r");
+    CHECK(ram.obs_end == ram.end - 1 && s.shapes[ram.obs_end].rule_width == -1);  // the ground pin comes last
     CHECK(ram.has_obs && ram.width == 20000 && ram.height == 10000);
     CHECK(has(s, ram, {0, 0, 20000, 10000}, 0, 0, -1) == 1);
     CHECK(has(s, ram, {2000, 3000, 3000, 4000}, 1, 0, 300) == 1);       // SPACING

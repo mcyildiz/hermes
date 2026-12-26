@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 #include "hermes/par/parallel.hpp"
 
@@ -298,6 +299,17 @@ inline Instance wire_instance(const RouteShapes& r, const Scene& sc, const Route
   return {sc.fx(o.x + w.x), sc.fy(o.y + w.y), sc.fx(o.x + w.x1()), sc.fy(o.y + w.y1()),
           style::make_wire(metal_display_layer(w.layer), width, width != r.stack().exact_wire_width(w.layer))};
 }
+/// Calls f(shape index, layer, placed box) for each obstruction of a cell.
+template <class F>
+void each_obstruction(const MasterShapes& ms, const DesignSnapshot& s, Id cell, F&& f) {
+  const Id id = s.cell_master_id(cell);
+  if (id < 0 || static_cast<std::size_t>(id) >= ms.masters.size()) return;
+  const MasterShapes::Master& m = ms.masters[static_cast<std::size_t>(id)];
+  if (m.obs_end <= m.begin) return;
+  const Cell& c = s.cell(cell);
+  for (std::uint32_t k = m.begin; k < m.obs_end; ++k)
+    f(k, ms.shapes[k].layer, MasterShapes::placed(ms.shapes[k].box, m, c.orient, c.loc));
+}
 }  // namespace
 
 std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
@@ -437,9 +449,52 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
     par::parallel_for_each(0, nb, [&](std::size_t b) {
       each(b, [&](int l, const Rect& r) {
         const std::size_t k = pos[b][static_cast<std::size_t>(l)]++;
-        if (k < d.pg.size()) d.pg[k] = {sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(l, style::kFixed)};
+        if (k < d.pg.size()) d.pg[k] = {sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(l, style::kPgMetal)};
       });
     });
+  }
+  // Obstructions that meet the window: one task per block of macros or tile
+  // row of std cells, then sorted by layer.
+  if (o.obs) {
+    constexpr std::size_t L = LayerSet::kMaxLayers, kMacros = 64;
+    const std::size_t nm = (sc.macros.size() + kMacros - 1) / kMacros;
+    int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = -1;
+    if (o.cell_obs)
+      sc.tiles_for({w.xlo - static_cast<Dbu>(sc.max_cell_w), w.ylo - static_cast<Dbu>(sc.max_cell_h),
+                    w.xhi + static_cast<Dbu>(sc.max_cell_w), w.yhi + static_cast<Dbu>(sc.max_cell_h)},
+                   ix0, iy0, ix1, iy1);
+    std::vector<std::vector<Instance>> parts(nm + static_cast<std::size_t>(iy1 - iy0 + 1));
+    par::parallel_for_each(0, parts.size(), [&](std::size_t t) {
+      const auto add = [&](Id cell) {
+        each_obstruction(*o.obs, s, cell, [&](std::uint32_t, std::int32_t layer, const Rect& r) {
+          const int dl = metal_display_layer(layer);
+          if (!((o.layer_mask >> dl) & 1u) || !r.overlaps(w)) return;
+          parts[t].push_back({sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(dl, style::kObsMetal)});
+        });
+      };
+      if (t < nm) {
+        for (std::size_t m = t * kMacros; m < std::min(sc.macros.size(), (t + 1) * kMacros); ++m) add(sc.macro_ids[m]);
+      } else {
+        const auto [b, e] = sc.tile_row_range(iy0 + static_cast<int>(t - nm), ix0, ix1);
+        for (std::uint32_t k = b; k < e; ++k) add(sc.cell_ids[k]);
+      }
+    });
+    std::array<std::size_t, L> pos{};
+    for (const auto& p : parts)
+      for (const Instance& i : p) ++pos[static_cast<std::size_t>(style::layer_of(i.style))];
+    std::size_t total = 0;
+    d.obs_begin.assign(L + 1, 0);
+    for (std::size_t l = 0; l < L; ++l) {
+      total += std::exchange(pos[l], total);
+      d.obs_begin[l + 1] = static_cast<std::uint32_t>(std::min(total, o.max_segments));
+    }
+    d.truncated = d.truncated || total > o.max_segments;
+    d.obs.resize(std::min(total, o.max_segments));
+    for (auto& p : parts) {
+      for (const Instance& i : p)
+        if (const std::size_t k = pos[static_cast<std::size_t>(style::layer_of(i.style))]++; k < d.obs.size()) d.obs[k] = i;
+      p = {};
+    }
   }
   // Stable counting sort of the wires by layer, so lower metals draw first.
   {
@@ -531,6 +586,93 @@ double seg_dist2(double px, double py, const Instance& s) {
 }
 }  // namespace
 
+std::optional<MetalShape> metal_shape(const TechInfo& t, const DesignSnapshot& s, PickResult::Kind kind, Id id,
+                                      std::int32_t part) {
+  std::optional<MetalShape> out;
+  if (id < 0) return out;
+  const auto i = static_cast<std::size_t>(id);
+  if (kind == PickResult::Kind::Pg && t.pg) {
+    const PgNetwork& P = *t.pg;
+    if (i < P.wires.size()) {
+      out = {P.wires[i].box, P.wires[i].layer};
+    } else if (i - P.wires.size() < P.vias.size()) {
+      const auto& v = P.vias[i - P.wires.size()];
+      const auto& pads = P.via_defs[static_cast<std::size_t>(v.def)].pads;
+      if (part < 0 || static_cast<std::size_t>(part) >= pads.size()) return out;
+      const auto& q = pads[static_cast<std::size_t>(part)];
+      out = {{v.at.x + q.box.xlo, v.at.y + q.box.ylo, v.at.x + q.box.xhi, v.at.y + q.box.yhi}, q.layer};
+    }
+  } else if (kind == PickResult::Kind::Obs && t.obs && i < s.num_cells() && !s.cell(id).removed) {
+    each_obstruction(*t.obs, s, id, [&](std::uint32_t k, std::int32_t layer, const Rect& r) {
+      if (static_cast<std::int32_t>(k) == part) out = {r, layer};
+    });
+  }
+  return out;
+}
+
+namespace {
+/// Power/ground metal or an obstruction at p. Reads the shapes themselves
+/// (a click or a resting mouse, not every frame), so Detail need not keep
+/// where each rectangle comes from.
+PickResult pick_metal(const PickContext& ctx, Point p, double tol) {
+  PickResult r;
+  if (!ctx.detail || !ctx.tech) return r;
+  const Scene& sc = *ctx.scene;
+  const LayerSet& L = *ctx.layers;
+  int top = -1;
+  double area = 0;
+  // The top layer wins, then the smaller shape. Thin shapes: accept clicks
+  // within the tolerance.
+  const auto test = [&](int layer, const Rect& b, PickResult hit) {
+    const int dl = metal_display_layer(layer);
+    const double w = static_cast<double>(b.width()), h = static_cast<double>(b.height());
+    if (layer < top || (layer == top && w * h >= area) || dl >= L.size() || !L.pickable(dl)) return;
+    const double sx = std::max(0.0, tol - w) * 0.5, sy = std::max(0.0, tol - h) * 0.5;
+    const double x = static_cast<double>(p.x), y = static_cast<double>(p.y);
+    if (x < static_cast<double>(b.xlo) - sx || x > static_cast<double>(b.xhi) + sx || y < static_cast<double>(b.ylo) - sy ||
+        y > static_cast<double>(b.yhi) + sy)
+      return;
+    top = layer;
+    area = w * h;
+    r = hit;
+  };
+  if (ctx.detail->opts.pg && ctx.tech->pg && L.pickable(LayerSet::kPg)) {
+    const PgNetwork& P = *ctx.tech->pg;
+    const std::size_t nw = P.wires.size();
+    for (std::size_t i = 0; i < nw; ++i)
+      test(P.wires[i].layer, P.wires[i].box, {PickResult::Kind::Pg, static_cast<Id>(i), -1, -1});
+    for (std::size_t i = 0; i < P.vias.size(); ++i) {
+      const auto& v = P.vias[i];
+      const auto& pads = P.via_defs[static_cast<std::size_t>(v.def)].pads;
+      for (std::size_t k = 0; k < pads.size(); ++k) {
+        const Rect& b = pads[k].box;
+        test(pads[k].layer, {v.at.x + b.xlo, v.at.y + b.ylo, v.at.x + b.xhi, v.at.y + b.yhi},
+             {PickResult::Kind::Pg, static_cast<Id>(nw + i), -1, static_cast<std::int32_t>(k)});
+      }
+    }
+    if (r.kind != PickResult::Kind::None) return r;
+  }
+  if (ctx.detail->opts.obs && ctx.tech->obs && L.pickable(LayerSet::kObs)) {
+    const auto cell = [&](Id c) {
+      each_obstruction(*ctx.tech->obs, *sc.snap, c, [&](std::uint32_t k, std::int32_t layer, const Rect& b) {
+        test(layer, b, {PickResult::Kind::Obs, c, -1, static_cast<std::int32_t>(k)});
+      });
+    };
+    for (Id m : sc.macro_ids) cell(m);
+    if (ctx.detail->opts.cell_obs) {
+      const Dbu mx = static_cast<Dbu>(sc.max_cell_w), my = static_cast<Dbu>(sc.max_cell_h);
+      int ix0, iy0, ix1, iy1;
+      sc.tiles_for({p.x - mx, p.y - my, p.x + mx, p.y + my}, ix0, iy0, ix1, iy1);
+      for (int iy = iy0; iy <= iy1; ++iy) {
+        const auto [b, e] = sc.tile_row_range(iy, ix0, ix1);
+        for (std::uint32_t k = b; k < e; ++k) cell(sc.cell_ids[k]);
+      }
+    }
+  }
+  return r;
+}
+}  // namespace
+
 PickResult pick(const PickContext& ctx, Point p) {
   PickResult r;
   if (!ctx.scene || !ctx.layers) return r;
@@ -583,6 +725,9 @@ PickResult pick(const PickContext& ctx, Point p) {
     }
     if (r.kind != PickResult::Kind::None) return r;
   }
+
+  r = pick_metal(ctx, p, tol);
+  if (r.kind != PickResult::Kind::None) return r;
 
   // Std cells.
   if (L.pickable(LayerSet::kStdCells) || L.pickable(LayerSet::kFixedCells)) {

@@ -298,7 +298,8 @@ class Stacks {
 struct Crowds {
   static constexpr std::uint32_t kNone = 0xffffffffu;
   static constexpr float kMaxShare = 8.0f;  // more only makes the searches wider
-  std::vector<DenseSpot> spots;            // largest excess first
+  std::vector<DenseSpot> spots;            // largest excess first; those with an edge in of_edge
+  std::size_t windows = 0;                 // all, as DenseSpots::spots
   std::vector<std::uint8_t> settled;       // per spot: no free track left on its border
   std::vector<std::uint32_t> begin, in;    // spots of each GCell (CSR)
   std::vector<std::array<std::uint32_t, 2>> of_edge;  // the largest spot an edge leaves, at its lower and upper end
@@ -2141,10 +2142,35 @@ void find_crowds(GlobalRouter::State& s, const Design& d, const GlobalRouterOpti
   if (f.spots.empty()) return;
   c.spots = std::move(f.spots);
   c.overflow = f.overflow;
-  c.settled.assign(c.spots.size(), 0);
+  c.windows = c.spots.size();
   c.begin.assign(g.num_nodes() + 1, 0);
   c.of_edge.assign(g.num_edges(), {Crowds::kNone, Crowds::kNone});
   c.share.assign(g.num_edges(), 0.0f);
+  // Most spots lie among larger ones and are the largest at no edge: dropped.
+  const std::size_t all = c.spots.size();
+  std::vector<std::uint32_t> kept(all, Crowds::kNone);
+  for (std::uint32_t i = 0; i < all; ++i) {
+    const DenseSpot& w = c.spots[i];
+    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t e, int inner) {
+      auto& of = c.of_edge[e][g.ends(e).first == inner ? 0 : 1];
+      if (of == Crowds::kNone) {
+        of = i;
+        kept[i] = 0;
+      }
+      c.share[e] = std::max(c.share[e], std::clamp(static_cast<float>(w.excess() / (4 * w.size)), 1.0f, Crowds::kMaxShare));
+    });
+  }
+  std::uint32_t m = 0;
+  for (std::uint32_t i = 0; i < all; ++i)
+    if (kept[i] == 0) {
+      c.spots[m] = c.spots[i];
+      kept[i] = m++;
+    }
+  c.spots.resize(m);
+  for (auto& of : c.of_edge)
+    for (std::uint32_t& k : of)
+      if (k != Crowds::kNone) k = kept[k];
+  c.settled.assign(m, 0);
   const auto each_node = [&](const DenseSpot& w, auto&& fn) {
     for (int y = w.y; y < w.y + w.size; ++y)
       for (int x = w.x; x < w.x + w.size; ++x) fn(static_cast<std::size_t>(g.node(x, y)));
@@ -2153,15 +2179,7 @@ void find_crowds(GlobalRouter::State& s, const Design& d, const GlobalRouterOpti
   for (std::size_t n = 0; n < g.num_nodes(); ++n) c.begin[n + 1] += c.begin[n];
   c.in.resize(c.begin.back());
   std::vector<std::uint32_t> pos(c.begin.begin(), c.begin.end() - 1);
-  for (std::uint32_t i = 0; i < c.spots.size(); ++i) {
-    const DenseSpot& w = c.spots[i];
-    each_node(w, [&](std::size_t n) { c.in[pos[n]++] = i; });
-    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t e, int inner) {
-      auto& of = c.of_edge[e][g.ends(e).first == inner ? 0 : 1];
-      of = std::min(of, i);
-      c.share[e] = std::max(c.share[e], std::clamp(static_cast<float>(w.excess() / (4 * w.size)), 1.0f, Crowds::kMaxShare));
-    });
-  }
+  for (std::uint32_t i = 0; i < m; ++i) each_node(c.spots[i], [&](std::size_t n) { c.in[pos[n]++] = i; });
 }
 
 /// Which spots have no free track on their border now.
@@ -2214,6 +2232,24 @@ bool mark_near(const RouteGraph& g, Scratch& sc, const Crowds& c, std::span<cons
     else if (sc.near[e] != sc.es) sc.near[e] = sc.es + 1;
   });
   return any;
+}
+
+/// Does edge e of a net's route `E` (sorted) only do what it must: leave a
+/// settled spot with a pin of the net inside, once?
+bool must_cross(const RouteGraph& g, const Crowds& c, std::span<const int> pins, std::span<const std::uint32_t> E, std::uint32_t e) {
+  for (std::uint32_t k : c.of_edge[e]) {
+    if (k == Crowds::kNone || !c.settled[k]) continue;
+    const DenseSpot& w = c.spots[k];
+    const auto in = std::count_if(pins.begin(), pins.end(), [&](int p) {
+      const int x = g.node_x(p) - w.x, y = g.node_y(p) - w.y;
+      return x >= 0 && x < w.size && y >= 0 && y < w.size;
+    });
+    if (in == 0 || in == static_cast<std::ptrdiff_t>(pins.size())) continue;
+    int crossings = 0;
+    for_each_border_edge(g, w.x, w.y, w.size, [&](std::uint32_t q, int) { crossings += std::binary_search(E.begin(), E.end(), q); });
+    if (crossings <= 1) return true;
+  }
+  return false;
 }
 
 /// Is an edge on the border of a settled spot?
@@ -2630,7 +2666,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
   const bool crowds = s.crowds.any();
   const double least_possible = crowds && !sc.base && !sc.la && !sc.window.mask && sc.window.b.area() == s.full().area() ? s.crowds.overflow : 0.0;
   if (crowds)
-    HLOG_DEBUG_ID(log_rrr, "GRT-0013", "{} dense spots: overflow of at least {:.4g} stays whatever the routes are", s.crowds.spots.size(), s.crowds.overflow);
+    HLOG_DEBUG_ID(log_rrr, "GRT-0014", "{} dense spots: overflow of at least {:.4g} stays whatever the routes are", s.crowds.windows, s.crowds.overflow);
   for (int it = 0; it < sc.iterations; ++it) {
     if (ctl && ctl->cancelled()) {
       st.cancelled = true;
@@ -2698,18 +2734,18 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     std::atomic<bool> waiting = false;
     par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
       std::vector<int> pins;
-      std::vector<std::uint32_t> skip;
       for (std::size_t n = b * bs; n < std::min(nn, (b + 1) * bs); ++n) {
         if (s.edges[n].empty() || !any_marked(s.box[n])) continue;
-        skip.clear();
-        if (crowds && std::any_of(s.edges[n].begin(), s.edges[n].end(), [&](std::uint32_t e) { return s.oflag[e] && settled_edge(s.crowds, e); })) {
-          pin_nodes(s, d, static_cast<Id>(n), pins);
-          for_each_near(s.g, s.crowds, pins, s.edges[n], [&](std::uint32_t e, bool done) { if (done) skip.push_back(e); });
-          std::sort(skip.begin(), skip.end());
-        }
+        bool have_pins = false;
+        const auto left_alone = [&](std::uint32_t e) {
+          if (!crowds || !settled_edge(s.crowds, e)) return false;
+          if (!have_pins) pin_nodes(s, d, static_cast<Id>(n), pins);
+          have_pins = true;
+          return must_cross(s.g, s.crowds, pins, s.edges[n], e);
+        };
         GBox ob;
         for (std::uint32_t e : s.edges[n])
-          if (s.oflag[e] && (skip.empty() || !std::binary_search(skip.begin(), skip.end(), e))) {
+          if (s.oflag[e] && !left_alone(e)) {
             const auto [x, y] = s.g.ends(e);
             ob.add(s.g.node_x(x), s.g.node_y(x));
             ob.add(s.g.node_x(y), s.g.node_y(y));
@@ -3235,7 +3271,7 @@ void report_crowds(GlobalRouter::State& s, const Design& d, const GlobalRouterOp
   find_crowds(s, d, o);
   if (s.crowds.any()) {
     res.pin_overflow = s.crowds.overflow;
-    res.dense_spots = s.crowds.spots.size();
+    res.dense_spots = s.crowds.windows;
     const DenseSpot& w = s.crowds.spots.front();
     const double um = d.dbu_per_micron() > 0 ? d.dbu_per_micron() : 1.0;
     HLOG_INFO_ID(log_grt, "GRT-0006",

@@ -60,6 +60,18 @@ struct PlacerOptions {
   /// Inflation only starts once density overflow is below this: before cells
   /// have spread, the congestion estimate says little about the final layout.
   double routability_start_overflow = 0.3;
+  /// Pin density: near the end of global placement, windows of GCells that
+  /// more nets must leave than there are tracks across the border
+  /// (pin_density.hpp) get their cells enlarged too, and placement goes on.
+  /// In finished placements these are mostly pockets of cells between macros,
+  /// 16 to 32 GCells wide. Needs a router and
+  /// routability_interval > 0.
+  bool pin_density = true;
+  double pin_density_start_overflow = 0.15;  ///< Checked below this density overflow.
+  int pin_density_interval = 20;             ///< Iterations between checks.
+  int pin_density_rounds = 4;                ///< Most checks that enlarge cells.
+  int pin_density_window = 32;               ///< Largest window side, GCells.
+  double pin_density_usable = 0.85;          ///< Share of the tracks counted (DenseSpotOptions::usable).
 
   bool legalize = true;
   /// Mixed-size refinement: once macro legalization has fixed the macros,
@@ -90,6 +102,10 @@ struct PlacementResult {
   double wns_ps = 0.0;
   double tns_ps = 0.0;
   double overflow = 0.0;             ///< Routing (congestion map) overflow.
+  int pin_density_rounds = 0;        ///< Checks that enlarged cells in dense spots.
+  /// Areas of the result that more nets must leave than there are tracks, and
+  /// the overflow every routing has there (at least). Only with pin_density.
+  DenseSpots dense;
   double max_utilization = 0.0;
   double density_overflow = 0.0;     ///< Global-placement density overflow at exit.
   bool diverged = false;             ///< Global placement ran away (warning PLC-0007): HPWL is far too long.
@@ -158,6 +174,10 @@ class MixedSizePlacer {
   /// Returns true if any cell's inflation changed.
   bool update_routability(Design& design, const GlobalRouter& router,
                           CongestionMap& map);
+  /// Enlarges the cells in dense spots. Returns true if any changed.
+  bool update_pin_density(const Design& design, const GlobalRouter& router);
+  /// Fills PlacementResult::dense and warns about what is left.
+  void report_dense_spots(const Design& design, const GlobalRouter& router, PlacementResult& res) const;
   void legalize_macros(Design& design);
   /// Mixed-size refinement after macro legalization; returns iterations run.
   int refine_after_macros(Design& design, const std::vector<double>& fillers, double lambda,

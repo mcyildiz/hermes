@@ -35,6 +35,18 @@ struct DenseSpots {
 
 struct DenseSpotOptions {
   int max_size = 4;
+  /// Only windows of 1, 2, 3, 4, 6, 8, 12, 16, ... GCells, at steps of a quarter of their
+  /// size: makes large max_size affordable.
+  bool coarse = false;
+  /// Share of the tracks that counts as usable (DenseSpot::tracks). Below 1 it
+  /// also finds windows that could be routed only if nearly nothing else
+  /// crossed their border; the excess is then no proof of overflow.
+  double usable = 1.0;
+  /// If not empty: only windows whose place and size are within a quarter of
+  /// the size of one of these. Finds the provable spots among large windows:
+  /// a coarse search with usable < 1 first, then the windows near what it
+  /// found, at steps of 1/16 of their size (from 32 GCells: 2).
+  std::vector<DenseSpot> near;
   /// The graph holds routes that connect all nets: windows where they fit are skipped early.
   bool routed = false;
 };

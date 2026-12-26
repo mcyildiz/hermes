@@ -357,13 +357,13 @@ CommandRegistry::CommandRegistry() {
        }});
   add({"flow", "[key=value ...]",
        "Run the whole flow as one background job: place, global route, timing, QoR. Options: density iters "
-       "overflow density_regions padding route dr dp legalize refine keep_placed timing routability seed grid clock qor, "
+       "overflow density_regions padding route dr dp legalize refine keep_placed timing routability pin_density seed grid clock qor, "
        "or full names (see 'options')",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp",
-                                "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "stacked_via_tracks"},
+                                "legalize", "refine", "keep_placed", "timing", "routability", "pin_density", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "stacked_via_tracks"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
          if (c.session.region())
@@ -404,14 +404,14 @@ CommandRegistry::CommandRegistry() {
                    "is the congestion oracle), then legalization to the nearest legal locations. padding = free sites kept "
                    "between cells (default 1); density_regions=x0,y0,x1,y1,limit[,...] (microns) keeps parts of the die "
                    "emptier; dp=1 shortens wires after legalization; route=1 also global-routes the result. Options: ") +
-           "density density_regions padding iters overflow legalize refine dp keep_placed timing routability seed clock "
+           "density density_regions padding iters overflow legalize refine dp keep_placed timing routability pin_density seed clock "
            "route, or full names (see 'options'). region=x0,y0,x1,y1 (microns; or 'region set'): only the std cells wholly "
            "inside move, from where they are; the rest stays, also macros and cells across the border",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp",
-                                "keep_placed", "timing", "routability", "seed", "clock"},
+                                "keep_placed", "timing", "routability", "pin_density", "seed", "clock"},
                          {"pl", "gr", "db.model", "sta"}, {"route", "region"}, st, &why))
            return fail(why);
          double rv = 0;
@@ -446,12 +446,12 @@ CommandRegistry::CommandRegistry() {
 
   add({"global_place", "[key=value ...]",
        "Global placement only (no legalization), with timing and routability feedback. Options: density density_regions padding iters "
-       "overflow keep_placed timing routability seed clock region (as for place)",
+       "overflow keep_placed timing routability pin_density seed clock region (as for place)",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "keep_placed", "timing",
-                                "routability", "seed", "clock"},
+                                "routability", "pin_density", "seed", "clock"},
                          {"pl", "gr", "db.model", "sta"}, {"region"}, st, &why))
            return fail(why);
          PlacerOptions p = st.cfg.of<PlacementOptions>().placer(dbu_per_um(c.session));

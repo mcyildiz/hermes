@@ -117,6 +117,9 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("routability_start_overflow", p.routability_start_overflow).kv("legalize", p.legalize);
   j.kv("detailed_placement", p.detailed_placement).kv("keep_placed", p.keep_placed);
   j.kv("padding_sites", p.padding_sites);
+  j.kv("pin_density", p.pin_density).kv("pin_density_start_overflow", p.pin_density_start_overflow);
+  j.kv("pin_density_interval", p.pin_density_interval).kv("pin_density_rounds", p.pin_density_rounds);
+  j.kv("pin_density_window", p.pin_density_window).kv("pin_density_usable", p.pin_density_usable);
   if (!p.density_regions.empty()) {
     j.key("density_regions").begin_array();
     for (const DensityRegion& r : p.density_regions) {

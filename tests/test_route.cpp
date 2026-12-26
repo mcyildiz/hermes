@@ -747,6 +747,52 @@ void test_dense_spots() {
   CHECK(GlobalRouter(one).dense_spots(d).spots.empty());
 }
 
+// The quick search for large windows finds only windows the full one has, and
+// nearly the largest excess.
+void test_dense_spots_near() {
+  Design d = make(8000, 900);
+  GlobalRouter r(opts());
+  pile_up(d, 5, d.die().width() / 10);
+  const DenseSpots all = r.dense_spots(d, 12);
+  const DenseSpots coarse = r.dense_spots(d, {.max_size = 12, .coarse = true, .usable = 0.85});
+  const DenseSpots near = r.dense_spots(d, {.max_size = 15, .near = coarse.spots});
+  CHECK(!all.spots.empty() && !coarse.spots.empty() && !near.spots.empty());
+  if (all.spots.empty() || near.spots.empty()) return;
+  CHECK(near.spots.front().excess() >= 0.95 * all.spots.front().excess());
+  for (const DenseSpot& w : near.spots) {
+    if (w.size > 12) continue;
+    CHECK(std::any_of(all.spots.begin(), all.spots.end(), [&](const DenseSpot& a) {
+      return a.x == w.x && a.y == w.y && a.size == w.size && a.nets == w.nets && a.tracks == w.tracks;
+    }));
+  }
+}
+
+// Global placement spreads cells where more nets must leave than there are
+// tracks: less overflow that no routing avoids, same result on any threads.
+void test_pin_density_feedback() {
+  const auto place = [](bool on, int threads, PlacementResult& res) {
+    par::set_num_threads(threads);
+    Design d = make(3000, 1700);
+    GlobalRouter r(opts());
+    PlacerOptions po;
+    po.timing_interval = 0;
+    po.keep_placed = false;
+    po.pin_density = on;
+    MixedSizePlacer placer(po);
+    res = placer.run(d, nullptr, &r);
+    par::set_num_threads(0);
+    return r.dense_spots(d, 16).overflow;
+  };
+  PlacementResult off, on, one;
+  const double before = place(false, 0, off), after = place(true, 0, on);
+  std::printf("  overflow at least %.0f -> %.0f, %d rounds, HPWL %.4g -> %.4g\n", before, after, on.pin_density_rounds, off.hpwl, on.hpwl);
+  CHECK(off.pin_density_rounds == 0 && off.dense.spots.empty());
+  CHECK(on.pin_density_rounds > 0 && !on.diverged);
+  CHECK(before > 0 && after < before);
+  CHECK(on.hpwl < 1.15 * off.hpwl);
+  CHECK(place(true, 1, one) == after && one.hpwl == on.hpwl);
+}
+
 void test_region_reroute_never_adds_overflow() {
   Design d = make(20000, 1500);
   GlobalRouterOptions o = opts();
@@ -1958,6 +2004,8 @@ int main(int argc, char** argv) {
       {"pin_spot", test_pin_spot},
       {"pins_on_their_layers", test_pins_on_their_layers},
       {"dense_spots", test_dense_spots},
+      {"dense_spots_near", test_dense_spots_near},
+      {"pin_density_feedback", test_pin_density_feedback},
       {"track_axis", test_track_axis},
       {"gcell_tracks", test_gcell_tracks},
       {"local_net_tracks", test_local_net_tracks},

@@ -657,9 +657,9 @@ it makes the net shortest inside its row or column of GCells, and each pin joins
 the nearest wire of its net, whether that is a passing wire or one that joins
 another pin. A pin from LEF/DEF is joined inside its shape: on the highest layer
 it has room on, at a crossing of tracks if there is one, and at least half a
-track from the shape's edges so that no wire or via sticks out. Where the shape
-is narrower than a track, half a wire counts instead, and the middle if not even
-a wire fits. A pin on M3 or higher is joined on that layer; if no track passes
+wire width from the shape's edges so that no wire sticks out (a via's metal can,
+where it is wider than the wire). A shape narrower than a wire is joined at its
+middle. A pin on M3 or higher is joined on that layer; if no track passes
 through it, vias go down to M2 for the short piece to a track. Bookshelf pins,
 and `.hdb` files saved before pin shapes were kept, are points on M1. This changes neither the route nor the overflow. Wirelength, vias,
 the QoR report and the GUI all use the real wires; `gcell_wirelength` is the old

@@ -48,18 +48,25 @@ inline constexpr std::uint32_t kMarker = 1u << 8;    ///< Pixel-sized marker at 
 inline constexpr std::uint32_t kFixed = 1u << 9;     ///< Fixed object (drawn hatched / dimmer).
 inline constexpr std::uint32_t kUnplaced = 1u << 10; ///< Location not meaningful yet.
 inline constexpr std::uint32_t kNdr = 1u << 11;      ///< Wire whose width is not its layer's default.
-/// Wires carry their width in DBU in the top 20 bits (so an Instance stays
-/// 20 bytes); 0 = no width (die outline, rows, grid lines).
+/// Wires carry their width in the top 20 bits (so an Instance stays 20 bytes):
+/// in DBU, or in 1/256 DBU if the highest bit is set (an assumed width need not
+/// be whole). 0 = no width (die outline, rows, grid lines). The segment shader
+/// decodes it too.
 inline constexpr int kWidthShift = 12;
-inline constexpr std::uint32_t kMaxWidth = (1u << 20) - 1;
+inline constexpr std::uint32_t kFineWidth = 1u << 19;
+inline constexpr std::uint32_t kMaxWidth = kFineWidth - 1;
 inline constexpr std::uint32_t make(int layer, std::uint32_t flags = 0) {
   return static_cast<std::uint32_t>(layer) | flags;
 }
-inline constexpr std::uint32_t make_wire(int layer, std::int64_t width, bool ndr) {
-  const std::uint32_t w = width < 0 ? 0u : width > kMaxWidth ? kMaxWidth : static_cast<std::uint32_t>(width);
+inline constexpr std::uint32_t make_wire(int layer, double width, bool ndr) {
+  std::uint32_t w = width <= 0 ? 0u : width >= kMaxWidth ? kMaxWidth : static_cast<std::uint32_t>(width);
+  if (width > w && width * 256.0 + 0.5 < kFineWidth) w = kFineWidth | static_cast<std::uint32_t>(width * 256.0 + 0.5);
   return static_cast<std::uint32_t>(layer) | (ndr ? kNdr : 0u) | (w << kWidthShift);
 }
-inline constexpr std::uint32_t width_of(std::uint32_t s) { return s >> kWidthShift; }
+inline constexpr double width_of(std::uint32_t s) {
+  const std::uint32_t w = s >> kWidthShift;
+  return (w & kFineWidth) ? (w & kMaxWidth) / 256.0 : w;
+}
 inline constexpr bool is_ndr(std::uint32_t s) { return (s & kNdr) != 0; }
 inline constexpr int layer_of(std::uint32_t s) { return static_cast<int>(s & kLayerMask); }
 }  // namespace style

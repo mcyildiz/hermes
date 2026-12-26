@@ -352,6 +352,26 @@ void test_pick() {
   CHECK(pick(ctx, mid).kind != PickResult::Kind::Net);
 }
 
+// Rows of 12 units (Bookshelf) give a pitch of 1.33: wires on neighboring
+// tracks, at least one whole unit apart, must not touch.
+void test_fractional_width() {
+  LayerStack st;
+  RouteRule rule{"WIDE", {}, {}, false};
+  Design d;
+  d.set_die({0, 0, 1200, 1200});
+  d.set_row_height(12);
+  st = layer_stack_for(d);
+  CHECK(std::abs(st.layers[1].pitch - 4.0 / 3) < 1e-9 && st.layers[1].width == 1);
+  for (const LayerInfo& l : st.layers) rule.width.push_back(3 * l.width);
+  d.set_route_rules({rule});
+  st = layer_stack_for(d);
+  CHECK(std::abs(st.exact_wire_width(1) - 2.0 / 3) < 1e-9 && st.exact_wire_width(1, 0) == 3.0);
+  const std::uint32_t s = style::make_wire(LayerSet::kFirstMetal + 1, st.exact_wire_width(1), false);
+  CHECK(std::abs(style::width_of(s) - 2.0 / 3) < 0.01 && !style::is_ndr(s) && style::layer_of(s) == LayerSet::kFirstMetal + 1);
+  for (const double w : {0.0, 1.0, 140.0, 400000.0}) CHECK(style::width_of(style::make_wire(12, w, true)) == w);
+  CHECK(layer_report(*make_tech_info(d), 1.0, "M2").find("0.666667*") != std::string::npos);
+}
+
 // Wires carry their width; nets with a non-default rule can be picked out.
 void test_ndr_wires() {
   Design d = small(20000);
@@ -372,8 +392,8 @@ void test_ndr_wires() {
   for (std::size_t i = 0; i < all->wires.size(); ++i) {
     const std::uint32_t st = all->wires[i].style;
     const bool want = all->wire_nets[i] % 50 == 0;
-    const Dbu def = base.layers[static_cast<std::size_t>(style::layer_of(st) - LayerSet::kFirstMetal)].width;
-    wrong += style::is_ndr(st) != want || style::width_of(st) != static_cast<std::uint32_t>(want ? 3 * def : def);
+    const LayerInfo& li = base.layers[static_cast<std::size_t>(style::layer_of(st) - LayerSet::kFirstMetal)];
+    wrong += style::is_ndr(st) != want || std::abs(style::width_of(st) - (want ? static_cast<double>(3 * li.width) : li.exact_width)) > 0.01;
     ndr += want;
   }
   CHECK(wrong == 0 && ndr > 0 && all->ndr_wires == ndr);
@@ -391,7 +411,7 @@ void test_ndr_wires() {
   std::size_t tried = 0, miss = 0;
   for (const Instance& w : only->wires) {
     if (w.x0 == w.x1 || ++tried > 100) continue;  // horizontal ones
-    const Dbu half = style::width_of(w.style) / 2;
+    const Dbu half = static_cast<Dbu>(style::width_of(w.style) / 2);
     const Point p{d.die().xlo + static_cast<Dbu>(0.5 * (w.x0 + w.x1)), d.die().ylo + static_cast<Dbu>(w.y0) + half};
     const PickResult r = pick(ctx, p);
     miss += r.kind != PickResult::Kind::Net || r.wire < 0 || only->wire_nets[static_cast<std::size_t>(r.wire)] != r.id;
@@ -925,6 +945,7 @@ int main() {
       {"detail_window", test_detail_window},
       {"pg_layer", test_pg_layer},
       {"layer_info", test_layer_info},
+      {"fractional_width", test_fractional_width},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},
       {"guides_with_pin_shapes", test_guides_with_pin_shapes},

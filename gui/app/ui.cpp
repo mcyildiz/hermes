@@ -616,7 +616,7 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
                                               : "not routed");
     if (app.clicked_wire) {
       const std::uint32_t st = app.clicked_wire->style;
-      row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.um(style::width_of(st)) + unit);
+      row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.width_um(style::width_of(st)) + unit);
     }
     ImGui::EndTable();
   }
@@ -631,7 +631,7 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
       ImGui::TextUnformatted(app.layers[w.layer].name.c_str());
       ImGui::TableSetColumnIndex(1);
       if (w.ndr) ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-      ImGui::Text("%s%s", app.um(w.width).c_str(), w.ndr ? " NDR" : "");
+      ImGui::Text("%s%s", app.width_um(w.width).c_str(), w.ndr ? " NDR" : "");
       if (w.ndr) ImGui::PopStyleColor();
       ImGui::TableSetColumnIndex(2);
       ImGui::TextDisabled("%zu wires", w.count);

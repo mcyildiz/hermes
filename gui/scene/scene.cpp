@@ -294,9 +294,9 @@ inline Id net_rule(const DesignSnapshot& s, Id net) {
 
 inline Instance wire_instance(const RouteShapes& r, const Scene& sc, const RouteShapes::Wire& w, Id rule) {
   const Point o{r.grid().region().xlo, r.grid().region().ylo};
-  const Dbu width = r.stack().wire_width(w.layer, rule);
+  const double width = r.stack().exact_wire_width(w.layer, rule);
   return {sc.fx(o.x + w.x), sc.fy(o.y + w.y), sc.fx(o.x + w.x1()), sc.fy(o.y + w.y1()),
-          style::make_wire(metal_display_layer(w.layer), width, width != r.stack().wire_width(w.layer))};
+          style::make_wire(metal_display_layer(w.layer), width, width != r.stack().exact_wire_width(w.layer))};
 }
 }  // namespace
 

@@ -122,7 +122,9 @@ void main() {
   // Wires are drawn at their real width once that is more than the minimum
   // line; non-default widths get a thicker minimum so they stand out.
   float min_px = (a_style & 2048u) != 0u ? 2.5 * u_line_px : u_line_px;
-  float width_px = float(a_style >> 12u) * u_scale.x / u_px2ndc.x;
+  uint w = a_style >> 12u;  // style::width_of()
+  float width = (w & 524288u) != 0u ? float(w & 524287u) / 256.0 : float(w);
+  float width_px = width * u_scale.x / u_px2ndc.x;
   float hw = 0.5 * (max(min_px, width_px) + u_grow_px);
   vec2 cpx = mix(-dir * hw, dpx + dir * hw, corner.x) + n * hw * (corner.y * 2.0 - 1.0);
   gl_Position = vec4(a + cpx * u_px2ndc, 0.0, 1.0);

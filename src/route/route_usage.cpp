@@ -86,8 +86,10 @@ static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) 
 
 LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
   LayerStack st = base_layer_stack(d, o);
-  for (LayerInfo& l : st.layers)
+  for (LayerInfo& l : st.layers) {
+    l.exact_width = l.width > 0 ? static_cast<double>(l.width) : l.pitch / 2.0;
     if (l.width <= 0) l.width = std::max<Dbu>(1, static_cast<Dbu>(l.pitch / 2.0));
+  }
   for (const RouteRule& r : d.route_rules()) {
     auto& w = st.rule_width.emplace_back();
     for (std::size_t l = 0; l < st.layers.size(); ++l)

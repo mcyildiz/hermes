@@ -127,7 +127,7 @@ class App final : public ViewApi {
     int layer = 0;              ///< Display layer.
     std::size_t count = 0;
     double length = 0;          ///< DBU
-    Dbu width = 0;
+    double width = 0;           ///< DBU
     bool ndr = false;
   };
   std::vector<LayerWires> selected_wires;
@@ -195,6 +195,7 @@ class App final : public ViewApi {
   void toast(std::string text, int kind = 0);
   double dbu_per_um() const;
   std::string um(Dbu v) const;  ///< "12.345 um" (or DBU without units).
+  std::string width_um(double v) const;  ///< The same for a wire width, which need not be whole.
   Renderer* renderer() { return renderer_.get(); }
 
   // Mouse/keyboard (from main.cpp, in framebuffer pixels).

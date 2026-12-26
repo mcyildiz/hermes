@@ -39,6 +39,9 @@ struct LayerInfo {
   double pitch = 0;       ///< Track pitch used for capacity (DBU; whole unless assumed).
   bool routable = true;   ///< false: pin access only (no global-route demand).
   Dbu width = 0;          ///< Default wire width (> 0; half the pitch when the input gives none).
+  /// `width` before it was made whole. They differ only when it is half of an
+  /// assumed pitch: rows of 12 units give a pitch of 1.33 and a width of 0.67.
+  double exact_width = 0;
 };
 
 /// Metal layers bottom to top, and where they came from.
@@ -57,6 +60,13 @@ struct LayerStack {
     return rule >= 0 && static_cast<std::size_t>(rule) < rule_width.size()
                ? rule_width[static_cast<std::size_t>(rule)][l]
                : layers[l].width;
+  }
+  /// The same for drawing and reports: not rounded to whole units, which can
+  /// make a wire as wide as the distance between two tracks.
+  double exact_wire_width(int layer, Id rule = kInvalidId) const {
+    const LayerInfo& l = layers[static_cast<std::size_t>(layer)];
+    const Dbu w = wire_width(layer, rule);
+    return w == l.width && l.exact_width > 0 ? l.exact_width : static_cast<double>(w);
   }
 };
 

@@ -55,15 +55,16 @@ std::string layer_report(const TechInfo& t, double dbu_per_um, std::string_view 
     const auto i = static_cast<std::size_t>(l);
     const LayerInfo& li = t.stack.layers[i];
     const RoutingLayer& r = t.rules[i];
+    const double width = t.stack.exact_wire_width(l);
     const bool w_read = r.width > 0, s_read = r.spacing > 0, p_read = r.pitch > 0;
-    const double spacing = s_read ? static_cast<double>(r.spacing) : std::max(0.0, li.pitch - static_cast<double>(li.width));
+    const double spacing = s_read ? static_cast<double>(r.spacing) : std::max(0.0, li.pitch - width);
     // The pitch only when it says more than width + spacing.
-    const bool same = std::abs(li.pitch - (static_cast<double>(li.width) + spacing)) < 1e-6;
+    const bool same = std::abs(li.pitch - (width + spacing)) < 1e-6;
     derived |= !w_read || !s_read || !p_read || t.tracks_derived[i];
     tracks_read |= !t.tracks_derived[i];
     any_rc |= r.res_sq >= 0 || r.cap_area >= 0 || r.cap_edge >= 0;
     std::string rum = "-", cum = "-";
-    const double wu = static_cast<double>(li.width) / u;
+    const double wu = width / u;
     if (um && r.res_sq >= 0 && wu > 0) rum = std::format("{:.5g}*", r.res_sq / wu);
     if (um && r.cap_area >= 0 && r.cap_edge >= 0) cum = std::format("{:.5g}*", 1000.0 * (r.cap_area * wu + 2.0 * r.cap_edge));
     std::string tr;
@@ -71,7 +72,7 @@ std::string layer_report(const TechInfo& t, double dbu_per_um, std::string_view 
       if (g.layer == l)
         tr += std::format("{}{} from {:.6g} step {:.6g}{}", tr.empty() ? "" : ", ", g.count,
                           g.start / u, g.step / u, t.tracks_derived[i] ? "*" : "");
-    line(li.name, li.dir == LayerDir::Horizontal ? "H" : "V", len(static_cast<double>(li.width), w_read),
+    line(li.name, li.dir == LayerDir::Horizontal ? "H" : "V", len(width, w_read),
          spacing > 0 ? len(spacing, s_read) : "-", same && spacing > 0 ? (p_read ? "= w+s" : "= w+s*") : len(li.pitch, p_read),
          rc(r.res_sq), rc(r.cap_area), rc(r.cap_edge), rum, cum, tr.empty() ? "-" : tr);
   }

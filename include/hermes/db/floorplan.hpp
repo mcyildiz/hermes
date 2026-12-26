@@ -175,6 +175,50 @@ struct PgNetwork {
   }
 };
 
+/// Metal inside the library cells that wires must keep clear of: LEF MACRO
+/// OBS and the shapes of power/ground pins, by master. Input data, shared by
+/// the copies of a design like PgNetwork. Shapes are those of orientation N,
+/// relative to the cell's lower-left corner; layers index
+/// Design::routing_layers(). They may overlap.
+struct MasterShapes {
+  struct Shape {
+    Rect box;
+    std::int32_t layer = 0;
+    /// What the spacing table is asked for: the width of the box (-1: real
+    /// metal), a given width (OBS ... DESIGNRULEWIDTH), or 0 = the layer's
+    /// minimum spacing whatever the size (USEMINSPACING OBS ON, the default:
+    /// a large obstruction stands for many thin wires).
+    Dbu rule_width = 0;
+    Dbu spacing = -1;  ///< OBS ... SPACING: this spacing instead; -1 = none.
+  };
+  struct Master {
+    std::uint32_t begin = 0, end = 0;  ///< Its shapes.
+    Dbu width = 0, height = 0;         ///< In orientation N.
+    bool has_obs = false;              ///< The library lists obstructions for it, on any layer.
+  };
+  std::vector<Master> masters;  ///< By master name id (Design::master_names()); missing ones have none.
+  std::vector<Shape> shapes;
+  std::vector<PgNetwork::SpacingTable> spacing;  ///< Per routing layer (may be empty).
+
+  bool empty() const { return masters.empty(); }
+  /// A shape's box in a cell of master m placed at `at`.
+  static Rect placed(const Rect& r, const Master& m, Orient o, Point at) {
+    const Dbu w = m.width, h = m.height;
+    Rect q = r;
+    switch (o) {
+      case Orient::N: break;
+      case Orient::S: q = {w - r.xhi, h - r.yhi, w - r.xlo, h - r.ylo}; break;
+      case Orient::W: q = {h - r.yhi, r.xlo, h - r.ylo, r.xhi}; break;
+      case Orient::E: q = {r.ylo, w - r.xhi, r.yhi, w - r.xlo}; break;
+      case Orient::FN: q = {w - r.xhi, r.ylo, w - r.xlo, r.yhi}; break;
+      case Orient::FS: q = {r.xlo, h - r.yhi, r.xhi, h - r.ylo}; break;
+      case Orient::FW: q = {r.ylo, r.xlo, r.yhi, r.xhi}; break;
+      case Orient::FE: q = {h - r.yhi, w - r.xhi, h - r.ylo, w - r.xlo}; break;
+    }
+    return {q.xlo + at.x, q.ylo + at.y, q.xhi + at.x, q.yhi + at.y};
+  }
+};
+
 /// Minimum gaps between the facing left/right edges of two cells in a row,
 /// from the cell library (LEF 5.8 properties LEF58_EDGETYPE on macros and
 /// LEF58_CELLEDGESPACINGTABLE). Edges are grouped into classes; class 0 is an

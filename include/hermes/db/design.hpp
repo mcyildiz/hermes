@@ -173,6 +173,12 @@ class Design {
   void set_pg(std::shared_ptr<const PgNetwork> pg);
   const std::shared_ptr<const PgNetwork>& pg() const { return pg_; }
 
+  /// Obstructions and power/ground pin metal of the library cells (LEF
+  /// MACRO OBS); null if the input has no library, e.g. Bookshelf. Shared
+  /// like pg(). Throws std::invalid_argument for shapes on unknown layers.
+  void set_master_shapes(std::shared_ptr<const MasterShapes> shapes);
+  const std::shared_ptr<const MasterShapes>& master_shapes() const { return master_shapes_; }
+
   /// Cell edge spacing rules of the library (empty() if it has none).
   void set_cell_edge_rules(CellEdgeRules rules);
   const CellEdgeRules& cell_edge_rules() const { return cell_edge_rules_; }
@@ -439,6 +445,7 @@ class Design {
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
   std::shared_ptr<const PgNetwork> pg_;
+  std::shared_ptr<const MasterShapes> master_shapes_;
   std::shared_ptr<const PinShapes> pin_shapes_;
   NameTable master_names_;
   std::vector<Id> cell_master_;     ///< cell id -> master_names_ id (may be short)

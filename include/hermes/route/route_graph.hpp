@@ -7,14 +7,16 @@
 // neighbours:
 //   horizontal edge (x, y) -- (x + 1, y): id y * (nx - 1) + x          (x < nx - 1)
 //   vertical   edge (x, y) -- (x, y + 1): id H + y * nx + x            (y < ny - 1)
-// with H = (nx - 1) * ny. Edge capacity on a layer is the smaller of the two
-// GCells' track capacities on that layer (layer_capacity()), rounded down to
-// whole tracks (single edges: the route file's capacity adjustments), so a route with no edge overflow also has no GCell overflow
-// in the QoR track model. The
-// 2-D capacity of an edge is the sum over the layers of its direction.
+// with H = (nx - 1) * ny. Edge capacity on a layer is the
+// tracks open from one GCell's center to the other's (layer_capacity(); single
+// edges: the route file's capacity adjustments), less what wires and vias
+// inside the two GCells take, rounded down to whole tracks. So a route with no
+// edge overflow also has no GCell overflow in the QoR track model. The 2-D capacity of an edge is the sum over the layers of its direction.
 //
 // Usage is in tracks (integers), one per net per edge.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -97,8 +99,49 @@ class RouteGraph {
     t[static_cast<std::size_t>(n)] = tracks;
   }
   void refresh_capacity(std::uint32_t e);
+  /// Tracks a via takes on layer l where its net has no wire (0: not counted).
+  float stack_tracks(int l) const { return stack_tracks_[static_cast<std::size_t>(l)]; }
+  /// Vias that pass through layer l in GCell n. refresh_capacity() as above.
+  std::int32_t stacks(int l, int n) const {
+    const auto& t = stacks_[static_cast<std::size_t>(l)];
+    return t.empty() ? 0 : t[static_cast<std::size_t>(n)];
+  }
+  /// Counters of all GCells for a layer with stack_tracks(l) > 0.
+  std::vector<std::int32_t>& stacks_vec(int l) {
+    auto& t = stacks_[static_cast<std::size_t>(l)];
+    if (t.empty()) t.assign(num_nodes(), 0);
+    return t;
+  }
+  /// Calls f(edge) for the edges of layer l at GCell n.
+  template <class F>
+  void for_each_edge_at(int l, int n, F&& f) const {
+    const int x = node_x(n), y = node_y(n);
+    if (on_h_[static_cast<std::size_t>(l)]) {
+      if (x > 0) f(h_edge(x - 1, y));
+      if (x + 1 < nx_) f(h_edge(x, y));
+    }
+    if (on_v_[static_cast<std::size_t>(l)]) {
+      if (y > 0) f(v_edge(x, y - 1));
+      if (y + 1 < ny_) f(v_edge(x, y));
+    }
+  }
+  /// Capacity of edge e on layer l with `more` more stacked vias in GCell n,
+  /// one of its ends.
+  float cap_with_stacks(int layer, std::uint32_t e, int n, int more) const {
+    const auto [a, b] = ends(e);
+    const float i = inside(layer, a) + (a == n ? static_cast<float>(more) * stack_tracks(layer) : 0.0f);
+    const float j = inside(layer, b) + (b == n ? static_cast<float>(more) * stack_tracks(layer) : 0.0f);
+    return std::max(0.0f, std::floor(lcap0_[static_cast<std::size_t>(layer)][e] - std::max(i, j) + 1e-3f));
+  }
+  /// Reads again what blocks the tracks (cells moved); usage stays.
+  void update_blocked(const Design& d, const RouteUsageOptions& o);
 
  private:
+  /// Tracks that wires and vias inside GCell n take on a layer.
+  float inside(int layer, int n) const {
+    const auto l = static_cast<std::size_t>(layer), i = static_cast<std::size_t>(n);
+    return (taken_[l].empty() ? 0.0f : taken_[l][i]) + (stacks_[l].empty() ? 0.0f : stack_tracks_[l] * static_cast<float>(stacks_[l][i]));
+  }
   BinGrid grid_;
   float full_cost_ = 0.0f;
   LayerStack stack_;
@@ -108,7 +151,11 @@ class RouteGraph {
   std::vector<float> cap_, hist_;
   std::vector<std::int32_t> use_;
   std::vector<std::vector<float>> lcap_;
-  std::vector<std::vector<float>> lcap0_, taken_;  // before / tracks taken off by local wires (empty: none)
+  std::vector<std::vector<float>> lcap0_;  // open tracks, not rounded, before wires and vias inside GCells
+  std::vector<std::vector<float>> taken_;  // [layer][gcell] taken by local wires (empty: none)
+  std::vector<std::vector<std::int32_t>> stacks_;  // [layer][gcell] (empty: none)
+  std::vector<float> stack_tracks_;
+  std::vector<std::uint8_t> on_h_, on_v_;  // [layer] carries horizontal / vertical edges
   std::vector<std::vector<std::int32_t>> luse_;
   std::vector<std::vector<float>> gcap_;
 };

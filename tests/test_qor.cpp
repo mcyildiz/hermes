@@ -154,7 +154,8 @@ void test_route_usage_simple() {
   CHECK_NEAR(u.wirelength[3], 600.0, 1e-12);
   double col = 0;
   for (int iy = 0; iy < 10; ++iy) col += u.demand[3][u.grid.index(3, iy)];
-  CHECK_NEAR(col, 6.0, 1e-6);
+  // And n1's via up to M5, where it passes through: one pitch (20) of 100.
+  CHECK_NEAR(col, 6.2, 1e-6);
   // Capacity: horizontal layer tracks = GCell height / pitch (100 / 10).
   CHECK_NEAR(u.capacity[2][0], 10.0, 1e-6);
   CHECK_NEAR(u.capacity[0][0], 0.0, 1e-6);  // M1 pin access

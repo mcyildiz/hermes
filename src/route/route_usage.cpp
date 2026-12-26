@@ -1,6 +1,7 @@
 #include "hermes/route/route_usage.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -8,7 +9,7 @@
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
-#include "route/pg_capacity.hpp"
+#include "route/blocked_tracks.hpp"
 
 namespace hermes {
 
@@ -102,29 +103,89 @@ BinGrid route_gcell_grid(const Design& d, const RouteUsageOptions& o) {
   return BinGrid(d.die(), std::max(1, o.grid_x), std::max(1, o.grid_y));
 }
 
+namespace {
+
+/// A GCell edge (from GCell (ix, iy) to the next one along the layer) on the
+/// way of a wire to a pin.
+struct PinWay {
+  int layer, ix, iy;
+};
+
+/// The ways out of cells that block whole GCells. The obstructions of a macro
+/// leave its pins open: a wire reaches a pin from the nearest side, although
+/// the tracks there are blocked from GCell center to GCell center. Without
+/// this, a macro that blocks all layers could not be connected. The wire is on
+/// the pin's own layer if that runs towards the side, else on the next layer
+/// that does, above if there is one. A pin without shapes is on the lowest.
+std::vector<PinWay> pin_ways(const Design& d, const MasterShapes& ms, const LayerStack& stack, const BinGrid& g) {
+  const PinShapes* pin_shapes = d.pin_shapes().get();
+  const auto runs = [&](int l, bool h) {
+    const LayerInfo& li = stack.layers[static_cast<std::size_t>(l)];
+    return li.routable && (li.dir == LayerDir::Horizontal) == h;
+  };
+  const auto way_layer = [&](const Pin& pin, bool h) {
+    int own = -1, top = 0;
+    if (pin_shapes)
+      for (const PinShapes::Box& b : pin_shapes->of(pin.shape)) {
+        if (b.layer < 0 || b.layer >= stack.num_layers()) continue;
+        top = std::max(top, static_cast<int>(b.layer));
+        if (runs(b.layer, h)) own = std::max(own, static_cast<int>(b.layer));
+      }
+    if (own >= 0) return own;
+    for (int l = top; l < stack.num_layers(); ++l)
+      if (runs(l, h)) return l;
+    for (int l = top - 1; l >= 0; --l)
+      if (runs(l, h)) return l;
+    return -1;
+  };
+  std::vector<PinWay> out;
+  const auto master = d.cell_master_ids();
+  for (std::size_t p = 0; p < d.num_pins(); ++p) {
+    const Pin& pin = d.pins()[p];
+    if (pin.cell < 0 || pin.net < 0 || static_cast<std::size_t>(pin.cell) >= master.size()) continue;
+    const Id m = master[static_cast<std::size_t>(pin.cell)];
+    if (m < 0 || static_cast<std::size_t>(m) >= ms.masters.size() || !ms.masters[static_cast<std::size_t>(m)].has_obs) continue;
+    const Cell& c = d.cell(pin.cell);
+    if (c.removed) continue;
+    const Rect b = c.bbox();
+    const Point at = pin_location(d, static_cast<Id>(p));
+    auto [x, y] = g.bin_of(at);
+    if (!b.contains(g.bin_rect(x, y).center())) continue;  // also most standard cells
+    const std::array<Dbu, 4> dist{at.x - b.xlo, b.xhi - at.x, at.y - b.ylo, b.yhi - at.y};
+    const auto side = std::min_element(dist.begin(), dist.end()) - dist.begin();
+    const bool h = side < 2, back = side % 2 == 0;
+    const int layer = way_layer(pin, h);
+    if (layer < 0) continue;
+    int& q = h ? x : y;
+    while (q + (back ? -1 : 1) >= 0 && q + (back ? -1 : 1) < (h ? g.nx() : g.ny())) {
+      if (back) --q;
+      out.push_back({layer, x, y});
+      if (!back) ++q;
+      if (!b.contains(g.bin_rect(x, y).center())) break;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack& stack, const BinGrid& g,
-                                               const RouteUsageOptions& o) {
+                                               const RouteUsageOptions& o, std::vector<std::vector<float>>* edge) {
   const RouteGrid& rg = d.route_grid();
   const bool from_file = o.use_route_grid && !rg.empty() && stack.source == "route file";
   const int L = stack.num_layers();
   const int nx = g.nx(), ny = g.ny();
   const std::size_t ng = g.size();
   std::vector<std::vector<float>> capacity(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
-  // Blocked fraction per gcell and layer.
-  std::vector<std::vector<float>> blocked(static_cast<std::size_t>(L));
-  // PG shapes index the LEF's layers.
-  const PgNetwork* pg = stack.source == "lef" ? d.pg().get() : nullptr;
-  std::vector<std::vector<Rect>> block_rects(static_cast<std::size_t>(L));  // Only needed with PG shapes.
-  auto block = [&](const Rect& bb, int layer) {
-    if (layer < 0 || layer >= L) return;
-    if (pg) block_rects[static_cast<std::size_t>(layer)].push_back(bb);
-    auto& b = blocked[static_cast<std::size_t>(layer)];
-    if (b.empty()) b.assign(ng, 0.0f);
-    g.for_each_bin(bb, [&](int ix, int iy) {
-      const Rect br = g.bin_rect(ix, iy);
-      const double a = static_cast<double>(br.area());
-      if (a > 0) b[g.index(ix, iy)] += static_cast<float>(static_cast<double>(br.overlap_area(bb)) / a);
-    });
+  if (edge) edge->assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
+  // Power/ground and cell shapes index the LEF's layers.
+  const bool lef = stack.source == "lef";
+  const PgNetwork* pg = lef ? d.pg().get() : nullptr;
+  const MasterShapes* shapes = lef ? d.master_shapes().get() : nullptr;
+  // Cells that block whole layers.
+  std::vector<std::vector<Rect>> boxes(static_cast<std::size_t>(L));
+  const auto block = [&](const Rect& bb, int layer) {
+    if (layer >= 0 && layer < L) boxes[static_cast<std::size_t>(layer)].push_back(bb);
   };
   if (from_file && rg.num_blockages() > 0) {
     for (std::size_t i = 0; i < rg.num_blockages(); ++i) {
@@ -135,8 +196,14 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
     }
   } else {
     const int nb = std::clamp(o.macro_blocked_layers, 0, std::max(0, L - 2));
-    for (const Cell& c : d.cells()) {
+    const auto master = d.cell_master_ids();
+    for (std::size_t i = 0; i < d.num_cells(); ++i) {
+      const Cell& c = d.cells()[i];
       if (!c.is_macro || c.removed) continue;
+      // The library says what the macro blocks.
+      if (shapes && i < master.size() && master[i] >= 0 && static_cast<std::size_t>(master[i]) < shapes->masters.size() &&
+          shapes->masters[static_cast<std::size_t>(master[i])].has_obs)
+        continue;
       for (int l = 0; l < nb; ++l) block(c.bbox(), l);
     }
   }
@@ -147,49 +214,60 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
   };
   if (pg && std::any_of(o.pg_reserve.begin(), o.pg_reserve.end(), [](double r) { return r > 0; }))
     HLOG_WARN(log_usage, "the PG reserve is ignored: this design has its own power/ground shapes");
-  std::atomic<std::size_t> snapped{0};
+  const std::vector<PinWay> ways = shapes ? pin_ways(d, *shapes, stack, g) : std::vector<PinWay>{};
   par::parallel_for_each(0, static_cast<std::size_t>(L), [&](std::size_t l) {
     const LayerInfo& li = stack.layers[l];
     if (!li.routable) return;
+    const bool horiz = li.dir == LayerDir::Horizontal;
     double file_tracks = -1.0;
     if (from_file) {
-      const auto& cap = li.dir == LayerDir::Horizontal ? rg.horizontal_capacity : rg.vertical_capacity;
+      const auto& cap = horiz ? rg.horizontal_capacity : rg.vertical_capacity;
       file_tracks = l < cap.size() ? cap[l] / std::max(1.0, li.pitch) : 0.0;
     }
-    std::size_t sn = 0;
     const double keep = 1.0 - reserve(l);
-    const std::vector<float> pg_taken =
-        pg ? pg_blocked_share(d, *pg, li, static_cast<int>(l), g, block_rects[l], o.pg_mar_factor) : std::vector<float>{};
+    const auto tracks = [&](int ix, int iy) {
+      const Rect br = g.bin_rect(ix, iy);
+      return keep * (file_tracks >= 0.0 ? file_tracks : static_cast<double>(horiz ? br.height() : br.width()) / li.pitch);
+    };
+    const BlockedShare lost = blocked_tracks(d, li, static_cast<int>(l), lef, g, boxes[l], o.pg_mar_factor);
     for (int iy = 0; iy < ny; ++iy)
       for (int ix = 0; ix < nx; ++ix) {
-        const Rect br = g.bin_rect(ix, iy);
-        double t = file_tracks >= 0.0
-                       ? file_tracks
-                       : static_cast<double>(li.dir == LayerDir::Horizontal ? br.height() : br.width()) /
-                             li.pitch;
-        const double all = t;
-        if (!blocked[l].empty()) {
-          // Overlapping macros can sum past 1, and float sums of a fully
-          // covered GCell land just below 1 (e.g. 0.99999994): that left a
-          // capacity of ~1e-6 tracks and utilizations of 1e7 (adaptec2 M4).
-          const double bf = static_cast<double>(blocked[l][g.index(ix, iy)]);
-          if (bf >= 1.0 - 1e-4) {
-            sn += bf < 1.0;
-            t = 0.0;
-          } else {
-            t *= 1.0 - bf;
-          }
-        }
-        if (!pg_taken.empty()) t -= all * static_cast<double>(pg_taken[g.index(ix, iy)]);
-        t *= keep;
-        if (t < 1e-3) t = 0.0;
-        capacity[l][g.index(ix, iy)] = static_cast<float>(t);
+        const std::size_t at = g.index(ix, iy);
+        const double all = tracks(ix, iy);
+        const auto left = [&](const std::vector<float>& share) {
+          const double t = share.empty() ? all : all * (1.0 - static_cast<double>(share[at]));
+          return t < 1e-3 ? 0.0f : static_cast<float>(t);
+        };
+        capacity[l][at] = left(lost.share);
+        if (edge && (horiz ? ix + 1 < nx : iy + 1 < ny)) (*edge)[l][at] = left(lost.edge);
       }
-    snapped.fetch_add(sn, std::memory_order_relaxed);
+    // One track for the wire to each pin inside a macro, half in each GCell.
+    if (lost.edge.empty()) return;
+    for (const PinWay& w : ways) {
+      if (w.layer != static_cast<int>(l)) continue;
+      const std::size_t at = g.index(w.ix, w.iy), to = horiz ? at + 1 : at + static_cast<std::size_t>(nx);
+      const float all = static_cast<float>(tracks(w.ix, w.iy));
+      if (edge) (*edge)[l][at] = std::min(all, (*edge)[l][at] + 1.0f);
+      for (std::size_t c : {at, to}) capacity[l][c] = std::min(all, capacity[l][c] + 0.5f);
+    }
   });
-  HLOG_DEBUG(log_usage, "layer capacity: {}x{} GCells, {} layers ({}), {} nearly-blocked GCell layers snapped to 0",
-             nx, ny, L, stack.source, snapped.load());
+  HLOG_DEBUG(log_usage, "layer capacity: {}x{} GCells, {} layers ({})", nx, ny, L, stack.source);
   return capacity;
+}
+
+double stacked_via_demand(const Design& d, const LayerStack& stack, const BinGrid& g, int layer) {
+  const LayerInfo& li = stack.layers[static_cast<std::size_t>(layer)];
+  const double len = static_cast<double>(li.dir == LayerDir::Horizontal ? g.bin_width() : g.bin_height());
+  if (!li.routable || len <= 0.0) return 0.0;
+  // The metal a via needs on a layer without a wire: the shortest legal one.
+  double metal = static_cast<double>(li.width), gap = std::max(0.0, li.pitch - static_cast<double>(li.width));
+  if (stack.source == "lef") {
+    const RoutingLayer& rl = d.routing_layers()[static_cast<std::size_t>(layer)];
+    metal = std::max(metal, static_cast<double>(rl.min_wire_length(li.width)));
+    if (rl.spacing > 0) gap = static_cast<double>(rl.spacing);
+    if (rl.eol_spacing > 0) gap = static_cast<double>(rl.eol_spacing);
+  }
+  return std::min(1.0, (metal + gap) / len);
 }
 
 RouteUsage3D build_route_usage(const Design& d, const RouteUsageOptions& o) {
@@ -229,6 +307,11 @@ RouteUsage3D build_route_usage(const Design& d, const RouteUsageOptions& o) {
             : static_cast<std::size_t>(ny + 1) * nx,
         0);
   }
+  // What a via takes of a layer it passes through, DBU of a track.
+  std::vector<std::int64_t> through(static_cast<std::size_t>(L), 0);
+  for (int l = 0; l < L && o.stacked_via_tracks; ++l)
+    through[static_cast<std::size_t>(l)] = std::llround(stacked_via_demand(d, u.stack, g, l) *
+        static_cast<double>(u.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Horizontal ? g.bin_width() : g.bin_height()));
   const int ncut = std::max(0, L - 1);
   u.vias.assign(static_cast<std::size_t>(ncut), std::vector<std::uint32_t>(ng, 0));
   std::vector<std::int64_t> wl(static_cast<std::size_t>(L), 0);
@@ -253,6 +336,7 @@ RouteUsage3D build_route_usage(const Design& d, const RouteUsageOptions& o) {
       for (int c = from; c < to; ++c) {
         atomic_add(u.vias[static_cast<std::size_t>(c)][g.index(ix, iy)], 1u);
         ++lvc[static_cast<std::size_t>(c)];
+        if (c > from && through[static_cast<std::size_t>(c)] > 0) atomic_add(cov[static_cast<std::size_t>(c)][g.index(ix, iy)], through[static_cast<std::size_t>(c)]);
       }
     };
     auto h_run = [&](int layer, int iy, Dbu x0, Dbu x1) {

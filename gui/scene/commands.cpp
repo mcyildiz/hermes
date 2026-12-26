@@ -356,7 +356,7 @@ CommandRegistry::CommandRegistry() {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp",
-                                "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor"},
+                                "legalize", "refine", "keep_placed", "timing", "routability", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "stacked_via_tracks"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
          if (c.session.region())
@@ -495,13 +495,14 @@ CommandRegistry::CommandRegistry() {
          return ok("legalization started in the background" + in_region(region, s));
        }});
 
-  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R gcell_tracks=N:LAYER local_net_tracks=0|1 rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K]",
+  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R gcell_tracks=N:LAYER local_net_tracks=0|1 rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K stacked_via_tracks=0|1]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns; or 'region set'): reroute only there. "
        "One step alone: steiner makes Steiner trees for the next pattern step (a plain global_route always uses spanning "
        "trees), pattern makes new L and Z routes, ripup_reroute resolves overflow from the current routes (repeat it for "
        "more), layer_assign puts them on layers, which the GUI needs to draw them. "
-       "New router options force a full route and stay set. pg_reserve, pg_mar_factor: see 'options pg_'",
+       "New router options force a full route and stay set. pg_reserve, pg_mar_factor: see 'options pg_'. "
+       "stacked_via_tracks=0: vias take no tracks on the layers they pass through",
        false, [](CommandContext& c, const std::vector<std::string>& args) {
          StepArgs st;
          std::string why;
@@ -513,7 +514,7 @@ CommandRegistry::CommandRegistry() {
            if (!stage) return fail("no step '" + a[1] + "' (steiner, pattern, ripup_reroute, layer_assign)");
            a.erase(a.begin() + 1);
          }
-         if (!parse_step(c, a, {"grid", "gcell_rows", "gcell_tracks", "local_net_tracks", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor"}, {"gr", "db.model"},
+         if (!parse_step(c, a, {"grid", "gcell_rows", "gcell_tracks", "local_net_tracks", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor", "stacked_via_tracks"}, {"gr", "db.model"},
                          {"mode", "region"}, st, &why))
            return fail(why);
          RouteMode mode = RouteMode::Auto;

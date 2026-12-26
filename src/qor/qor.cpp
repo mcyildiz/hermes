@@ -394,6 +394,7 @@ QorReport compute_qor(const Design& d, const QorOptions& o, const RouteUsage3D* 
     uo.grid_y = gy;
     uo.pg_reserve = o.pg_reserve;
     uo.pg_mar_factor = o.pg_mar_factor;
+    uo.stacked_via_tracks = o.stacked_via_tracks;
     built = build_route_usage(d, uo);
     u = &built;
     q.seconds.emplace_back("route usage", since(t0));

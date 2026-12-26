@@ -39,10 +39,11 @@ struct QorOptions {
   double min_free_fraction = 0.2;  ///< Bins with less free area are left out of evenness/peak.
   int worst_spots = 10;          ///< Hot spots listed in the report.
   bool maps = true;              ///< Keep full-resolution maps (QorReport::maps).
-  /// For the congestion estimate without routes: RouteUsageOptions::pg_reserve
-  /// and pg_mar_factor.
+  /// For the congestion estimate without routes: RouteUsageOptions::pg_reserve,
+  /// pg_mar_factor and stacked_via_tracks.
   std::vector<double> pg_reserve;
   double pg_mar_factor = 2.0;
+  bool stacked_via_tracks = true;
 };
 
 /// A scalar map over a grid (row-major, value(ix, iy) = values[iy * nx + ix]).

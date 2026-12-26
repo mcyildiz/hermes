@@ -68,6 +68,8 @@ class NesterovPlacer {
   double target_density() const { return opts_.target_density; }
   /// Movable std-cell area over the free area on rows.
   double utilization() const { return utilization_; }
+  /// The design has soft blockages, but its cells do not fit beside them.
+  bool soft_blockages_ignored() const { return soft_ignored_; }
   /// Movable area over what the target density and the region limits can hold.
   double fill_ratio() const {
     double area = 0.0;
@@ -336,6 +338,7 @@ class NesterovPlacer {
       fixed_area += a;
     }
     free_area_ = std::max(0.0, core_area_ - fixed_area);
+    find_soft_blockages(setup, cover);
     raise_density();
     for (std::size_t b = 0; b < cover.size(); ++b) fixed_charge_[b] = opts_.target_density * cover[b];
     limit_regions(setup, cover);
@@ -346,6 +349,34 @@ class NesterovPlacer {
     charge_.assign(fixed_charge_.size(), 0.0);
   }
 
+  /// Soft blockages of the design: how much of each bin they cover. They are
+  /// for the first placement of the whole design, so not for a region of it,
+  /// and are left out if the cells do not fit beside them.
+  void find_soft_blockages(gp::ElectrostaticSystem& setup, const std::vector<double>& cover) {
+    if (scope_ || d_.soft_blockages().empty()) return;
+    const double bin = solver_->bin_area();
+    const Rect& core = rows_.core;
+    std::vector<double> part(cover.size(), 0.0);
+    for (const Rect& r : d_.soft_blockages()) {
+      const Rect a{std::max(r.xlo, core.xlo), std::max(r.ylo, core.ylo), std::min(r.xhi, core.xhi), std::min(r.yhi, core.yhi)};
+      if (a.xhi <= a.xlo || a.yhi <= a.ylo) continue;
+      setup.add_rect_to(part, static_cast<double>(a.xlo), static_cast<double>(a.ylo), static_cast<double>(a.xhi),
+                        static_cast<double>(a.yhi), 1.0);
+    }
+    double taken = 0.0, cells = 0.0;
+    for (std::size_t b = 0; b < part.size(); ++b) {
+      part[b] = std::min(1.0, part[b] / bin);
+      taken += part[b] * std::max(0.0, bin - cover[b]);
+    }
+    for (int k = 0; k < num_cells_; ++k) cells += w_[k] * h_[k];
+    if (cells > free_area_ - taken) {
+      soft_ignored_ = true;
+      return;
+    }
+    soft_ = std::move(part);
+    soft_area_ = taken;
+  }
+
   /// Cells that fill more of the rows than the target density allows can never
   /// reach it: the density overflow stays above stop_overflow and the density
   /// penalty grows until it has ruined the wirelength. Aim for the fullness
@@ -354,7 +385,7 @@ class NesterovPlacer {
     constexpr double kRoom = 0.02;
     double area = 0.0;
     for (int k = 0; k < num_cells_; ++k) area += macro_[k] ? 0.0 : w_[k] * h_[k];
-    const double room = free_area_ - macro_area_;
+    const double room = free_area_ - macro_area_ - soft_area_;
     if (area <= 0.0) return;
     utilization_ = room > 0.0 ? area / room : std::numeric_limits<double>::infinity();
     if (room <= 0.0) return;
@@ -364,12 +395,14 @@ class NesterovPlacer {
 
   /// Density limits: a bin limited to L < target gets a fixed charge of
   /// (target - L) per free area, so it is "full" once its cells reach L.
+  /// Soft blockages are regions with L = 0.
   void limit_regions(gp::ElectrostaticSystem& setup, const std::vector<double>& cover) {
     const double rt = opts_.target_density, bin = solver_->bin_area();
     std::vector<DensityRegion> regions = opts_.density_regions;
     std::erase_if(regions, [&](const DensityRegion& r) { return r.max_density >= rt; });
-    if (regions.empty()) return;
+    if (regions.empty() && soft_.empty()) return;
     std::vector<double> extra(cover.size(), 0.0), part;
+    for (std::size_t b = 0; b < soft_.size(); ++b) extra[b] = rt * soft_[b];
     for (const DensityRegion& r : regions) {
       part.assign(cover.size(), 0.0);
       const Rect& die = rows_.core;
@@ -729,6 +762,9 @@ class NesterovPlacer {
   double core_area_ = 0, free_area_ = 0, macro_area_ = 0;
   std::vector<double> cover_, base_charge_;  // area under fixed cells and off the rows; fixed_charge_ without the screen
   double base_reserved_ = 0;
+  std::vector<double> soft_;           // share of each bin under soft blockages (empty: none)
+  double soft_area_ = 0;               // free row area under them
+  bool soft_ignored_ = false;
   double reserved_ = 0;                // capacity taken by density limits
   double pad_ = 0, pad_share_ = 1;     // std-cell padding (DBU), share of it that fits
   double nonfiller_charge_ = 0;
@@ -819,6 +855,8 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
                  "the std cells fill {:.1f}% of the free row area, more than target density {:g}: using {:.3g}",
                  100.0 * gp.utilization(), opts_.target_density, gp.target_density());
   }
+  if (gp.soft_blockages_ignored())
+    HLOG_WARN_ID(log_gp, "PLC-0009", "the cells do not fit beside the soft placement blockages: placing without them");
   if (gp.fill_ratio() > 1.0) {
     HLOG_WARN_ID(log_gp, "PLC-0003",
                  "the std cells need {:.1f}% of the area the target density{} allows: expect fuller areas than asked for",

@@ -640,6 +640,11 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
       s.push_back(out_blob("route.layer_reserved", layer_reserved_blob(d.routing_layers())));
   }
   if (!d.tracks().empty()) s.push_back(out_blob("route.tracks", tracks_blob(d.tracks())));
+  if (!d.soft_blockages().empty()) {
+    BlobWriter w;
+    w.vec(std::vector<Rect>(d.soft_blockages().begin(), d.soft_blockages().end()));
+    s.push_back(out_blob("place.soft_blockages", std::move(w.b)));
+  }
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
   if (const PgNetwork* pg = d.pg().get()) {
@@ -1335,6 +1340,13 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     if (layout.count("route.tracks")) {
       const auto b = read_whole("route.tracks");
       d.set_tracks(parse_tracks_blob(b.data(), b.size(), d.routing_layers().size()));
+    }
+    if (layout.count("place.soft_blockages")) {
+      const auto b = read_whole("place.soft_blockages");
+      BlobReader r{b.data(), b.size()};
+      std::vector<Rect> rects;
+      r.vec(rects);
+      d.set_soft_blockages(std::move(rects));
     }
     if (layout.count("cell.edge_rules")) {
       const auto b = read_whole("cell.edge_rules");

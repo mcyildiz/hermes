@@ -2088,11 +2088,16 @@ void GlobalRouter::estimate_congestion(const Design& design, CongestionMap& map)
   map.scale_demand(0.5 * (1.0 / bw + 1.0 / bh));
 }
 
-DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOptions& o) const {
+RouteGraph GlobalRouter::empty_graph(const Design& design, bool via_room) const {
   const BinGrid grid = gcell_grid(design);
   RouteUsageOptions u = usage_options(opts_, grid);
-  u.via_room = o.vias;
-  const RouteGraph g(design, grid, u);
+  u.via_room = via_room;
+  return RouteGraph(design, grid, u);
+}
+
+DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOptions& o) const {
+  const RouteGraph g = empty_graph(design, o.vias);
+  const BinGrid& grid = g.grid();
   const ShortWires direct(design, g.stack(), TrackMap(design, g.stack(), g.h_layers(), g.v_layers()), direct_reach(design, opts_, grid));
   if (!direct.on() || o.drop) return find_dense_spots(design, g, o);
   DenseSpotOptions with = o;

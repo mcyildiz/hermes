@@ -271,11 +271,19 @@ print(report.placement.hpwl, report.global_route.total_overflow)
   need plus 2 points.
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
+* **Density screen** (`screen=`, on by default; needs `routability` above 0):
+  areas that are hard to leave, mostly between macros, get a lower density
+  limit from early in global placement: those where macros, obstructions and
+  power leave at most half of the tracks across the border
+  (`pl.private.screen_closed`). Other areas get none, however dense they are.
+  The limit is the
+  number of cells whose nets need 85% of the tracks across the border, for
+  areas up to 32x32 GCells, by Rent's rule fitted to the design's own cells.
+  It is updated until the density overflow is below 0.3.
 * **Pin density** (`pin_density=`, on by default; needs `routability` above 0):
-  near the end of global placement, cells take more space in areas (up to
-  32x32 GCells) that more nets must leave than 85% of the tracks across the
-  border, at most four times. Such areas are mostly pockets of cells between
-  macros. What is left in the result, counting all tracks, overflows whatever
+  a second look near the end: where more nets must still leave an area than
+  85% of the tracks across its border, its cells take more space, at most four
+  times. What is left in the result, counting all tracks, overflows whatever
   the routing: `place` lists it in warning PLC-0008.
 * **Cell padding** (`padding=`, default 1 site): free sites between
   neighboring std cells, not next to macros. Global placement counts it as

@@ -839,7 +839,9 @@ void test_pin_density_feedback() {
     PlacerOptions po;
     po.timing_interval = 0;
     po.keep_placed = false;
+    po.screen = false;
     po.pin_density = on;
+    po.pin_density_usable = 0.85;
     MixedSizePlacer placer(po);
     res = placer.run(d, nullptr, &r);
     par::set_num_threads(0);
@@ -848,11 +850,67 @@ void test_pin_density_feedback() {
   PlacementResult off, on, one;
   const double before = place(false, 0, off), after = place(true, 0, on);
   std::printf("  overflow at least %.0f -> %.0f, %d rounds, HPWL %.4g -> %.4g\n", before, after, on.pin_density_rounds, off.hpwl, on.hpwl);
-  CHECK(off.pin_density_rounds == 0 && off.dense.spots.empty());
+  CHECK(off.pin_density_rounds == 0 && off.dense.spots.empty());  // not looked for
   CHECK(on.pin_density_rounds > 0 && !on.diverged);
   CHECK(before > 0 && after < before);
   CHECK(on.hpwl < 1.15 * off.hpwl);
   CHECK(place(true, 1, one) == after && one.hpwl == on.hpwl);
+}
+
+// Four fixed macros around a pocket in the middle of the die, where the wires
+// pull the cells: only the top layers lead out. The density screen keeps
+// enough cells out of it, and the result is the same on any threads.
+void test_density_screen() {
+  const auto place = [](bool on, int threads, PlacementResult& res) {
+    par::set_num_threads(threads);
+    Design d = make(4000, 1100);
+    const Dbu u = d.die().width() / 20 / 1000 * 1000;
+    const auto macro = [&](const char* name, Dbu x, Dbu y, Dbu w, Dbu h) {
+      const Id c = d.add_cell(name, w * u, h * u, true);
+      d.move_cell(c, {x * u, y * u});
+      d.set_fixed(c, true);
+    };
+    macro("left", 4, 4, 3, 12);
+    macro("right", 13, 4, 3, 12);
+    macro("bottom", 7, 4, 6, 3);
+    macro("top", 7, 13, 6, 3);
+    d.flush();
+    GlobalRouter r(opts_no_m1());
+    PlacerOptions po;
+    po.timing_interval = 0;
+    po.keep_placed = false;
+    po.pin_density = false;
+    po.screen = on;
+    MixedSizePlacer placer(po);
+    res = placer.run(d, nullptr, &r);
+    par::set_num_threads(0);
+    return r.dense_spots(d, 16).overflow;
+  };
+  PlacementResult off, on, one;
+  const double before = place(false, 0, off), after = place(true, 0, on);
+  std::printf("  overflow at least %.0f -> %.0f, HPWL %.4g -> %.4g\n", before, after, off.hpwl, on.hpwl);
+  CHECK(before > 0 && after < before && !on.diverged);
+  CHECK(on.hpwl < 1.15 * off.hpwl);
+  CHECK(place(true, 1, one) == after && one.hpwl == on.hpwl);
+}
+
+// Dense everywhere, but nothing closes any area off: the screen changes nothing.
+void test_density_screen_open_areas() {
+  const auto place = [](bool on) {
+    Design d = make(3000, 1700);
+    GlobalRouter r(opts_no_m1());
+    PlacerOptions po;
+    po.timing_interval = 0;
+    po.keep_placed = false;
+    po.pin_density = false;
+    po.screen = on;
+    MixedSizePlacer placer(po);
+    const double hpwl = placer.run(d, nullptr, &r).hpwl;
+    return std::pair{hpwl, r.dense_spots(d, 16).overflow};
+  };
+  const auto off = place(false), on = place(true);
+  std::printf("  overflow at least %.0f -> %.0f, HPWL %.6g -> %.6g\n", off.second, on.second, off.first, on.first);
+  CHECK(off.second > 0 && on == off);
 }
 
 void test_region_reroute_never_adds_overflow() {
@@ -1543,6 +1601,9 @@ void test_routing_layer_range() {
     const RouteGraph& g = *r.graph();
     const TrackMap tm(d, g.stack(), g.h_layers(), g.v_layers());
     CHECK(tm.jog == lo && all_connected(d, r) && usage_consistent(d, r) && r.routes_current(d));
+    // What the placer's density checks see.
+    const RouteGraph before = r.empty_graph(d);
+    CHECK(before.h_layers() == g.h_layers() && before.v_layers() == g.v_layers());
     std::size_t bad = 0, off = 0, open = 0;
     std::vector<std::size_t> on(6, 0);
     std::vector<WireSegment> w;
@@ -2306,6 +2367,8 @@ int main(int argc, char** argv) {
       {"dense_spots_vias", test_dense_spots_vias},
       {"dense_spots_near", test_dense_spots_near},
       {"pin_density_feedback", test_pin_density_feedback},
+      {"density_screen", test_density_screen},
+      {"density_screen_open_areas", test_density_screen_open_areas},
       {"track_axis", test_track_axis},
       {"gcell_tracks", test_gcell_tracks},
       {"local_net_tracks", test_local_net_tracks},

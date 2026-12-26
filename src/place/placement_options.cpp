@@ -54,6 +54,7 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.user("routability_interval", &P::routability_interval, "Iterations between congestion updates; 0 = not routability driven", at_least(0)).shorts({"routability"});
   o.user("max_inflation", &P::max_inflation, "Most a cell's area is enlarged in congested places", at_least(1));
   o.user("pin_density", &P::pin_density, "Spread cells where more nets must leave an area than there are tracks").shorts({"pin_density"});
+  o.user("screen", &P::screen, "Limit the density where few routing tracks lead out, such as between macros").shorts({"screen"});
   o.user("legalize", &P::legalize, "place and flow: legalize after global placement").shorts({"legalize"});
   o.user("legalize_macros", &PlacementOptions::legalize_macros, "legalize: move macros to legal places").shorts({"macros"});
   o.user("legalize_cells", &PlacementOptions::legalize_cells, "legalize: move std cells to legal places").shorts({"cells"});
@@ -72,6 +73,12 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.priv("pin_density_rounds", &P::pin_density_rounds, "Most pin density checks that enlarge cells", at_least(0));
   o.priv("pin_density_window", &P::pin_density_window, "Largest area checked for pin density, GCells per side", at_least(1));
   o.priv("pin_density_usable", &P::pin_density_usable, "Share of the tracks pin density counts on", above(0));
+  o.priv("screen_start_overflow", &P::screen_start_overflow, "The density screen starts below this density overflow", at_least(0));
+  o.priv("screen_stop_overflow", &P::screen_stop_overflow, "The density screen no longer changes below this density overflow", at_least(0));
+  o.priv("screen_interval", &P::screen_interval, "Iterations between updates of the density screen", at_least(1));
+  o.priv("screen_window", &P::screen_window, "Largest area the density screen looks at, GCells per side", at_least(2));
+  o.priv("screen_closed", &P::screen_closed, "The density screen acts only where at most this share of the tracks across the border is open; 1 = everywhere", above(0));
+  o.priv("screen_usable", &P::screen_usable, "Share of the tracks the density screen counts on", above(0));
   o.priv("refine_min_overlap", &P::refine_min_overlap, "Share of cell area on macros that starts the refinement pass", at_least(0));
   o.priv("refine_lambda_scale", &P::refine_lambda_scale, "First density penalty of the refinement pass, relative to the last one", above(0));
 });

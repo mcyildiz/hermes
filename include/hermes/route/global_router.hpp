@@ -300,6 +300,10 @@ class GlobalRouter {
   DenseSpots dense_spots(const Design& design, int max_size = 4) const { return dense_spots(design, DenseSpotOptions{.max_size = max_size}); }
   DenseSpots dense_spots(const Design& design, const DenseSpotOptions& o) const;
 
+  /// The GCell graph with its track capacities, without routes;
+  /// `via_room`: see RouteUsageOptions::via_room.
+  RouteGraph empty_graph(const Design& design, bool via_room = false) const;
+
   // --- Full route -------------------------------------------------------------
   /// Routes every net from scratch (clears all state and history).
   GlobalRouteResult route(const Design& design, RunControl* ctl = nullptr);

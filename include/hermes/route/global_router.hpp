@@ -124,13 +124,14 @@ struct GlobalRouterOptions {
   bool stacked_via_tracks = true;
   /// Two pins of a net closer than this may be joined on the lowest metal (M1)
   /// if one of them is on it, although routing starts on first_routing_layer.
-  /// Such wires take no tracks. The limit is m1_gcells times the GCell side,
-  /// or, if m1_length > 0, that length: in microns, or with m1_in_dbu (and
-  /// where the design has no microns) in design units. Both 0: off. Not used
-  /// with a contest's .route grid, which wants every pin's GCell reached.
-  double m1_gcells = 1.0;
-  double m1_length = 0.0;
-  bool m1_in_dbu = false;
+  /// Such wires take no tracks. The limit is direct_pin_connection_gcells
+  /// times the GCell side, or, if direct_pin_connection_length > 0, that
+  /// length: in microns, or with direct_pin_connection_in_dbu (and where the
+  /// design has no microns) in design units. Both 0: off. Not used with a
+  /// contest's .route grid, which wants every pin's GCell reached.
+  double direct_pin_connection_gcells = 1.0;
+  double direct_pin_connection_length = 0.0;
+  bool direct_pin_connection_in_dbu = false;
 
   // --- Routing --------------------------------------------------------------
   int initial_rounds = 8;           ///< Pattern-route rounds (each reads the usage of the previous ones).

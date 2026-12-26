@@ -109,7 +109,7 @@ GlobalRouterOptions opts_wires_only() {
 /// The same without short wires on M1: the route reaches every pin's GCell.
 GlobalRouterOptions opts_no_m1() {
   GlobalRouterOptions o = opts();
-  o.m1_gcells = 0.0;
+  o.direct_pin_connection_gcells = 0.0;
   return o;
 }
 
@@ -1402,7 +1402,7 @@ void test_short_wires_on_m1() {
     d.flush();
     Config c;
     c.edit<GlobalRouterOptions>() = opts(10);  // GCells of 4000
-    c.set("gr.user.m1_length", limit, "test");
+    c.set("gr.user.direct_pin_connection_length", limit, "test");
     GlobalRouter r(c.of<GlobalRouterOptions>());
     const GlobalRouteResult res = r.route(d);
     w.clear();
@@ -1440,9 +1440,9 @@ void test_short_wires_on_m1() {
   // The option's text.
   const auto text = [](const std::string& t) {
     Config c;
-    c.set("gr.user.m1_length", t, "test");
+    c.set("gr.user.direct_pin_connection_length", t, "test");
     const GlobalRouterOptions o = c.of<GlobalRouterOptions>();
-    return std::tuple(o.m1_gcells, o.m1_length, o.m1_in_dbu);
+    return std::tuple(o.direct_pin_connection_gcells, o.direct_pin_connection_length, o.direct_pin_connection_in_dbu);
   };
   CHECK(text("0.5x") == std::tuple(0.5, 0.0, false) && text("1.5 um") == std::tuple(0.0, 1.5, false) && text("300dbu") == std::tuple(0.0, 300.0, true));
   CHECK(text("0") == std::tuple(0.0, 0.0, false));

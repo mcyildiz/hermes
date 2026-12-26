@@ -752,8 +752,8 @@ Every run ends with a quality report, printed and written to
   assignment the real vias count, and new overflow is repaired.
   `db.model.user.stacked_via_tracks = false` turns this off.
 * **Short wires on M1**: routing starts on M2, but two pins of a net closer
-  than `gr.user.m1_length` are joined right on M1 if one of them is on M1, so
-  they need no via up. The limit is a multiple of the GCell side (`1x`, the
+  than `gr.user.direct_pin_connection_length` are joined right on M1 if one of
+  them is on M1, so they need no via up. The limit is a multiple of the GCell side (`1x`, the
   default) or a length (`1.5um`, `300dbu`); `0` turns it off. Two pins above M1 are
   never joined that way. The wires lie on M1 tracks, may run both ways, and
   take no capacity: a detailed router finds the way for wires this short. In

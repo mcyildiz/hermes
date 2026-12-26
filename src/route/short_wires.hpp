@@ -5,8 +5,8 @@
 // The router's wires start on first_routing_layer (M2). Two pins of a net that
 // are close may instead be joined right on M1, without a via up, if one of
 // them is on M1: M1 to M1, or M1 to a pin above it, never two pins that are
-// both higher. "Close" is GlobalRouterOptions::m1_gcells or m1_length. Such a
-// wire lies on M1 tracks and may run both ways there. M1 has no congestion
+// both higher. "Close" is GlobalRouterOptions::direct_pin_connection_gcells or
+// direct_pin_connection_length. Such a wire lies on M1 tracks and may run both ways there. M1 has no congestion
 // count: a detailed router finds the way for wires this short.
 //
 // In designs with a LEF both pins must be in the same row: the power and

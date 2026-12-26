@@ -1191,11 +1191,11 @@ PYBIND11_MODULE(_hermes, m) {
                      "the shortest legal wire (minimum area / width).")
       .def_readwrite("stacked_via_tracks", &GlobalRouterOptions::stacked_via_tracks,
                      "Vias take tracks on layers they pass through without a wire of their net.")
-      .def_readwrite("m1_gcells", &GlobalRouterOptions::m1_gcells,
+      .def_readwrite("direct_pin_connection_gcells", &GlobalRouterOptions::direct_pin_connection_gcells,
                      "Pins closer than this many GCell sides are joined on M1 if one of them is on it; 0 = off.")
-      .def_readwrite("m1_length", &GlobalRouterOptions::m1_length,
-                     "If > 0, that limit as a length instead: microns, or design units with m1_in_dbu.")
-      .def_readwrite("m1_in_dbu", &GlobalRouterOptions::m1_in_dbu)
+      .def_readwrite("direct_pin_connection_length", &GlobalRouterOptions::direct_pin_connection_length,
+                     "If > 0, that limit as a length instead: microns, or design units with direct_pin_connection_in_dbu.")
+      .def_readwrite("direct_pin_connection_in_dbu", &GlobalRouterOptions::direct_pin_connection_in_dbu)
       .def_readwrite("max_iterations", &GlobalRouterOptions::max_iterations)
       .def_readwrite("stall_iterations", &GlobalRouterOptions::stall_iterations)
       .def_readwrite("stall_min_gain", &GlobalRouterOptions::stall_min_gain)

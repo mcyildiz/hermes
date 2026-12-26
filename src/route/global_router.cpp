@@ -1964,8 +1964,8 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
 /// How far apart pins joined on M1 may be, in DBU; 0 = no such wires.
 double m1_reach(const Design& d, const GlobalRouterOptions& o, const BinGrid& g) {
   if (!d.route_grid().empty()) return 0.0;
-  if (o.m1_length > 0) return o.m1_length * (o.m1_in_dbu || d.dbu_per_micron() <= 0 ? 1.0 : d.dbu_per_micron());
-  return o.m1_gcells * static_cast<double>(std::min(g.bin_width(), g.bin_height()));
+  if (o.direct_pin_connection_length > 0) return o.direct_pin_connection_length * (o.direct_pin_connection_in_dbu || d.dbu_per_micron() <= 0 ? 1.0 : d.dbu_per_micron());
+  return o.direct_pin_connection_gcells * static_cast<double>(std::min(g.bin_width(), g.bin_height()));
 }
 
 /// Index of a layer by name, else by the number at the end of the name (M2
@@ -3529,8 +3529,8 @@ bool GlobalRouter::routes_current(const Design& design) const {
   const GlobalRouterOptions& m = s.made_with;
   if (m.first_routing_layer != opts_.first_routing_layer || m.macro_blocked_layers != opts_.macro_blocked_layers ||
       m.local_net_tracks != opts_.local_net_tracks || m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor ||
-      m.stacked_via_tracks != opts_.stacked_via_tracks || m.m1_gcells != opts_.m1_gcells || m.m1_length != opts_.m1_length ||
-      m.m1_in_dbu != opts_.m1_in_dbu)
+      m.stacked_via_tracks != opts_.stacked_via_tracks || m.direct_pin_connection_gcells != opts_.direct_pin_connection_gcells || m.direct_pin_connection_length != opts_.direct_pin_connection_length ||
+      m.direct_pin_connection_in_dbu != opts_.direct_pin_connection_in_dbu)
     return false;
   const BinGrid g = gcell_grid(design);
   if (g.nx() != s.g.nx() || g.ny() != s.g.ny() || g.region() != s.g.grid().region()) return false;
@@ -4185,7 +4185,7 @@ void parse_gcell_tracks(const std::string& text, GlobalRouterOptions& r) {
 }
 
 /// "1x" (GCell sides), "1.5um", "300dbu", or 0.
-void parse_m1_length(const std::string& text, GlobalRouterOptions& r) {
+void parse_direct_pin_connection_length(const std::string& text, GlobalRouterOptions& r) {
   std::string t;
   for (char c : text)
     if (!std::isspace(static_cast<unsigned char>(c))) t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -4195,9 +4195,9 @@ void parse_m1_length(const std::string& text, GlobalRouterOptions& r) {
   const double v = n > 0 ? OptionValue::number(t.substr(0, n)) : -1.0;
   if (n == 0 || !(v >= 0) || (unit != "x" && unit != "um" && unit != "dbu" && !(unit.empty() && v == 0)))
     throw ConfigError("expected a multiple of the GCell side such as 1x, or a length such as 1.5um or 300dbu, or 0, got '" + text + "'");
-  r.m1_gcells = unit == "x" ? v : 0.0;
-  r.m1_length = unit == "x" ? 0.0 : v;
-  r.m1_in_dbu = unit == "dbu";
+  r.direct_pin_connection_gcells = unit == "x" ? v : 0.0;
+  r.direct_pin_connection_length = unit == "x" ? 0.0 : v;
+  r.direct_pin_connection_in_dbu = unit == "dbu";
 }
 
 const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, [](auto& o) {
@@ -4212,14 +4212,14 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
       .shorts({"gcell_tracks"});
   o.user("local_net_tracks", &R::local_net_tracks, "Nets inside one GCell use up tracks").shorts({"local_net_tracks"});
   o.user("first_routing_layer", &R::first_routing_layer, "Lowest layer used for routing; 0 = the bottom one", at_least(0));
-  o.custom(OptionLevel::User, "m1_length", "LENGTH",
-           [](R& r, const OptionValue& v) { parse_m1_length(v.as_text(), r); },
+  o.custom(OptionLevel::User, "direct_pin_connection_length", "LENGTH",
+           [](R& r, const OptionValue& v) { parse_direct_pin_connection_length(v.as_text(), r); },
            [](const R& r) {
-             if (r.m1_length > 0) return std::format("{:.6g}{}", r.m1_length, r.m1_in_dbu ? "dbu" : "um");
-             return r.m1_gcells > 0 ? std::format("{:.6g}x", r.m1_gcells) : std::string("0");
+             if (r.direct_pin_connection_length > 0) return std::format("{:.6g}{}", r.direct_pin_connection_length, r.direct_pin_connection_in_dbu ? "dbu" : "um");
+             return r.direct_pin_connection_gcells > 0 ? std::format("{:.6g}x", r.direct_pin_connection_gcells) : std::string("0");
            },
            "Join pins closer than this on M1 if one of them is on it, without counting tracks: 1x = one GCell side, or a length such as 1.5um or 300dbu; 0 = off")
-      .shorts({"m1_length"});
+      .shorts({"direct_pin_connection_length"});
   o.user("max_iterations", &R::max_iterations, "Most rip-up and reroute iterations of a full route", at_least(0)).shorts({"rrr_iters"});
   o.user("stall_iterations", &R::stall_iterations, "Stop when this many iterations gain too little; 0 = never", at_least(0));
   o.user("stall_min_gain", &R::stall_min_gain, "The overflow reduction those iterations must reach (0.03 = 3%)", at_least(0));

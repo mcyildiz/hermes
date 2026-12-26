@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <tuple>
 
@@ -36,16 +37,30 @@ DenseSpots find_dense_spots(const RouteGraph& g, std::size_t num_nets, const Net
 
   // Windows that may have too many nets.
   std::vector<DenseSpot> cand;
-  for (int k = 1; k <= K; ++k) {
-    std::vector<std::vector<DenseSpot>> rows(static_cast<std::size_t>(ny - k + 1));
+  for (int k = 1; k <= K; k = !o.coarse || k < 2 ? k + (o.near.empty() ? 1 : std::max(1, k / 16)) : (k & (k - 1)) ? k / 3 * 4 : k / 2 * 3) {
+    const int step = std::max(1, o.coarse ? k / 4 : !o.near.empty() ? k / 16 : 1);
+    std::vector<std::uint8_t> wanted;  // [y][x], with `near`
+    bool any = o.near.empty();
+    for (const DenseSpot& s : o.near) {
+      const int m = s.size / 4;
+      if (std::abs(k - s.size) > m) continue;
+      any = true;
+      wanted.resize(N, 0);
+      for (int y = std::max(0, s.y - m); y <= std::min(ny - k, s.y + m); ++y)
+        for (int x = std::max(0, s.x - m); x <= std::min(nx - k, s.x + m); ++x) wanted[static_cast<std::size_t>(g.node(x, y))] = 1;
+    }
+    if (!any) continue;
+    std::vector<std::vector<DenseSpot>> rows(static_cast<std::size_t>((ny - k) / step + 1));
     par::parallel_for_each(0, rows.size(), [&](std::size_t r) {
-      const int y = static_cast<int>(r);
-      for (int x = 0; x + k <= nx; ++x) {
+      const int y = static_cast<int>(r) * step;
+      for (int x = 0; x + k <= nx; x += step) {
+        if (!wanted.empty() && !wanted[static_cast<std::size_t>(g.node(x, y))]) continue;
         double cap = 0.0, use = 0.0;
         for_each_border_edge(g, x, y, k, [&](std::uint32_t e, int) {
           cap += g.cap(e);
           use += g.use(e);
         });
+        cap *= o.usable;
         const double most = o.routed ? use : static_cast<double>(at(x + k, y + k) - at(x, y + k) - at(x + k, y) + at(x, y));
         if (most <= cap + 1e-3 || (k == nx && k == ny)) continue;
         const Rect a = g.grid().bin_rect(x, y), b = g.grid().bin_rect(x + k - 1, y + k - 1);

@@ -139,6 +139,22 @@ class NesterovPlacer {
     if (started_) gradient(v_, g_);
   }
 
+  /// Call after set_inflation() enlarged many cells late in placement. The
+  /// density force jumps then, and with the old momentum and penalty cells
+  /// fly apart (adaptec2 diverged). Starts the momentum again, with a weaker
+  /// penalty and shorter steps; both recover within some 15 iterations.
+  void restart() {
+    constexpr double kPenalty = 0.3, kStep = 0.5;
+    if (!started_) return;
+    v_ = u_;
+    a_ = 1.0;
+    alpha_ *= kStep;
+    lambda_ *= kPenalty;
+    update_metrics(u_);
+    gamma_ = gamma_for(overflow_);
+    prev_hpwl_ = hpwl_;
+  }
+
   void step() {
     if (!started_) start();
     const double kMinRatio = 0.95;
@@ -735,6 +751,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   std::optional<CongestionMap> map;
   if (router) map.emplace(router->make_map(design));
 
+  const bool pin_density = opts_.pin_density && opts_.routability_interval > 0;  // routability=0: no congestion feedback at all
   PlacementResult res;
   res.instances = static_cast<std::size_t>(
       std::count_if(design.cells().begin(), design.cells().end(),
@@ -761,6 +778,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   if (!gp.empty()) {
     double gp_done = 0.0;
     DivergenceCheck diverged;
+    int last_check = 0;  // pin density
     for (int it = 1; it <= opts_.max_iterations; ++it) {
       if (ctl && ctl->cancelled()) {
         res.cancelled = true;
@@ -802,6 +820,20 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
         gp.write_back();
         if (update_routability(design, *router, *map)) {
           gp.set_inflation(state_.inflation);
+          changed = true;
+        }
+        clock.stage("global placement");
+      }
+      if (router && pin_density && res.pin_density_rounds < opts_.pin_density_rounds &&
+          gp.overflow() < opts_.pin_density_start_overflow &&
+          (it - last_check >= opts_.pin_density_interval || gp.overflow() < opts_.stop_overflow)) {
+        clock.stage("pin density feedback");
+        last_check = it;
+        gp.write_back();
+        if (update_pin_density(design, *router)) {
+          gp.set_inflation(state_.inflation);
+          ++res.pin_density_rounds;
+          gp.restart();
           changed = true;
         }
         clock.stage("global placement");
@@ -888,6 +920,10 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     router->estimate_congestion(design, *map);
     res.overflow = map->total_overflow();
     res.max_utilization = map->max_utilization();
+    if (pin_density) {
+      clock.stage("pin density check");
+      report_dense_spots(design, *router, res);
+    }
   }
   res.stages = clock.finish();
   return res;
@@ -951,6 +987,82 @@ bool MixedSizePlacer::update_routability(Design& design,
                map.total_overflow(), map.max_utilization(), changed ? "changed" : "unchanged");
   // run() hands state_.inflation to the density term (NesterovPlacer::set_inflation).
   return changed;
+}
+
+bool MixedSizePlacer::update_pin_density(const Design& design, const GlobalRouter& router) {
+  const DenseSpots s = router.dense_spots(design, {.max_size = opts_.pin_density_window, .coarse = true, .usable = opts_.pin_density_usable});
+  if (s.spots.empty()) return false;
+  // Root of the nets per track in the worst window around each GCell. The
+  // full ratio costs more wire than it saves overflow.
+  const BinGrid g = router.gcell_grid(design);
+  std::vector<float> ratio(g.size(), 1.0f);
+  for (const DenseSpot& w : s.spots) {
+    const float r = static_cast<float>(std::sqrt(w.nets / std::max(1.0, w.tracks)));
+    for (int y = w.y; y < w.y + w.size; ++y)
+      for (int x = w.x; x < w.x + w.size; ++x) {
+        float& q = ratio[g.index(x, y)];
+        q = std::max(q, r);
+      }
+  }
+  const auto cells = design.cells();
+  auto& inflation = state_.inflation;
+  const auto enlarged = [&](std::size_t i) {
+    const auto [x, y] = g.bin_of(cells[i].center());
+    return std::max(inflation[i], std::min(opts_.max_inflation, inflation[i] * ratio[g.index(x, y)]));
+  };
+  const auto std_cell = [&](std::size_t i) { return cells[i].movable() && !cells[i].is_macro; };
+  // Where most of the design is dense, spreading does not help and only
+  // makes long wires: the cells grow by at most this share of their area.
+  constexpr double kMostGrowth = 0.05;
+  struct Area {
+    double cells = 0.0, growth = 0.0;
+  };
+  const Area area = par::parallel_reduce(
+      0, cells.size(), 8192, Area{},
+      [&](std::size_t lo, std::size_t hi) {
+        Area a;
+        for (std::size_t i = lo; i < hi; ++i) {
+          if (!std_cell(i)) continue;
+          const double c = static_cast<double>(cells[i].width) * static_cast<double>(cells[i].height);
+          a.cells += c;
+          a.growth += c * (enlarged(i) - inflation[i]);
+        }
+        return a;
+      },
+      [](Area a, Area b) { return Area{a.cells + b.cells, a.growth + b.growth}; });
+  const bool changed = area.growth > 0.0;
+  if (changed) {
+    const double share = std::min(1.0, kMostGrowth * area.cells / area.growth);
+    par::parallel_for(0, cells.size(), 8192, [&](std::size_t lo, std::size_t hi) {
+      for (std::size_t i = lo; i < hi; ++i)
+        if (std_cell(i)) inflation[i] += share * (enlarged(i) - inflation[i]);
+    });
+  }
+  HLOG_VERBOSE(log_rd, "pin density: {} dense windows, largest {}x{} GCells with {} nets for {:.0f} tracks, cell area +{:.2f}%{}", s.spots.size(),
+               s.spots[0].size, s.spots[0].size, s.spots[0].nets, s.spots[0].tracks,
+               100.0 * std::min(kMostGrowth, area.growth / std::max(1.0, area.cells)), area.growth > kMostGrowth * area.cells ? " (limited)" : "");
+  return changed;
+}
+
+void MixedSizePlacer::report_dense_spots(const Design& design, const GlobalRouter& router, PlacementResult& res) const {
+  const int most = opts_.pin_density_window;
+  const DenseSpots near = router.dense_spots(design, {.max_size = most, .coarse = true, .usable = opts_.pin_density_usable});
+  if (near.spots.empty()) return;
+  res.dense = router.dense_spots(design, {.max_size = most + most / 4, .near = near.spots});
+  if (res.dense.spots.empty()) return;
+  // The windows overlap: list the worst of each place.
+  constexpr std::size_t kListed = 5;
+  std::vector<const DenseSpot*> places;
+  std::string text;
+  for (const DenseSpot& w : res.dense.spots) {
+    if (std::any_of(places.begin(), places.end(), [&](const DenseSpot* p) { return p->area.overlap_area(w.area) > 0; })) continue;
+    places.push_back(&w);
+    if (places.size() <= kListed)
+      text += std::format("{}({}, {})-({}, {}): {} nets, {:.0f} tracks", text.empty() ? "" : "; ", w.area.xlo, w.area.ylo, w.area.xhi, w.area.yhi,
+                          w.nets, w.tracks);
+  }
+  HLOG_WARN_ID(log_rd, "PLC-0008", "{} area(s) that more nets must leave than there are tracks: overflow of at least {:.0f} whatever the routing. {}{}",
+               places.size(), res.dense.overflow, text, places.size() > kListed ? "; ..." : "");
 }
 
 void MixedSizePlacer::legalize_macros(Design& design) {

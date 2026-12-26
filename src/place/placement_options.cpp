@@ -53,6 +53,7 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.user("timing_weight", &P::timing_weight, "Extra weight of the most critical nets", at_least(0));
   o.user("routability_interval", &P::routability_interval, "Iterations between congestion updates; 0 = not routability driven", at_least(0)).shorts({"routability"});
   o.user("max_inflation", &P::max_inflation, "Most a cell's area is enlarged in congested places", at_least(1));
+  o.user("pin_density", &P::pin_density, "Spread cells where more nets must leave an area than there are tracks").shorts({"pin_density"});
   o.user("legalize", &P::legalize, "place and flow: legalize after global placement").shorts({"legalize"});
   o.user("legalize_macros", &PlacementOptions::legalize_macros, "legalize: move macros to legal places").shorts({"macros"});
   o.user("legalize_cells", &PlacementOptions::legalize_cells, "legalize: move std cells to legal places").shorts({"cells"});
@@ -66,6 +67,11 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.priv("timing_exponent", &P::timing_exponent, "Net weight = 1 + timing_weight * criticality ^ this", at_least(0));
   o.priv("inflation_threshold", &P::inflation_threshold, "Track use above which cells are enlarged", at_least(0));
   o.priv("routability_start_overflow", &P::routability_start_overflow, "Cells are enlarged only below this density overflow", at_least(0));
+  o.priv("pin_density_start_overflow", &P::pin_density_start_overflow, "Pin density is checked only below this density overflow", at_least(0));
+  o.priv("pin_density_interval", &P::pin_density_interval, "Iterations between pin density checks", at_least(1));
+  o.priv("pin_density_rounds", &P::pin_density_rounds, "Most pin density checks that enlarge cells", at_least(0));
+  o.priv("pin_density_window", &P::pin_density_window, "Largest area checked for pin density, GCells per side", at_least(1));
+  o.priv("pin_density_usable", &P::pin_density_usable, "Share of the tracks pin density counts on", above(0));
   o.priv("refine_min_overlap", &P::refine_min_overlap, "Share of cell area on macros that starts the refinement pass", at_least(0));
   o.priv("refine_lambda_scale", &P::refine_lambda_scale, "First density penalty of the refinement pass, relative to the last one", above(0));
 });

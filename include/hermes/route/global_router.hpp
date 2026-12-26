@@ -278,7 +278,8 @@ class GlobalRouter {
   /// Spots where more nets must leave than there are tracks, with the cells
   /// where they are now, on the router's GCells and empty layers. Needs no
   /// routes and does not look at them. See pin_density.hpp.
-  DenseSpots dense_spots(const Design& design, int max_size = 4) const;
+  DenseSpots dense_spots(const Design& design, int max_size = 4) const { return dense_spots(design, DenseSpotOptions{.max_size = max_size}); }
+  DenseSpots dense_spots(const Design& design, const DenseSpotOptions& o) const;
 
   // --- Full route -------------------------------------------------------------
   /// Routes every net from scratch (clears all state and history).

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <format>
 
+#include "gui/scene/layer_info.hpp"
 #include "gui/scene/layer_usage.hpp"
 #include "gui/app/app.hpp"
 #include "hermes/par/parallel.hpp"
@@ -664,6 +665,17 @@ void pin_details(App& app, const DesignSnapshot& s, Id id) {
   chip(p.cell == kInvalidId ? "I/O pin" : "pin", rgba(0xffd166));
   const Point q = s.pin_location(id);
   ImGui::Text("at %s, %s", app.um(q.x).c_str(), app.um(q.y).c_str());
+  const auto tech = app.session.tech();
+  bool assumed = false;
+  const std::string on = pin_layer_names(s, tech ? &tech->stack : nullptr, id, &assumed);
+  if (!on.empty()) {
+    ImGui::Text("%s %s", on.find(',') == std::string::npos ? "Layer" : "Layers", on.c_str());
+    if (assumed) {
+      ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+      ImGui::TextWrapped("Assumed: the design has no shape for this pin.");
+      ImGui::PopStyleColor();
+    }
+  }
   if (p.cell != kInvalidId && ImGui::Button(std::format("Cell {}", s.cell_name(p.cell)).c_str()))
     app.select({PickResult::Kind::Cell, p.cell});
   if (p.net != kInvalidId && ImGui::Button(std::format("Net {}", s.net_name(p.net)).c_str()))

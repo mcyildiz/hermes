@@ -685,8 +685,12 @@ std::string App::describe(const Selection& sel) const {
     }
     case PickResult::Kind::Pin: {
       const Pin& p = snap->pin(sel.id);
-      return p.cell == kInvalidId ? std::format("I/O pin {}", snap->pin_name(sel.id))
-                                  : std::format("pin {}/{}", snap->cell_name(p.cell), snap->pin_name(sel.id));
+      const auto tech = session.tech();
+      bool assumed = false;
+      std::string on = pin_layer_names(*snap, tech ? &tech->stack : nullptr, sel.id, &assumed);
+      if (!on.empty()) on = std::format(" ({}{})", on, assumed ? ", assumed" : "");
+      return p.cell == kInvalidId ? std::format("I/O pin {}{}", snap->pin_name(sel.id), on)
+                                  : std::format("pin {}/{}{}", snap->cell_name(p.cell), snap->pin_name(sel.id), on);
     }
     default:
       return {};

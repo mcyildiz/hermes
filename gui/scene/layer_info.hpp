@@ -19,6 +19,11 @@ void add_layer_rules(TechInfo& t, const Design& d);
 /// `only`: one layer name ("" = all; an unknown name gives an empty string).
 std::string layer_report(const TechInfo& t, double dbu_per_um, std::string_view only = {});
 
+/// Names of the layers the pin has shapes on, bottom to top ("M1", "M1, M2").
+/// A pin without shapes is a point the router takes to be on the lowest layer:
+/// that layer, with `*assumed` set. Empty if no layer is known.
+std::string pin_layer_names(const DesignSnapshot& s, const LayerStack* stack, Id pin, bool* assumed = nullptr);
+
 /// Appends the preferred-direction tracks of routing layer `metal` inside
 /// `view` (world DBU, clipped to the die), one line each, with the metal's
 /// display layer as style. Nothing is added when they would be closer than

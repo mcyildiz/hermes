@@ -30,6 +30,23 @@ void add_layer_rules(TechInfo& t, const Design& d) {
   }
 }
 
+std::string pin_layer_names(const DesignSnapshot& s, const LayerStack* stack, Id pin, bool* assumed) {
+  if (assumed) *assumed = false;
+  const auto metals = s.routing_layers();
+  std::vector<std::int32_t> on;
+  for (const PinShapes::Box& b : s.pin_boxes(pin))
+    if (b.layer >= 0 && static_cast<std::size_t>(b.layer) < metals.size()) on.push_back(b.layer);
+  std::ranges::sort(on);
+  on.erase(std::unique(on.begin(), on.end()), on.end());
+  std::string names;
+  for (std::int32_t l : on) names += (names.empty() ? "" : ", ") + metals[static_cast<std::size_t>(l)].name;
+  if (on.empty() && stack && !stack->layers.empty()) {
+    if (assumed) *assumed = true;
+    names = stack->layers[0].name;
+  }
+  return names;
+}
+
 std::string layer_report(const TechInfo& t, double dbu_per_um, std::string_view only) {
   const bool um = dbu_per_um > 1.0;
   const double u = um ? dbu_per_um : 1.0;

@@ -471,6 +471,32 @@ void test_guides_with_pin_shapes() {
   CHECK(!lines.empty());
 }
 
+// The layer shown for a clicked pin.
+void test_pin_layer_names() {
+  Design d = small(200);
+  std::vector<RoutingLayer> ls(3);
+  for (std::size_t i = 0; i < ls.size(); ++i) ls[i].name = "metal" + std::to_string(i + 1);
+  d.set_routing_layers(ls);
+  auto shapes = std::make_shared<PinShapes>();
+  const PinShapes::Box one[] = {{-10, -10, 10, 10, 1}};
+  const PinShapes::Box two[] = {{-10, -10, 10, 10, 2}, {-10, -10, 10, 10, 0}, {20, -10, 40, 10, 2}};
+  shapes->add(one);
+  shapes->add(two);
+  d.set_pin_shapes(shapes);
+  d.set_pin_shape(0, 0);
+  d.set_pin_shape(1, 1);
+  d.flush();
+  const auto s = snap_of(d);
+  LayerStack st;
+  st.layers.resize(2);
+  st.layers[0].name = "low";
+  bool assumed = true;
+  CHECK(pin_layer_names(*s, &st, 0, &assumed) == "metal2" && !assumed);
+  CHECK(pin_layer_names(*s, &st, 1, &assumed) == "metal1, metal3" && !assumed);
+  CHECK(pin_layer_names(*s, &st, 2, &assumed) == "low" && assumed);
+  CHECK(pin_layer_names(*s, nullptr, 2, &assumed).empty());
+}
+
 void test_worker_latest_wins() {
   Design d = small(20000);
   SnapshotPublisher pub(d);
@@ -928,6 +954,7 @@ int main() {
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},
       {"guides_with_pin_shapes", test_guides_with_pin_shapes},
+      {"pin_layer_names", test_pin_layer_names},
       {"worker_latest_wins", test_worker_latest_wins},
       {"session_flow_nonblocking", test_session_flow_nonblocking},
       {"session_open_hdb", test_session_open_hdb},

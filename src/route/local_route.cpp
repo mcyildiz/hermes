@@ -51,12 +51,24 @@ struct Wire {
 Dbu along(Point p, bool h) { return h ? p.x : p.y; }
 Dbu across(Point p, bool h) { return h ? p.y : p.x; }
 
+/// How a pin reaches wires: over a wire of layer `low` next to it, or one of
+/// layer `up`, which runs across.
+struct Side {
+  bool low_h = false;  // direction of `low`
+  int low = 0, up = 0;
+  Dbu reach = 0, up_reach = 0;  // longest short piece to a track of those
+};
+struct WirePin {
+  Point p;
+  int base;  // its metal
+  Side s;
+  Dbu track;  // next to it, on s.low
+};
+
 /// The wires of one net while they are made.
 struct WireSet {
   const TrackMap* t = nullptr;
-  bool low_h = false;  // direction of the lowest routing layer
-  int low = 0, up = 0;  // that layer; the lowest one of the other direction
-  Dbu reach = 0, up_reach = 0;  // to the next track of those: half a pitch
+  Side side;  // the lowest routing layers; half a pitch
   Point corner;
   std::vector<Wire> w;
   std::vector<Piece> pieces;
@@ -65,11 +77,11 @@ struct WireSet {
 
   void start(const TrackMap& tracks, Point low_corner) {
     t = &tracks;
-    low_h = tracks.hl < tracks.vl;
-    low = std::min(tracks.hl, tracks.vl);
-    up = std::max(tracks.hl, tracks.vl);
-    reach = static_cast<Dbu>(tracks.axis(low_h, low).pitch() / 2 + 1);
-    up_reach = static_cast<Dbu>(tracks.axis(!low_h, up).pitch() / 2 + 1);
+    side.low_h = tracks.hl < tracks.vl;
+    side.low = std::min(tracks.hl, tracks.vl);
+    side.up = std::max(tracks.hl, tracks.vl);
+    side.reach = static_cast<Dbu>(tracks.axis(side.low_h, side.low).pitch() / 2 + 1);
+    side.up_reach = static_cast<Dbu>(tracks.axis(!side.low_h, side.up).pitch() / 2 + 1);
     corner = low_corner - Point{1 << 30, 1 << 30};  // pins may be outside
   }
   void clear() {
@@ -99,43 +111,60 @@ struct WireSet {
     stop((*this)[i].h ? Point{aj, ai} : Point{ai, aj}, (*this)[i].layer, (*this)[j].layer);
   }
   /// The track a pin joins on the lowest layer.
-  Dbu low_track(Point p) const { return t->axis(low_h, low).nearest(across(p, low_h)); }
-  Dbu up_track(Point p) const { return t->axis(!low_h, up).nearest(along(p, low_h)); }
+  Dbu low_track(const Side& s, Point p) const { return t->axis(s.low_h, s.low).nearest(across(p, s.low_h)); }
+  Dbu up_track(const Side& s, Point p) const { return t->axis(!s.low_h, s.up).nearest(along(p, s.low_h)); }
+  /// Pins above the lowest routing layer are joined without a short piece if
+  /// a track crosses them: of the next layer (a via), or of their own.
+  WirePin wire_pin(Point p, int layer) const {
+    WirePin w{p, layer, side, 0};
+    if (layer > std::max(side.low, t->jog)) {
+      const TrackMap::Crossing c = t->crossing_layers(layer);
+      const bool h = c.y == layer;
+      const int next = h ? c.x : c.y;
+      if (t->axis(!h, next).on(across(p, !h))) w.s = {!h, next, layer, 0, 0};
+      else if (t->axis(h, layer).on(across(p, h))) w.s = {h, layer, next, 0, 0};
+    }
+    w.track = low_track(w.s, p);
+    return w;
+  }
   /// A pin and the short piece from it to wire i, along `h`.
-  void short_piece(Point p, int i, bool h) {
+  void short_piece(const WirePin& pin, int i, bool h) {
+    const Point p = pin.p;
     const Wire& a = (*this)[i];
     const Dbu from = along(p, h), to = a.at;
     if (from != to) {
       shorts.push_back({t->jog, h, across(p, h), std::min(from, to), std::max(from, to)});
-      stop(p, 0, t->jog);
+      stop(p, pin.base, t->jog);
       if (a.layer != t->jog) stop(h ? Point{to, p.y} : Point{p.x, to}, t->jog, a.layer);
     } else {
-      stop(p, 0, a.layer);
+      stop(p, pin.base, a.layer);
     }
     attach(i, across(p, h));
   }
   /// Joins a pin to wire i, of the lowest layer's direction, next to it.
   /// A pin past the last track gets there over a wire of the other direction.
-  void pin_beside(Point p, int i) {
-    if (std::abs(across(p, low_h) - (*this)[i].at) <= reach) {
-      short_piece(p, i, !low_h);
+  void pin_beside(const WirePin& pin, int i) {
+    const Side& s = pin.s;
+    if (std::abs(across(pin.p, s.low_h) - (*this)[i].at) <= s.reach) {
+      short_piece(pin, i, !s.low_h);
       return;
     }
-    const int n = add(!low_h, up, up_track(p));
+    const int n = add(!s.low_h, s.up, up_track(s, pin.p));
     cross(i, n);
-    short_piece(p, n, low_h);
+    short_piece(pin, n, s.low_h);
   }
   /// Joins a pin to wire i of the other direction: with vias if the pin is on
-  /// its track, else over a wire of the lowest layer on track `track`.
-  void pin_above(Point p, int i, Dbu track) {
-    const Dbu d = std::abs(along(p, low_h) - (*this)[i].at);
-    if (d == 0 || (d <= up_reach && std::abs(across(p, low_h) - track) > reach)) {
-      short_piece(p, i, low_h);
+  /// its track, else over a wire on the track next to it.
+  void pin_above(const WirePin& pin, int i) {
+    const Side& s = pin.s;
+    const Dbu d = std::abs(along(pin.p, s.low_h) - (*this)[i].at);
+    if (d == 0 || (d <= s.up_reach && std::abs(across(pin.p, s.low_h) - pin.track) > s.reach)) {
+      short_piece(pin, i, s.low_h);
       return;
     }
-    const int n = add(low_h, low, track);
+    const int n = add(s.low_h, s.low, pin.track);
     cross(i, n);
-    pin_beside(p, n);
+    pin_beside(pin, n);
   }
 
   /// Joins pieces that overlap or touch and appends them to the wires.
@@ -215,23 +244,30 @@ int find_run(const std::vector<Run>& r, int at, int n) {
 
 // The tree is made on the crossings of the tracks nearest to the pins, so all
 // of it is on tracks. Then each pin joins the wire at its crossing.
-void route_local(const TrackMap& tracks, std::span<const Point> pins, LocalRoute& out) {
+void route_local(const TrackMap& tracks, std::span<const RoutePin> pins, LocalRoute& out) {
   out.wires.clear();
   out.vias.clear();
   if (pins.size() < 2) return;
   thread_local WireSet ws;
-  thread_local std::vector<Point> ps, at;  // distinct pins; their crossings
-  ps.assign(pins.begin(), pins.end());
-  std::sort(ps.begin(), ps.end(), [](Point a, Point b) { return a.y != b.y ? a.y < b.y : a.x < b.x; });
-  ps.erase(std::unique(ps.begin(), ps.end()), ps.end());
-  if (ps.size() < 2) return;
-  ws.start(tracks, ps[0]);
+  thread_local std::vector<WirePin> ps;  // distinct pins
+  thread_local std::vector<Point> at;    // their crossings
+  ws.start(tracks, pins[0].at);
   ws.clear();
-  const bool lh = ws.low_h;
+  ps.clear();
+  for (const RoutePin& p : pins) ps.push_back({p.at, p.layer, ws.side, 0});
+  std::sort(ps.begin(), ps.end(), [](const WirePin& a, const WirePin& b) {
+    return a.p.y != b.p.y ? a.p.y < b.p.y : a.p.x != b.p.x ? a.p.x < b.p.x : a.base < b.base;
+  });
+  ps.erase(std::unique(ps.begin(), ps.end(), [](const WirePin& a, const WirePin& b) { return a.p == b.p && a.base == b.base; }), ps.end());
+  if (ps.front().p == ps.back().p) {  // at most a via between layers
+    if (ps.front().base != ps.back().base) out.vias.push_back({ps[0].p, ps.front().base, ps.back().base});
+    return;
+  }
+  const bool lh = ws.side.low_h;
   at.clear();
   Point o{std::numeric_limits<Dbu>::max(), std::numeric_limits<Dbu>::max()};
-  for (const Point& p : ps) {
-    const Dbu a = ws.low_track(p), b = ws.up_track(p);
+  for (WirePin& p : ps) {
+    const Dbu a = p.track = ws.low_track(p.s, p.p), b = ws.up_track(p.s, p.p);
     at.push_back(lh ? Point{b, a} : Point{a, b});
     o = {std::min(o.x, at.back().x), std::min(o.y, at.back().y)};
   }
@@ -241,8 +277,8 @@ void route_local(const TrackMap& tracks, std::span<const Point> pins, LocalRoute
   std::sort(pts.begin(), pts.end(), [](TreePoint a, TreePoint b) { return a.y != b.y ? a.y < b.y : a.x < b.x; });
   pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
   if (pts.size() < 2) {
-    const int n = ws.add(lh, ws.low, across(at[0], lh));
-    for (const Point& p : ps) ws.pin_beside(p, n);
+    const int n = ws.add(lh, ws.side.low, across(at[0], lh));
+    for (const WirePin& p : ps) ws.pin_beside(p, n);
     ws.finish_wires(out);
     ws.finish_pins(ws.shorts, ws.stops, out);
     return;
@@ -292,10 +328,9 @@ void route_local(const TrackMap& tracks, std::span<const Point> pins, LocalRoute
   for (std::size_t i = 0; i < ps.size(); ++i) {
     const auto [h, v] = wires_at(static_cast<int>(at[i].x - o.x), static_cast<int>(at[i].y - o.y));
     const int beside = lh ? h : v, above = lh ? v : h;
-    const Dbu track = across(at[i], lh);
-    const bool past = std::abs(across(ps[i], lh) - track) > ws.reach;  // the last track
-    if (beside >= 0 && (above < 0 || (along(ps[i], lh) != ws[above].at && !past))) ws.pin_beside(ps[i], beside);
-    else ws.pin_above(ps[i], above, track);
+    const bool past = std::abs(across(ps[i].p, lh) - ps[i].track) > ws.side.reach;  // the last track
+    if (beside >= 0 && (above < 0 || (along(ps[i].p, lh) != ws[above].at && !past))) ws.pin_beside(ps[i], beside);
+    else ws.pin_above(ps[i], above);
   }
   ws.finish_wires(out);
   ws.finish_pins(ws.shorts, ws.stops, out);
@@ -343,9 +378,10 @@ struct PinRouter {
   struct Pin {
     int gx, gy, h, v;
     Point p;
-    Dbu track = 0;  // next to it, on the lowest layer
+    int layer;
   };
   std::vector<Pin> pin;
+  std::vector<WirePin> ends;  // per pin
   struct Best {
     Dbu d;
     int seg;
@@ -355,7 +391,7 @@ struct PinRouter {
   std::vector<Pull> fixed, joined;  // pulls of other lines; pins that joined a line directly
   LocalRoute next;
 
-  void run(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, std::span<const Point> pins,
+  void run(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, std::span<const RoutePin> pins,
            std::uint32_t seed, LocalRoute& out);
   long long draw(const BinGrid& g, std::span<const GcellRun> runs, int nh, LocalRoute& out);
   void place_lines(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, int nh, std::uint32_t seed);
@@ -474,7 +510,6 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
     for (int s = 0; s < static_cast<int>(segs.size()); ++s) offer(i, s);
     open.push_back(static_cast<int>(i));
   }
-  const bool lh = ws.low_h;
   while (!open.empty()) {
     std::size_t m = 0;
     for (std::size_t k = 1; k < open.size(); ++k)
@@ -482,7 +517,8 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
     const auto i = static_cast<std::size_t>(open[m]);
     open.erase(open.begin() + static_cast<std::ptrdiff_t>(m));
     const Point p = pin[lo + i].p;
-    const Dbu track = pin[lo + i].track;
+    const WirePin& end = ends[lo + i];
+    const bool lh = end.s.low_h;
     const int si = best[i].seg;
     const Seg s = segs[static_cast<std::size_t>(si)];
     const Point q = s.nearest(p);
@@ -509,23 +545,23 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
     }
     const int first = static_cast<int>(ws.w.size());
     if (s.h == lh) {
-      if (std::abs(across(p, lh) - s.at) <= ws.reach) {
-        ws.pin_beside(p, s.wire);
+      if (std::abs(across(p, lh) - s.at) <= end.s.reach) {
+        ws.pin_beside(end, s.wire);
       } else {
-        const int n = ws.add(!lh, ws.up, ws.up_track(straight ? p : q));
+        const int n = ws.add(!lh, end.s.up, ws.up_track(end.s, straight ? p : q));
         ws.cross(s.wire, n);
-        ws.pin_above(p, n, track);
+        ws.pin_above(end, n);
       }
     } else {
-      const Dbu c = straight ? track : ws.low_track(q);
-      if (c == track || along(p, lh) == s.at) {
-        ws.pin_above(p, s.wire, track);
+      const Dbu c = straight ? end.track : ws.low_track(end.s, q);
+      if (c == end.track || along(p, lh) == s.at) {
+        ws.pin_above(end, s.wire);
       } else {
-        const int n = ws.add(lh, ws.low, c);
+        const int n = ws.add(lh, end.s.low, c);
         ws.cross(s.wire, n);
-        const int k = ws.add(!lh, ws.up, ws.up_track(p));
+        const int k = ws.add(!lh, end.s.up, ws.up_track(end.s, p));
         ws.cross(n, k);
-        ws.pin_above(p, k, track);
+        ws.pin_above(end, k);
       }
     }
     if (open.empty()) break;
@@ -547,7 +583,7 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
   }
 }
 
-void PinRouter::run(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, std::span<const Point> pins,
+void PinRouter::run(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, std::span<const RoutePin> pins,
                     std::uint32_t seed, LocalRoute& out) {
   ws.start(t, Point{g.region().xlo, g.region().ylo});
   lines.clear();
@@ -588,16 +624,16 @@ void PinRouter::run(const BinGrid& g, const TrackMap& t, std::span<const GcellRu
         if (a.hi == x) pulls.push_back({v, span_x(g, x).first, false});
       }
     }
-  for (const Point& p : pins) {
-    const auto [x, y] = g.bin_of(p);
-    const int h = find(0, nh, y, x), v = find(nh, nl, x, y);
-    if (h >= 0 || v >= 0) pin.push_back({x, y, h, v, p});
+  for (const RoutePin& p : pins) {
+    const int h = find(0, nh, p.gy, p.gx), v = find(nh, nl, p.gx, p.gy);
+    if (h >= 0 || v >= 0) pin.push_back({p.gx, p.gy, h, v, p.at, p.layer});
   }
   std::sort(pin.begin(), pin.end(), [](const Pin& a, const Pin& b) {
-    return a.gy != b.gy ? a.gy < b.gy : a.gx != b.gx ? a.gx < b.gx : a.p.y != b.p.y ? a.p.y < b.p.y : a.p.x < b.p.x;
+    return a.gy != b.gy ? a.gy < b.gy : a.gx != b.gx ? a.gx < b.gx : a.p.y != b.p.y ? a.p.y < b.p.y : a.p.x != b.p.x ? a.p.x < b.p.x : a.layer < b.layer;
   });
-  pin.erase(std::unique(pin.begin(), pin.end(), [](const Pin& a, const Pin& b) { return a.p == b.p; }), pin.end());
-  for (Pin& p : pin) p.track = ws.low_track(p.p);
+  pin.erase(std::unique(pin.begin(), pin.end(), [](const Pin& a, const Pin& b) { return a.gx == b.gx && a.gy == b.gy && a.p == b.p && a.layer == b.layer; }), pin.end());
+  ends.clear();
+  for (const Pin& p : pin) ends.push_back(ws.wire_pin(p.p, p.layer));
   // Pins pull the line they join; where a GCell has both kinds, the nearer
   // one, known once the lines are placed.
   const std::size_t base = pulls.size();
@@ -702,7 +738,7 @@ long long PinRouter::draw(const BinGrid& g, std::span<const GcellRun> runs, int 
 
 }  // namespace
 
-void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs, std::span<const Point> pins,
+void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs, std::span<const RoutePin> pins,
                 std::uint32_t seed, LocalRoute& out) {
   thread_local PinRouter r;
   r.run(grid, tracks, runs, pins, seed, out);

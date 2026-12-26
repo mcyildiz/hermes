@@ -20,6 +20,7 @@
 #include "hermes/place/placer.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
+#include "hermes/route/pin_access.hpp"
 #include "hermes/route/tracks.hpp"
 #include "../src/route/net_tree.hpp"
 
@@ -719,6 +720,12 @@ void test_shapes_match_routes() {
   check();
 }
 
+/// Where the router joins a pin.
+PinSpot spot_of(const Design& d, const TrackMap& t, Id p) {
+  if (!d.pin_shapes() || d.pin(p).shape < 0) return {pin_location(d, p)};
+  return pin_spot(t, pin_location(d, p), d.pin_shapes()->of(d.pin(p).shape));
+}
+
 /// Every wire on a track of its layer, in the layer's direction; else a piece
 /// of at most half a pitch from a pin to a track, on M1 or M2. Counts those.
 bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<WireSegment>& w, std::size_t* short_pieces = nullptr) {
@@ -733,7 +740,7 @@ bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<W
     const auto pins = d.net_pins(net);
     // Two pins may share a track from both sides.
     const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
-    const bool at_pin = std::any_of(pins.begin(), pins.end(), [&](Id p) { return pin_location(d, p) == q.a || pin_location(d, p) == q.b; });
+    const bool at_pin = std::any_of(pins.begin(), pins.end(), [&](Id p) { const Point at = spot_of(d, t, p).at; return at == q.a || at == q.b; });
     if (q.layer > 1 || !at_pin || static_cast<double>(len) > l.pitch + 2) return false;
     if (short_pieces) ++*short_pieces;
   }
@@ -741,9 +748,10 @@ bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<W
 }
 
 /// Joins what the wires and vias of a net connect; true if all its pins
-/// (on layer 0) are in one piece and no two wires overlap. Wires of one layer
-/// that cross or touch are connected.
-bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v) {
+/// are in one piece and no two wires overlap. Wires of one layer that cross or
+/// touch are connected. Pins are points on layer 0; with `t`, pins with shapes
+/// are joined on the layer and at the point pin_spot() chose.
+bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v, const TrackMap* t = nullptr) {
   std::vector<std::size_t> up(w.size() + v.size());
   std::iota(up.begin(), up.end(), std::size_t{0});
   auto find = [&](std::size_t a) {
@@ -766,8 +774,11 @@ bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, co
   std::size_t root = up.size();
   for (Id p : d.net_pins(net)) {
     std::size_t at = up.size();
+    const PinSpot s = t ? spot_of(d, *t, p) : PinSpot{pin_location(d, p)};
     for (std::size_t i = 0; i < v.size(); ++i)
-      if (v[i].from == 0 && v[i].at == pin_location(d, p)) at = find(w.size() + i);
+      if (v[i].from <= s.layer && s.layer <= v[i].to && v[i].at == s.at) at = find(w.size() + i);
+    for (std::size_t k = 0; k < w.size() && s.layer > 0; ++k)
+      if (w[k].layer == s.layer && on(w[k], s.at)) at = find(k);
     if (at == up.size() || (root != up.size() && at != root)) return false;
     root = at;
   }
@@ -949,6 +960,111 @@ void test_wires_reach_pins() {
   // Rerouting something else leaves it to update().
   r.reroute(d, {.nets = {net == 0 ? 1 : 0}});
   CHECK(r.update(d).nets_rerouted > 0);
+  check(r);
+}
+
+// The point on a pin: the highest layer, then a crossing of tracks, at least
+// half a track inside where the shape is wide enough.
+void test_pin_spot() {
+  Design d("spot");
+  d.set_die({0, 0, 100000, 100000});
+  d.set_row_height(1000);
+  std::vector<RoutingLayer> ls;
+  std::vector<TrackGrid> ts;
+  for (int i = 0; i < 6; ++i) {
+    RoutingLayer m;
+    m.name = "M" + std::to_string(i + 1);
+    m.dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+    m.pitch = i < 4 ? 200 : 400;
+    m.width = i < 4 ? 80 : 200;
+    ls.push_back(m);
+    TrackGrid t;
+    t.layer = i;
+    t.dir = m.dir;
+    t.start = 0;
+    t.step = m.pitch;
+    t.count = 100000 / m.pitch + 1;
+    ts.push_back(t);
+  }
+  d.set_routing_layers(ls);
+  d.set_tracks(ts);
+  const LayerStack stack = layer_stack_for(d, {});
+  const std::vector<int> hs{2, 4}, vs{1, 3, 5};
+  const TrackMap t(d, stack, hs, vs);
+  using Box = PinShapes::Box;
+  auto spot = [&](Point at, std::vector<Box> b) { return pin_spot(t, at, b); };
+  auto is = [](const PinSpot& s, Point at, int layer, PinSpot::Fit fit, PinSpot::Room room) {
+    const bool ok = s.at == at && s.layer == layer && s.fit == fit && s.room == room;
+    if (!ok) std::fprintf(stderr, "  spot (%lld, %lld) layer %d fit %d room %d\n", (long long)s.at.x, (long long)s.at.y, s.layer, s.fit, s.room);
+    return ok;
+  };
+  // Tracks at multiples of 200. The nearest crossing with 100 to the edges.
+  CHECK(is(spot({1050, 1050}, {{-250, -250, 250, 250, 0}}), {1000, 1000}, 0, PinSpot::Crossing, PinSpot::Half));
+  // x: 910..1090 is not a full track wide, so half a wire counts: 950..1050.
+  CHECK(is(spot({1000, 1050}, {{-90, -250, 90, 250, 0}}), {1000, 1000}, 0, PinSpot::Crossing, PinSpot::Wire));
+  // A track at 1000 that is less than half a track inside (910..1210) is not used.
+  CHECK(is(spot({1060, 1000}, {{-150, -150, 150, 150, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, PinSpot::Half));
+  // Narrower than a wire: its middle.
+  CHECK(is(spot({1010, 1000}, {{-20, -200, 20, 200, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, PinSpot::None));
+  // The higher layer wins, also when only the lower one has a crossing...
+  CHECK(is(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1090, 1090}, 2, PinSpot::Free, PinSpot::Wire));
+  // ...unless no wire fits on it.
+  CHECK(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-20, -20, 20, 20, 2}}).layer == 0);
+  // On one layer, the shape with a crossing.
+  CHECK(is(spot({1100, 1000}, {{-60, -200, 60, 200, 0}, {100, -100, 500, 100, 0}}), {1400, 1000}, 0, PinSpot::Crossing, PinSpot::Half));
+  // M5 with M6 above: tracks at multiples of 400, 200 to the edges.
+  CHECK(is(spot({2100, 2100}, {{-500, -500, 500, 500, 4}}), {2000, 2000}, 4, PinSpot::Crossing, PinSpot::Half));
+  // No shapes: the point itself on the lowest metal.
+  CHECK(is(spot({123, 456}, {}), {123, 456}, 0, PinSpot::Free, PinSpot::None));
+}
+
+// Pins with shapes on several layers: joined on their layer at the chosen
+// point, no piece against the layer's direction above M2, also after updates.
+void test_pins_on_their_layers() {
+  Design d = make(8000);
+  auto shapes = std::make_shared<PinShapes>();
+  using Box = PinShapes::Box;
+  for (const std::vector<Box>& b : std::initializer_list<std::vector<Box>>{
+           {{-50, -50, 50, 50, 0}},                                       // no track
+           {{-1000, -1000, 1000, 1000, 0}},                               // a crossing
+           {{-1000, -1000, 1000, 1000, 0}, {-900, -900, 900, 900, 2}},    // M3 over M1
+           {{-2000, -2000, 2000, 2000, 4}},                               // M5
+           {{-450, -450, 450, 450, 3}},                                   // M4, often off the tracks
+           {{-900, -300, 900, 300, 5}}})
+    shapes->add(b);
+  d.set_pin_shapes(shapes);
+  for (Id p = 0; p < static_cast<Id>(d.num_pins()); ++p) d.set_pin_shape(p, p % 7 - 1);
+  d.flush();
+  GlobalRouter r(opts());
+  r.route(d);
+  auto check = [&](const GlobalRouter& gr) {
+    const TrackMap t(d, gr.graph()->stack(), gr.graph()->h_layers(), gr.graph()->v_layers());
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    std::size_t nets = 0, off = 0, open = 0, pieces = 0;
+    for (Id net = 0; net < static_cast<Id>(d.num_nets()); ++net) {
+      if (d.net_pins(net).size() < 2) continue;
+      w.clear();
+      v.clear();
+      gr.net_shapes(d, net, w, &v);
+      if (w.empty() && v.empty()) continue;
+      ++nets;
+      off += !on_tracks(d, *gr.graph(), net, w, &pieces);
+      open += !local_net_ok(d, net, w, v, &t);
+    }
+    if (off || open) std::fprintf(stderr, "  %zu nets: %zu off tracks, %zu open\n", nets, off, open);
+    CHECK(nets > 5000 && off == 0 && open == 0 && pieces > 0);
+  };
+  check(r);
+  // The graph's routes do not depend on where in its shape a pin is joined.
+  Design points = make(8000);
+  GlobalRouter q(opts());
+  q.route(points);
+  CHECK(routes(d, r) == routes(points, q));
+  for (Id c = 0; c < static_cast<Id>(d.num_cells()); c += 5)
+    if (d.cell(c).movable()) d.move_cell(c, d.cell(c).loc + Point{70, 0});
+  d.flush();
+  CHECK(r.update(d).nets_local > 0);
   check(r);
 }
 
@@ -1459,6 +1575,8 @@ int main(int argc, char** argv) {
       {"shapes_match_routes", test_shapes_match_routes},
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},
       {"wires_reach_pins", test_wires_reach_pins},
+      {"pin_spot", test_pin_spot},
+      {"pins_on_their_layers", test_pins_on_their_layers},
       {"track_axis", test_track_axis},
       {"gcell_tracks", test_gcell_tracks},
       {"local_net_tracks", test_local_net_tracks},

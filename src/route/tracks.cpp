@@ -85,6 +85,23 @@ TrackMap::TrackMap(const Design& d, const LayerStack& stack, std::span<const int
       const bool given = track_lines(d, stack, l, dir, t);
       (dir == LayerDir::Horizontal ? h : v).emplace_back(t, !given);
     }
+  for (int l = 0; l < stack.num_layers(); ++l) {
+    const LayerInfo& li = stack.layers[static_cast<std::size_t>(l)];
+    width.push_back(li.width);
+    if (l <= std::max(jog, std::min(hl, vl))) {
+      cross_.push_back({vl, hl});
+      continue;
+    }
+    const bool horizontal = li.dir == LayerDir::Horizontal;
+    const std::vector<int>& other = horizontal ? v_layers : h_layers;
+    int n = horizontal ? vl : hl;
+    for (int k : other) {
+      if (k == l) continue;
+      n = k;
+      if (k > l) break;
+    }
+    cross_.push_back(horizontal ? Crossing{n, l} : Crossing{l, n});
+  }
 }
 
 int TrackMap::between(int a, int b, bool horizontal) const {

@@ -29,6 +29,9 @@
 //   * Row height is the height of the site used by most ROWs.
 //   * Only pins that appear in NETS are created (the DB has no unconnected
 //     pins). Power/ground pins are therefore usually absent.
+//   * Pins keep their shapes and layers (Design::pin_shapes()): LEF PORT
+//     rectangles and polygons, DEF PINS layers of all ports. The library's
+//     are stored once per macro pin and orientation in use.
 
 #include <cstddef>
 #include <stdexcept>
@@ -61,6 +64,12 @@ struct LefPin {
   double x = 0.0;
   double y = 0.0;
   bool has_shape = false;
+  /// The PORT rectangles (polygons cut into rectangles), microns, same origin.
+  struct Box {
+    std::string layer;
+    double xlo, ylo, xhi, yhi;
+  };
+  std::vector<Box> boxes;
 };
 
 struct LefMacro {

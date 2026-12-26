@@ -32,7 +32,9 @@ struct Pin {
   Id net = kInvalidId;      ///< kInvalidId while unconnected.
   Point offset;             ///< From the cell's lower-left corner; absolute for I/O.
   PinDir dir = PinDir::Input;
+  std::int32_t shape = -1;  ///< Entry of Design::pin_shapes(), -1 = just a point on the lowest metal.
 };
+static_assert(sizeof(Pin) == 32);  // shape sits in what was padding
 
 struct Cell {
   Point loc;                ///< Lower-left corner.
@@ -252,6 +254,11 @@ class Design {
     if (loans_.cells.lent()) [[unlikely]] take_cells();
   }
   void set_pin_offset(Id pin, Point offset);
+  /// Shapes of the design's pins; null when the input has none. Input data:
+  /// set_pin_shape() is for readers and tests, and cannot be undone.
+  void set_pin_shapes(std::shared_ptr<const PinShapes> shapes);
+  const std::shared_ptr<const PinShapes>& pin_shapes() const { return pin_shapes_; }
+  void set_pin_shape(Id pin, std::int32_t shape);
   void set_net_weight(Id net, double weight);
   /// Gives a net a non-default rule (kInvalidId = back to the default).
   void set_net_rule(Id net, Id rule);
@@ -432,6 +439,7 @@ class Design {
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
   std::shared_ptr<const PgNetwork> pg_;
+  std::shared_ptr<const PinShapes> pin_shapes_;
   NameTable master_names_;
   std::vector<Id> cell_master_;     ///< cell id -> master_names_ id (may be short)
 

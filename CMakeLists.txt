@@ -69,6 +69,7 @@ add_library(hermes_core
   src/route/net_tree.cpp
   src/route/local_route.cpp
   src/route/tracks.cpp
+  src/route/pin_access.cpp
   src/qor/qor.cpp
   src/track/run_tracker.cpp
   src/track/http_post.cpp

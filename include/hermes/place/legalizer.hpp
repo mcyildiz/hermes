@@ -29,9 +29,9 @@ struct MacroLegalizeResult {
 /// Removes overlap between movable macros, fixed macros and fixed cells.
 /// Macros are processed largest-first; each goes to the overlap-free position
 /// with the least Manhattan displacement from its global-placement location.
-/// Candidate positions are the macro's own location, the die edges and the
-/// edges of every already-placed obstacle (the "corner" positions on which an
-/// optimal greedy placement always exists). Does not change `fixed`.
+/// Rows are searched outward from there, and a blocked position skips to the
+/// far edge of what blocks it, so the time grows with the macro's surroundings
+/// and not with the number of macros. Does not change `fixed`.
 MacroLegalizeResult legalize_macros(Design& design,
                                     const MacroLegalizerOptions& opts = {});
 

@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
       Design x = d;
       FlowOptions fo;
       fo.placer.detailed_placement = false;
-      if (!refine) fo.placer.refine_iterations = 0;
+      fo.placer.refine_iterations = refine ? 200 : 0;
       fo.run_routing = false;
       fo.report_qor = false;
       const auto t = Clock::now();

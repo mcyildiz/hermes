@@ -68,9 +68,11 @@ struct PlacerOptions {
   /// of the std-cell area overlaps a macro, a short global-placement pass
   /// (macros fixed, fillers and density penalty carried over) re-spreads the
   /// cells first, for at most `refine_iterations` iterations or until the
-  /// density overflow is below stop_overflow. 0 iterations = off. Designs
-  /// without movable macros never run it.
-  int refine_iterations = 200;
+  /// density overflow is below stop_overflow. 0 iterations = off, the default:
+  /// on ISPD 2006 newblue1 and newblue2 the pass made wires longer (HPWL +2.5%
+  /// and +6.4%) and took nearly all of the legalization time. Designs without
+  /// movable macros never run it.
+  int refine_iterations = 0;
   double refine_min_overlap = 0.002;
   /// Starting density penalty = this * the global placer's final penalty.
   double refine_lambda_scale = 1.0;
@@ -122,8 +124,8 @@ struct PlacerState {
 ///        - one Nesterov step, until density overflow < stop_overflow
 ///        - every `timing_interval`:      STA -> net re-weighting
 ///        - every `routability_interval`: router congestion -> cell inflation
-///   3. macro legalization (fix macros), then a short refinement pass if
-///      std cells overlap the macros (see PlacerOptions::refine_iterations)
+///   3. macro legalization (fix macros), then, if turned on, a short refinement pass
+///      when std cells overlap the macros (see PlacerOptions::refine_iterations)
 ///   4. standard-cell legalization
 ///   5. detailed placement
 /// The design is flushed (Design::flush) after each step that writes

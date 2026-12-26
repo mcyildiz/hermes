@@ -1150,7 +1150,10 @@ HERMES_LOG="info,io.def=off,msg:*=20" ./build/hermes design --no-gui -c flow   #
 
 In the option file: `log.user.levels`, `log.user.messages = ["DEF-0002=5"]`,
 `log.user.file`, `log.user.json_file`, `log.user.timestamps`, `log.user.quiet`.
-Both files are updated after every message, so `tail -f` works during a run.
+Both files are updated after every message, so `tail -F` works during a run.
+Every run writes its own files, so nothing is overwritten: `log.user.file =
+"log/a.log"` writes `log/a.2026-12-25_23-24-05_p4182.log` (start time and process
+id), and `log/a.log` is a link to the newest one. hermes never deletes old logs.
 `set log.user.levels ...` changes the levels while hermes runs.
 
 ```python

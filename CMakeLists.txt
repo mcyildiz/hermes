@@ -42,6 +42,7 @@ add_library(hermes_core
   src/log/log.cpp
   src/log/sinks.cpp
   src/log/log_options.cpp
+  src/log/run_files.cpp
   src/par/thread_pool.cpp
   src/par/job.cpp
   src/par/stage_clock.cpp

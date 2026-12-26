@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <set>
 #include <string>
 #include <vector>
@@ -15,6 +16,8 @@
 #include "hermes/config/config.hpp"
 #include "hermes/db/synthetic.hpp"
 #include "hermes/log/log_options.hpp"
+#include "hermes/log/run_files.hpp"
+#include "hermes/log/sinks.hpp"
 #include "hermes/place/placement_options.hpp"
 #include "hermes/track/run_tracker.hpp"
 
@@ -287,6 +290,53 @@ void test_console(const std::filesystem::path& dir) {
   CHECK(s.config().get("gui.debug.hidden") == "false" && s.config().get("pl.user.seed") == "8");
 }
 
+void test_log_files(const std::filesystem::path& root) {
+  namespace fs = std::filesystem;
+  const fs::path dir = root / "logs";
+  fs::create_directories(dir);
+  const auto text_of = [](const fs::path& p) {
+    std::ifstream f(p);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  const auto count = [&] { return std::distance(fs::directory_iterator(dir), fs::directory_iterator()); };
+  const std::string pid = "_p" + std::to_string(getpid());
+  const std::string date = "[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}";
+  const fs::path txt = dir / "a.b.log", js = dir / "a.b.jsonl";
+  std::ofstream(txt) << "older run\n";  // An ordinary file with the configured name.
+
+  Config c;
+  c.read_text("log.user.file = \"" + txt.string() + "\"\nlog.user.json_file = \"" + js.string() + "\"\n", "t.cfg");
+  log::apply_options(c);
+  log::write(log::channel("t.files"), log::Level::Info, "hello");
+  CHECK(fs::is_symlink(txt) && fs::is_symlink(js));
+  const std::string to = fs::read_symlink(txt).string();
+  CHECK(std::regex_match(to, std::regex("a\\.b\\." + date + pid + "\\.log")));
+  CHECK(fs::read_symlink(js).stem() == fs::path(to).stem());  // One stamp per run.
+  CHECK(has(text_of(txt), "hello") && has(text_of(js), "hello"));
+  // The older file is still there under its own date.
+  CHECK(count() == 5);
+  bool kept = false;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    kept |= std::regex_match(e.path().filename().string(), std::regex("a\\.b\\." + date + "\\.log")) &&
+            text_of(e.path()) == "older run\n";
+  }
+  CHECK(kept);
+
+  // A later run moves the link and leaves the earlier file alone.
+  std::ofstream(dir / "a.b.later.log") << "later\n";
+  CHECK(log::link_newest(txt.string(), (dir / "a.b.later.log").string()).empty());
+  CHECK(text_of(txt) == "later\n" && has(text_of(dir / to), "hello") && count() == 6);
+  CHECK(log::run_file(txt.string()).link);
+  // Devices and other people's links are written as they are.
+  CHECK(log::run_file("/dev/null").path == "/dev/null" && !log::run_file("/dev/null").link);
+  fs::create_symlink(root / "elsewhere", dir / "mine.log");
+  CHECK(!log::run_file((dir / "mine.log").string()).link);
+  CHECK(log::run_file("noext").path.starts_with("noext.") && log::run_file("noext").path.ends_with(pid));
+  Config bad;
+  bad.read_text("log.user.file = \"" + (dir / "none" / "x.log").string() + "\"\n", "t.cfg");
+  CHECK(has(error_of([&] { log::apply_options(bad); }), "cannot open log file"));
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +348,7 @@ int main() {
   test_errors();
   test_command_line(dir);
   test_console(dir);
+  test_log_files(dir);
   std::filesystem::remove_all(dir);
   std::printf(g_failures ? "%d FAILED\n" : "all option tests passed\n", g_failures);
   return g_failures ? 1 : 0;

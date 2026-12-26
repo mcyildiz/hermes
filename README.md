@@ -921,8 +921,13 @@ wires in the whole design.
 When a routing job ends, `GlobalRouter::shapes` makes an immutable copy of all
 routes (`RouteShapes`, 16 bytes per wire), so drawing never touches the router.
 After an edit the old wires stay, with a note to route again; a new placement
-drops them. Wires are drawn at their real positions and end on the pins. They
-have no track yet, so wires of different nets may lie on each other. Selecting a
+drops them. Every wire lies on a track of its layer (DEF `TRACKS`; without
+them one per pitch, rounded to whole units if the pitch is fractional). Wires of
+different nets may lie on each other: sorting that out is the detailed router's
+job. A pin that is off the tracks gets a short piece, at most about half a pitch,
+to the nearest track, on M1 or M2 only; wires on higher layers come down with
+vias first. Via stacks may miss the track crossings of layers in between.
+Selecting a
 net whose cells moved since the route adds a thin line from each such pin to the
 nearest wire.
 

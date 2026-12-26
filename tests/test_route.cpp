@@ -20,6 +20,7 @@
 #include "hermes/place/placer.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
+#include "hermes/route/tracks.hpp"
 #include "../src/route/net_tree.hpp"
 
 using namespace hermes;
@@ -694,7 +695,8 @@ void test_shapes_match_routes() {
       for (std::size_t k = 0; k < std::min(w.size(), sw.size()); ++k) {
         const auto& q = sw[k];
         differ += o + Point{q.x, q.y} != w[k].a || o + Point{q.x1(), q.y1()} != w[k].b || q.layer != w[k].layer || q.length <= 0;
-        wrong_dir += (sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0) || !sh->stack().layers[q.layer].routable;
+        // M2 also has the short pieces to pins that are off the tracks.
+        wrong_dir += (q.layer != 1 && (sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0)) || !sh->stack().layers[q.layer].routable;
         wl[q.layer] += static_cast<double>(q.length);
         ++count[q.layer];
       }
@@ -717,8 +719,30 @@ void test_shapes_match_routes() {
   check();
 }
 
+/// Every wire on a track of its layer, in the layer's direction; else a piece
+/// of at most half a pitch from a pin to a track, on M1 or M2. Counts those.
+bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<WireSegment>& w, std::size_t* short_pieces = nullptr) {
+  const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
+  for (const WireSegment& q : w) {
+    const bool h = q.a.y == q.b.y;
+    const LayerInfo& l = g.stack().layers[static_cast<std::size_t>(q.layer)];
+    if ((l.dir == LayerDir::Horizontal) == h) {
+      if (!t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) return false;
+      continue;
+    }
+    const auto pins = d.net_pins(net);
+    // Two pins may share a track from both sides.
+    const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
+    const bool at_pin = std::any_of(pins.begin(), pins.end(), [&](Id p) { return pin_location(d, p) == q.a || pin_location(d, p) == q.b; });
+    if (q.layer > 1 || !at_pin || static_cast<double>(len) > l.pitch + 2) return false;
+    if (short_pieces) ++*short_pieces;
+  }
+  return true;
+}
+
 /// Joins what the wires and vias of a net connect; true if all its pins
-/// (on layer 0) are in one piece and no two wires overlap.
+/// (on layer 0) are in one piece and no two wires overlap. Wires of one layer
+/// that cross or touch are connected.
 bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v) {
   std::vector<std::size_t> up(w.size() + v.size());
   std::iota(up.begin(), up.end(), std::size_t{0});
@@ -735,8 +759,10 @@ bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, co
   for (std::size_t i = 0; i < w.size(); ++i)
     for (std::size_t k = i + 1; k < w.size(); ++k)
       if (w[i].layer == w[k].layer && std::max(w[i].a.x, w[k].a.x) <= std::min(w[i].b.x, w[k].b.x) &&
-          std::max(w[i].a.y, w[k].a.y) <= std::min(w[i].b.y, w[k].b.y))
-        return false;
+          std::max(w[i].a.y, w[k].a.y) <= std::min(w[i].b.y, w[k].b.y)) {
+        if ((w[i].a.x == w[i].b.x) == (w[k].a.x == w[k].b.x)) return false;
+        up[find(i)] = find(k);
+      }
   std::size_t root = up.size();
   for (Id p : d.net_pins(net)) {
     std::size_t at = up.size();
@@ -760,6 +786,8 @@ void test_nets_inside_one_gcell() {
     std::vector<WireSegment> w;
     std::vector<ViaShape> v;
     std::size_t nets = 0, bad = 0, multi = 0;
+    // To a track and back, in both directions.
+    const double slack = 2.0 * (g.stack().layers[1].pitch + g.stack().layers[2].pitch);
     double wl = 0.0;
     std::uint64_t vias = 0;
     for (std::size_t n = 0; n < d.num_nets(); ++n) {
@@ -778,7 +806,7 @@ void test_nets_inside_one_gcell() {
         const Point a = pin_location(d, p), b = pin_location(d, pins[0]);
         star += static_cast<double>(std::abs(a.x - b.x) + std::abs(a.y - b.y));
       }
-      bad += len < static_cast<double>(net_hpwl(d, net)) || len > star || (apart && !local_net_ok(d, net, w, v)) || !gr.net_edges(net).empty();
+      bad += len < static_cast<double>(net_hpwl(d, net)) || len > star + slack * static_cast<double>(pins.size()) || !on_tracks(d, g, net, w) || (apart && !local_net_ok(d, net, w, v)) || !gr.net_edges(net).empty();
       multi += pins.size() > 2;
       wl += len;
       ++nets;
@@ -845,7 +873,7 @@ void test_wires_reach_pins() {
   auto check = [&](const GlobalRouter& gr) {
     std::vector<WireSegment> w;
     std::vector<ViaShape> v;
-    std::size_t nets = 0, bad = 0;
+    std::size_t nets = 0, bad = 0, pieces = 0;
     double wl = 0.0;
     std::uint64_t vias = 0;
     for (std::size_t n = 0; n < d.num_nets(); ++n) {
@@ -859,10 +887,10 @@ void test_wires_reach_pins() {
       wl += len;
       if (gr.net_edges(net).empty()) continue;
       ++nets;
-      bad += len < static_cast<double>(net_hpwl(d, net)) || !local_net_ok(d, net, w, v);
+      bad += len < static_cast<double>(net_hpwl(d, net)) || !local_net_ok(d, net, w, v) || !on_tracks(d, *gr.graph(), net, w, &pieces);
     }
     const GlobalRouteResult t = gr.stats();
-    CHECK(nets > 1000 && bad == 0);
+    CHECK(nets > 1000 && bad == 0 && pieces > 0);
     CHECK(t.wirelength == wl && t.vias == vias);
     return t;
   };
@@ -917,11 +945,33 @@ void test_wires_reach_pins() {
     for (const auto& s : x) sum += static_cast<double>(std::abs(s.b.x - s.a.x) + std::abs(s.b.y - s.a.y));
     return sum;
   };
-  CHECK(!g.empty() && length(w) == length(g));
+  CHECK(!g.empty() && length(w) > 0 && length(g) > 0 && on_tracks(d, *r.graph(), net, w));
   // Rerouting something else leaves it to update().
   r.reroute(d, {.nets = {net == 0 ? 1 : 0}});
   CHECK(r.update(d).nets_rerouted > 0);
   check(r);
+}
+
+// Snapping: tracks of the input with their range, several sets, and assumed
+// ones with a fractional pitch.
+void test_track_axis() {
+  const std::vector<TrackLines> one{{0, LayerDir::Horizontal, 100, 200, 5}};  // 100 .. 900
+  const TrackAxis a(one, false), more(one, true);
+  CHECK(a.nearest(199) == 100 && a.nearest(201) == 300 && a.nearest(-500) == 100 && a.nearest(5000) == 900);
+  CHECK(more.nearest(-500) == -500 && more.nearest(5001) == 5100 && a.on(300) && !a.on(301));
+  CHECK(a.nearest_in(390, 200, 420) == 300 && a.nearest_in(420, 410, 650) == 500 && a.nearest_in(350, 320, 480) == 300);
+  const std::vector<TrackLines> two{{0, LayerDir::Horizontal, 0, 200, 5}, {0, LayerDir::Horizontal, 1000, 300, 4}};
+  const TrackAxis b(two, false);
+  CHECK(b.nearest(710) == 800 && b.nearest(1020) == 1000 && b.nearest(1290) == 1300);
+  const std::vector<TrackLines> third{{0, LayerDir::Horizontal, 2.0 / 3, 4.0 / 3, 900}};
+  const TrackAxis c(third, true);
+  std::size_t tracks = 0;
+  for (Dbu v = 0; v < 1200; ++v) {
+    CHECK(std::abs(c.nearest(v) - v) <= 1 && c.on(c.nearest(v)));
+    tracks += c.on(v);
+  }
+  CHECK(tracks == 900);  // as many as the pitch says
+  CHECK(TrackAxis().nearest(7) == 7);
 }
 
 // GCells of a number of tracks of one layer.
@@ -1409,6 +1459,7 @@ int main(int argc, char** argv) {
       {"shapes_match_routes", test_shapes_match_routes},
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},
       {"wires_reach_pins", test_wires_reach_pins},
+      {"track_axis", test_track_axis},
       {"gcell_tracks", test_gcell_tracks},
       {"local_net_tracks", test_local_net_tracks},
       {"placer_map_in_tracks", test_placer_map_in_tracks},

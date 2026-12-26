@@ -23,32 +23,10 @@ void add_layer_rules(TechInfo& t, const Design& d) {
     }
   }
   t.tracks.clear();
-  std::vector<char> given(n, 0);
-  if (t.stack.source == "lef")
-    for (const TrackGrid& g : d.tracks()) {
-      const auto l = static_cast<std::size_t>(g.layer);
-      if (l >= n || g.dir != t.stack.layers[l].dir) continue;
-      t.tracks.push_back({g.layer, g.dir, static_cast<double>(g.start), static_cast<double>(g.step), g.count});
-      given[l] = 1;
-    }
-  // Without TRACKS: every pitch, from the layer's OFFSET (LEF: relative to
-  // the design's origin, half a pitch if not given).
   t.tracks_derived.assign(n, false);
   for (std::size_t l = 0; l < n; ++l) {
-    const LayerInfo& li = t.stack.layers[l];
-    if (given[l] || li.pitch <= 0) continue;
-    const bool h = li.dir == LayerDir::Horizontal;
-    const Dbu lo = h ? d.die().ylo : d.die().xlo, hi = h ? d.die().yhi : d.die().xhi;
-    const bool lef = t.stack.source == "lef";
-    const double off = t.rules[l].offset >= 0 ? static_cast<double>(t.rules[l].offset) : lef ? std::floor(li.pitch / 2) : li.pitch / 2;
-    double start = static_cast<double>(lo) + off;
-    if (lef) {
-      start = off + std::ceil((static_cast<double>(lo) - off) / li.pitch) * li.pitch;
-    }
-    t.tracks_derived[l] = true;
-    if (start <= static_cast<double>(hi))
-      t.tracks.push_back({static_cast<std::int32_t>(l), li.dir, start, li.pitch,
-                          static_cast<std::int64_t>((static_cast<double>(hi) - start) / li.pitch + 1e-9) + 1});
+    const bool given = track_lines(d, t.stack, static_cast<int>(l), t.stack.layers[l].dir, t.tracks);
+    t.tracks_derived[l] = !given && t.stack.layers[l].pitch > 0;
   }
 }
 
@@ -123,7 +101,7 @@ bool visible_tracks(const TechInfo& t, int metal, const Rect& view, Point origin
     const Dbu lo = h ? v.ylo : v.xlo, hi = h ? v.yhi : v.xhi;
     std::int64_t k = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::ceil((static_cast<double>(lo) - g.start) / g.step - 1e-9)));
     for (; k < g.count; ++k) {
-      const double p = g.start + static_cast<double>(k) * g.step;
+      const double p = std::floor(g.start + static_cast<double>(k) * g.step + 0.5);  // where the wires are
       if (p > static_cast<double>(hi)) break;
       const auto fx = [&](auto x) { return static_cast<float>(static_cast<double>(x) - static_cast<double>(origin.x)); };
       const auto fy = [&](auto y) { return static_cast<float>(static_cast<double>(y) - static_cast<double>(origin.y)); };

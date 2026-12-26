@@ -209,7 +209,8 @@ void test_detail_window() {
       found |= std::abs(static_cast<double>(r.x) - w.x0) < 1 && std::abs(static_cast<double>(r.y) - w.y0) < 1 &&
                std::abs(static_cast<double>(r.x1()) - w.x1) < 1 && std::abs(static_cast<double>(r.y1()) - w.y1) < 1 && r.layer == metal;
     off_cell += !found;
-    off_layer += (w.y0 == w.y1) != (R.stack().layers[static_cast<std::size_t>(metal)].dir == LayerDir::Horizontal);
+    // M2 also has the short pieces from pins to a track.
+    off_layer += metal != 1 && (w.y0 == w.y1) != (R.stack().layers[static_cast<std::size_t>(metal)].dir == LayerDir::Horizontal);
   }
   CHECK(off_cell == 0 && off_layer == 0);
   // One layer on: exactly that layer's wires.

@@ -34,6 +34,7 @@
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/route/global_router.hpp"
+#include "hermes/route/tracks.hpp"
 
 using namespace hermes;
 
@@ -62,6 +63,41 @@ std::uint64_t route_hash(const Design& d, const GlobalRouter& r) {
     for (std::uint8_t l : r.net_layers(static_cast<Id>(n))) mix(l);
   }
   return h;
+}
+
+/// Wires on a track, and the short pieces from pins to a track (`off`: any
+/// other wire).
+void report_tracks(const Design& d, const GlobalRouter& r) {
+  const RouteGraph& g = *r.graph();
+  const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
+  std::size_t on = 0, pieces = 0, off = 0, high = 0, pinned = 0;
+  const double reach = std::max(t.h[static_cast<std::size_t>(t.hl)].pitch(), t.v[static_cast<std::size_t>(t.vl)].pitch()) / 2 + 1;
+  double sum = 0.0;
+  Dbu longest = 0;
+  std::vector<WireSegment> w;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    w.clear();
+    r.net_shapes(d, n, w);
+    pinned += d.net_pins(n).size();
+    for (const WireSegment& q : w) {
+      const bool h = q.a.y == q.b.y;
+      const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
+      if ((g.stack().layers[static_cast<std::size_t>(q.layer)].dir == LayerDir::Horizontal) == h) {
+        // Pins past the last track also have short pieces along the layer.
+        const bool track = t.axis(h, q.layer).on(h ? q.a.y : q.a.x);
+        if (track || q.layer != t.jog || static_cast<double>(len) > reach) {
+          (track ? on : off) += 1;
+          continue;
+        }
+      }
+      ++pieces;
+      high += q.layer > 1;
+      sum += static_cast<double>(len);
+      longest = std::max(longest, len);
+    }
+  }
+  std::printf("tracks: %zu wires on a track, %zu off; %zu short pieces at %zu pins (%zu above M2), %.4g long together, longest %lld (pitch %.4g)\n",
+              on, off, pieces, pinned, high, sum, static_cast<long long>(longest), g.stack().layers[static_cast<std::size_t>(t.jog)].pitch);
 }
 
 }  // namespace
@@ -140,7 +176,7 @@ int main(int argc, char** argv) {
 
   // --- Full route: threads -------------------------------------------------------
   std::printf("full route, %.1f rows per GCell\n", gcell_rows);
-  std::printf("%8s %8s %10s %10s %10s %12s %10s %5s  %s\n", "threads", "grid", "total ms", "pattern", "rrr", "wirelength",
+  std::printf("%8s %8s %10s %10s %10s %8s %12s %10s %5s  %s\n", "threads", "grid", "total ms", "pattern", "rrr", "pins", "wirelength",
               "overflow", "iter", "vias / 3-D overflow / route hash");
   GlobalRouter best(ro);
   for (int t : threads) {
@@ -167,12 +203,13 @@ int main(int argc, char** argv) {
         if (s.name == k) return s.wall_s * 1000.0;
       return 0.0;
     };
-    std::printf("%8d %4dx%-4d %10.1f %10.1f %10.1f %12.6g %10.4g %5d  %llu / %.4g / %016llx\n", par::num_threads(),
-                r.graph()->nx(), r.graph()->ny(), ms, sec("pattern route"), sec("rip-up and reroute"), res.wirelength,
+    std::printf("%8d %4dx%-4d %10.1f %10.1f %10.1f %8.1f %12.6g %10.4g %5d  %llu / %.4g / %016llx\n", par::num_threads(),
+                r.graph()->nx(), r.graph()->ny(), ms, sec("pattern route"), sec("rip-up and reroute"), sec("pin connections"), res.wirelength,
                 res.total_overflow, res.iterations, static_cast<unsigned long long>(res.vias), res.layer_overflow,
                 static_cast<unsigned long long>(route_hash(d, r)));
     if (t == threads.back()) best = std::move(r);
   }
+  report_tracks(d, best);
   if (full_only) return 0;
   // GCell size sweep at the last thread count.
   std::printf("\nGCell size (threads %d)\n", par::num_threads());

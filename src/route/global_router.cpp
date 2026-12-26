@@ -269,6 +269,7 @@ struct GlobalRouter::State {
   };
 
   RouteGraph g;
+  TrackMap tracks;  // of the graph's layers: where real wires go
   bool routed = false;
   std::vector<std::vector<std::uint32_t>> edges;
   std::vector<std::vector<std::uint8_t>> layers;
@@ -317,7 +318,7 @@ struct GlobalRouter::State {
 
   State() { listener.s = this; }
   State(const State& o)
-      : g(o.g), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v),
+      : g(o.g), tracks(o.tracks), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v),
         macro_key(o.macro_key), penalty(o.penalty), layered(o.layered), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
@@ -1436,10 +1437,11 @@ void gcell_route(const Design& d, const GlobalRouter::State& s, Id net, std::spa
              [&](int n, int lo, int hi) { vias->push_back({center(n), lo, hi}); });
 }
 
-/// The real wires and vias of a net: its route with every wire at its place
-/// inside the GCells and all pins connected; inside one GCell, a tree on the
-/// pins. If pins left their GCells since it was routed: only the route, on
-/// GCell centers. Wires without a layer get the lowest of their direction.
+/// The real wires and vias of a net: its route with every wire on a track
+/// inside its GCells and all pins connected; inside one GCell, a tree on the
+/// pins. If pins left their GCells since it was routed: the same route, with
+/// only the pins it still reaches. Wires without a layer get the lowest of
+/// their direction.
 /// The reference is valid until the thread's next call.
 const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id net) {
   thread_local LocalRoute r;
@@ -1452,17 +1454,13 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   r.wires.clear();
   r.vias.clear();
   if (!net_live(d, net) || d.net_pins(net).size() < 2) return r;
-  const int hl = g.h_layers().empty() ? 0 : g.h_layers().front(), vl = g.v_layers().empty() ? 0 : g.v_layers().front();
+  const int hl = s.tracks.hl, vl = s.tracks.vl;
   pin_nodes(d, g, net, nodes);
-  if (pin_key(nodes) != s.key[i]) {
-    gcell_route(d, s, net, nodes, r.wires, &r.vias);
-    return r;
-  }
-  if (s.edges[i].empty() && nodes.size() != 1) return r;
+  if (s.edges[i].empty() && (nodes.size() != 1 || pin_key(nodes) != s.key[i])) return r;
   pts.clear();
   for (Id p : d.net_pins(net)) pts.push_back(pin_location(d, p));
   if (s.edges[i].empty()) {
-    route_local(pts, hl, vl, r);
+    route_local(s.tracks, pts, r);
     return r;
   }
   runs.clear();
@@ -1472,7 +1470,7 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
     if (h) runs.push_back({true, g.node_y(a), g.node_x(a), g.node_x(b), l});
     else runs.push_back({false, g.node_x(a), g.node_y(a), g.node_y(b), l});
   });
-  route_pins(g.grid(), runs, pts, hl, vl, static_cast<std::uint32_t>(net), r);
+  route_pins(g.grid(), s.tracks, runs, pts, static_cast<std::uint32_t>(net), r);
   return r;
 }
 
@@ -1507,12 +1505,12 @@ void set_local(GlobalRouter::State& s, Id net, const LocalWires& w) {
   old = w;
 }
 
-/// The wires of a net inside one GCell, from its real_route().
-LocalWires local_wires(const GlobalRouter::State& s, const LocalRoute& r, Id net) {
+/// The wires of a net inside GCell `node`, from its real_route(). (A track
+/// may lie just outside the GCell.)
+LocalWires local_wires(const GlobalRouter::State& s, const LocalRoute& r, Id net, int node) {
   LocalWires w;
   if (!s.edges[static_cast<std::size_t>(net)].empty() || r.wires.empty()) return w;
-  const auto [x, y] = s.g.grid().bin_of(r.wires.front().a);
-  w.node = s.g.node(x, y);
+  w.node = node;
   for (const WireSegment& q : r.wires) {
     w.h += static_cast<std::uint32_t>(q.b.x - q.a.x);
     w.v += static_cast<std::uint32_t>(q.b.y - q.a.y);
@@ -1531,9 +1529,9 @@ LocalWires measure_net(GlobalRouter::State& s, const Design& d, Id net) {
   // must still see that.
   thread_local std::vector<int> nodes;
   s.place[i] = 0;
-  const LocalWires w = s.local_h.empty() ? LocalWires{} : local_wires(s, r, net);
-  if (!net_live(d, net)) return w;
+  if (!net_live(d, net)) return {};
   pin_nodes(d, s.g, net, nodes);
+  const LocalWires w = s.local_h.empty() || nodes.size() != 1 ? LocalWires{} : local_wires(s, r, net, nodes[0]);
   if (pin_key(nodes) == s.key[i]) s.place[i] = place_key(d, net);
   return w;
 }
@@ -1557,7 +1555,7 @@ void take_all_local(GlobalRouter::State& s, const Design& d) {
     for (std::size_t n = lo; n < hi; ++n) {
       if (!net_live(d, static_cast<Id>(n))) continue;
       pin_nodes(d, s.g, static_cast<Id>(n), pins);
-      if (pins.size() == 1) s.local[n] = local_wires(s, real_route(d, s, static_cast<Id>(n)), static_cast<Id>(n));
+      if (pins.size() == 1) s.local[n] = local_wires(s, real_route(d, s, static_cast<Id>(n)), static_cast<Id>(n), pins[0]);
     }
   });
   for (const LocalWires& w : s.local) add_local(s, w, 1);
@@ -2192,6 +2190,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   warn_grid_options(design, o, grid);
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
+  s.tracks = TrackMap(design, s.g.stack(), s.g.h_layers(), s.g.v_layers());
   const std::size_t nn = design.num_nets();
   s.edges.assign(nn, {});
   s.layers.assign(nn, {});

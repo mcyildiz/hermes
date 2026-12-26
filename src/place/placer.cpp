@@ -17,6 +17,7 @@
 #include "hermes/place/region_placer.hpp"
 #include "hermes/place/wirelength.hpp"
 #include "hermes/track/run_tracker.hpp"
+#include "density_screen.hpp"
 #include "row_area.hpp"
 
 namespace hermes {
@@ -120,6 +121,50 @@ class NesterovPlacer {
       set_charge(k, w_[k], h_[k], each / (w_[k] * h_[k]));
     }
     nonfiller_charge_ = rt * macro_area_ + inflated;
+  }
+
+  const RowArea& rows() const { return rows_; }
+
+  /// Limits the density as `s` says (call set_inflation() and
+  /// update_objective() after it). Returns the share of the room that takes.
+  double set_screen(const DensityScreen& s) {
+    const double rt = opts_.target_density, bin = solver_->bin_area();
+    fixed_charge_ = base_charge_;
+    reserved_ = base_reserved_;
+    if (s.empty()) return 0.0;
+    double area = 0.0;
+    int count = 0;
+    for (int k = 0; k < num_cells_; ++k)
+      if (!macro_[k]) area += (w_[k] + pad_) * h_[k], ++count;
+    if (count == 0) return 0.0;
+    constexpr double kLeast = 0.1;  // of the target density
+    gp::ElectrostaticSystem setup(rows_.core, solver_->nx(), solver_->ny());  // geometry helper only
+    std::vector<double> less(fixed_charge_.size(), 0.0);  // density taken away, times bin area
+    for (int y = 0; y < s.grid.ny(); ++y)
+      for (int x = 0; x < s.grid.nx(); ++x) {
+        const std::size_t i = s.grid.index(x, y);
+        const double limit = std::max(kLeast * rt, s.cells_per_area[i] * area / count);
+        const double take = (rt - limit) * (1.0 - s.macro_share[i]);
+        if (take <= 0.0) continue;
+        const Rect a = s.grid.bin_rect(x, y), &c = rows_.core;
+        const Rect q{std::max(a.xlo, c.xlo), std::max(a.ylo, c.ylo), std::min(a.xhi, c.xhi), std::min(a.yhi, c.yhi)};
+        if (q.xhi <= q.xlo || q.yhi <= q.ylo) continue;
+        setup.add_rect_to(less, static_cast<double>(q.xlo), static_cast<double>(q.ylo), static_cast<double>(q.xhi), static_cast<double>(q.yhi), take);
+      }
+    double total = 0.0;
+    for (std::size_t b = 0; b < less.size(); ++b) {
+      const double open = std::max(0.0, bin - cover_[b]);
+      // Density regions may have taken some already.
+      less[b] = std::max(0.0, less[b] * open / bin - (base_charge_[b] - rt * cover_[b]));
+      total += less[b];
+    }
+    // The cells must still fit easily.
+    constexpr double kMostRoom = 0.7;
+    const double room = std::max(0.0, rt * (free_area_ - macro_area_) - reserved_ - area);
+    const double f = total > 0.0 ? std::min(1.0, kMostRoom * room / total) : 0.0;
+    for (std::size_t b = 0; b < less.size(); ++b) fixed_charge_[b] += f * less[b];
+    reserved_ += f * total;
+    return room > 0.0 ? f * total / room : 0.0;
   }
 
   /// Takes over changed net weights and inflation (call after either
@@ -294,6 +339,9 @@ class NesterovPlacer {
     raise_density();
     for (std::size_t b = 0; b < cover.size(); ++b) fixed_charge_[b] = opts_.target_density * cover[b];
     limit_regions(setup, cover);
+    cover_ = std::move(cover);
+    base_charge_ = fixed_charge_;
+    base_reserved_ = reserved_;
     set_padding();
     charge_.assign(fixed_charge_.size(), 0.0);
   }
@@ -679,6 +727,8 @@ class NesterovPlacer {
   std::vector<double> fixed_charge_, charge_, metric_charge_;
   RowArea rows_;                       // where cells can be placed
   double core_area_ = 0, free_area_ = 0, macro_area_ = 0;
+  std::vector<double> cover_, base_charge_;  // area under fixed cells and off the rows; fixed_charge_ without the screen
+  double base_reserved_ = 0;
   double reserved_ = 0;                // capacity taken by density limits
   double pad_ = 0, pad_share_ = 1;     // std-cell padding (DBU), share of it that fits
   double nonfiller_charge_ = 0;
@@ -751,7 +801,9 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   std::optional<CongestionMap> map;
   if (router) map.emplace(router->make_map(design));
 
-  const bool pin_density = opts_.pin_density && opts_.routability_interval > 0;  // routability=0: no congestion feedback at all
+  // routability=0: no congestion feedback at all
+  const bool pin_density = opts_.pin_density && opts_.routability_interval > 0;
+  const bool screen = opts_.screen && opts_.routability_interval > 0;
   PlacementResult res;
   res.instances = static_cast<std::size_t>(
       std::count_if(design.cells().begin(), design.cells().end(),
@@ -779,6 +831,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     double gp_done = 0.0;
     DivergenceCheck diverged;
     int last_check = 0;  // pin density
+    int last_screen = -opts_.screen_interval;
     for (int it = 1; it <= opts_.max_iterations; ++it) {
       if (ctl && ctl->cancelled()) {
         res.cancelled = true;
@@ -822,6 +875,18 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
           gp.set_inflation(state_.inflation);
           changed = true;
         }
+        clock.stage("global placement");
+      }
+      if (router && screen && gp.overflow() < opts_.screen_start_overflow && gp.overflow() > opts_.screen_stop_overflow &&
+          it - last_screen >= opts_.screen_interval) {
+        clock.stage("density screen");
+        last_screen = it;
+        gp.write_back();
+        const DensityScreen s = density_screen(design, router->empty_graph(design), gp.rows(), opts_.screen_window, opts_.screen_usable);
+        const double used = gp.set_screen(s);
+        gp.set_inflation(state_.inflation);
+        changed = true;
+        HLOG_VERBOSE(log_rd, "density screen: nets = {:.3g} * cells^{:.3f}, takes {:.1f}% of the free room", s.rent_c, s.rent_p, 100.0 * used);
         clock.stage("global placement");
       }
       if (router && pin_density && res.pin_density_rounds < opts_.pin_density_rounds &&

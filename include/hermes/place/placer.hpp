@@ -73,6 +73,17 @@ struct PlacerOptions {
   int pin_density_window = 32;               ///< Largest window side, GCells.
   double pin_density_usable = 0.85;          ///< Share of the tracks counted (DenseSpotOptions::usable).
 
+  /// Density screen: from early in global placement, areas get a lower
+  /// density limit where the cells they could hold have more nets than the
+  /// tracks inside and leading out can take (src/place/density_screen.hpp).
+  /// Mostly areas between macros. Needs a router and routability_interval > 0.
+  bool screen = true;
+  double screen_start_overflow = 0.8;  ///< Set up below this density overflow, then updated
+  double screen_stop_overflow = 0.15;  ///< every screen_interval iterations down to this one.
+  int screen_interval = 25;
+  int screen_window = 32;              ///< Largest area looked at, GCells per side.
+  double screen_usable = 0.8;          ///< Share of the tracks counted on.
+
   bool legalize = true;
   /// Mixed-size refinement: once macro legalization has fixed the macros,
   /// std cells still sitting on them would be pushed off by the legalizer

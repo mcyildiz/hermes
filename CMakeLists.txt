@@ -55,6 +55,7 @@ add_library(hermes_core
   src/db/synthetic.cpp
   src/timing/sta.cpp
   src/place/congestion.cpp
+  src/place/density_screen.cpp
   src/place/electrostatics.cpp
   src/place/row_area.cpp
   src/place/placer.cpp

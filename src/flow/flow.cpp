@@ -140,6 +140,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.end_array();
   j.kv("pg_mar_factor", o.router.pg_mar_factor);
   j.kv("stacked_via_tracks", o.router.stacked_via_tracks);
+  j.kv("m1_gcells", o.router.m1_gcells).kv("m1_length", o.router.m1_length).kv("m1_in_dbu", o.router.m1_in_dbu);
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);
   j.kv("stall_min_gain", o.router.stall_min_gain).kv("chunk_nets", o.router.chunk_nets);
   j.end_object();

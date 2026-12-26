@@ -18,8 +18,11 @@ void prim(std::span<const TreePoint> p, std::vector<std::pair<int, int>>& edges)
   edges.clear();
   const std::size_t n = p.size();
   if (n < 2) return;
-  std::vector<int> best(n), parent(n, 0);
-  std::vector<char> in(n, 0);
+  thread_local std::vector<int> best, parent;
+  thread_local std::vector<char> in;
+  best.resize(n);
+  parent.assign(n, 0);
+  in.assign(n, 0);
   in[0] = 1;
   for (std::size_t j = 1; j < n; ++j) best[j] = tree_dist(p[0], p[j]);
   for (std::size_t step = 1; step < n; ++step) {
@@ -79,7 +82,14 @@ NetTree iterated_one_steiner(std::span<const TreePoint> pins) {
     return s;
   };
   long long len = t.length();
-  while (t.steiner_points() < t.pins - 2) {
+  const long long least = xs.back() - xs.front() + ys.back() - ys.front();
+  while (len > least && t.steiner_points() < t.pins - 2) {
+    if (t.pins == 3) {  // the point between them
+      t.pts.push_back({std::max(std::min(pins[0].x, pins[1].x), std::min(std::max(pins[0].x, pins[1].x), pins[2].x)),
+                       std::max(std::min(pins[0].y, pins[1].y), std::min(std::max(pins[0].y, pins[1].y), pins[2].y))});
+      prim(t.pts, t.edges);
+      break;
+    }
     long long best = len;
     TreePoint at{};
     trial = t.pts;
@@ -101,7 +111,7 @@ NetTree iterated_one_steiner(std::span<const TreePoint> pins) {
   }
   // Four pins need at most two points; adding them one by one can miss the
   // best pair. No tree is shorter than the pins' half-perimeter.
-  if (pins.size() == 4 && len > xs.back() - xs.front() + ys.back() - ys.front()) {
+  if (pins.size() == 4 && len > least) {
     const std::size_t nx = xs.size(), n = nx * ys.size();
     long long best = len;
     std::pair<TreePoint, TreePoint> at;

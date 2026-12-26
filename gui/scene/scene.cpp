@@ -501,9 +501,11 @@ void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Insta
     if (std::any_of(vs.begin(), vs.end(), [&](const RouteShapes::Via& v) {
           return (v.x == q.x && v.y == q.y) || joined(v.lo, v.hi, v.x, v.y, v.x, v.y);
         }) ||
-        (!boxes.empty() && std::any_of(ws.begin(), ws.end(), [&](const RouteShapes::Wire& w) {
+        std::any_of(ws.begin(), ws.end(), [&](const RouteShapes::Wire& w) {
+          // Without shapes: a point on M1.
+          if (boxes.empty()) return w.layer == 0 && w.x <= q.x && q.x <= w.x1() && w.y <= q.y && q.y <= w.y1();
           return joined(w.layer, w.layer, w.x, w.y, w.x1(), w.y1());
-        })))
+        }))
       continue;
     Point to;
     Dbu best = std::numeric_limits<Dbu>::max();

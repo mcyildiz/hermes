@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "hermes/config/config.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/job.hpp"
@@ -105,6 +106,13 @@ GlobalRouterOptions opts_wires_only() {
   return o;
 }
 
+/// The same without short wires on M1: the route reaches every pin's GCell.
+GlobalRouterOptions opts_no_m1() {
+  GlobalRouterOptions o = opts();
+  o.m1_gcells = 0.0;
+  return o;
+}
+
 std::vector<int> pin_nodes(const Design& d, const RouteGraph& g, Id n) {
   std::vector<int> v;
   for (Id p : d.net_pins(n)) {
@@ -116,11 +124,24 @@ std::vector<int> pin_nodes(const Design& d, const RouteGraph& g, Id n) {
   return v;
 }
 
-/// Every pin GCell of the net is connected by its route edges.
+bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v, const TrackMap* t = nullptr);
+
+/// The net's route edges connect its pin GCells. Pins of GCells they do not
+/// reach are joined by real wires, on M1.
 bool connected(const Design& d, const GlobalRouter& r, Id n) {
   const RouteGraph& g = *r.graph();
-  const auto pins = pin_nodes(d, g, n);
+  auto pins = pin_nodes(d, g, n);
   if (pins.size() < 2) return r.net_edges(n).empty();
+  std::set<int> reached;
+  for (std::uint32_t e : r.net_edges(n)) reached.insert({g.ends(e).first, g.ends(e).second});
+  if (std::erase_if(pins, [&](int q) { return !reached.count(q); }) > 0) {
+    const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    r.net_shapes(d, n, w, &v);
+    if (std::none_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; }) || !local_net_ok(d, n, w, v, &t)) return false;
+    if (pins.empty()) return r.net_edges(n).empty();
+  }
   std::vector<int> par(g.num_nodes());
   std::iota(par.begin(), par.end(), 0);
   auto find = [&](int a) {
@@ -472,7 +493,9 @@ void test_stacked_vias() {
   CHECK(stacked_via_demand(p, st, BinGrid(p.die(), 100, 1), 1) == 1.0);  // no more than its track
 
   Design d = make(8000);
-  GlobalRouter r(opts()), off(opts_wires_only());
+  GlobalRouterOptions no_vias = opts_no_m1();
+  no_vias.stacked_via_tracks = false;
+  GlobalRouter r(opts_no_m1()), off(no_vias);
   r.route(d);
   off.route(d);
   const auto counted = [&](const GlobalRouter& gr) {
@@ -693,7 +716,7 @@ void pile_up(Design& d, int points, Dbu radius) {
 // window at a time; and no routing has less overflow than they say.
 void test_dense_spots() {
   Design d = make(8000, 900);
-  GlobalRouter r(opts());
+  GlobalRouter r(opts_no_m1());
   pile_up(d, 5, d.die().width() / 10);
   const DenseSpots found = r.dense_spots(d);
   CHECK(!found.spots.empty());
@@ -729,7 +752,7 @@ void test_dense_spots() {
   // Left alone at the pins, the router ends sooner and about as good; the
   // result does not depend on the threads.
   CHECK(all_connected(d, r) && usage_consistent(d, r));
-  GlobalRouterOptions o = opts();
+  GlobalRouterOptions o = opts_no_m1();
   o.dense_spot_size = 0;
   GlobalRouter off(o);
   const GlobalRouteResult plain = off.route(d);
@@ -812,7 +835,7 @@ void test_pin_density_feedback() {
   const auto place = [](bool on, int threads, PlacementResult& res) {
     par::set_num_threads(threads);
     Design d = make(3000, 1700);
-    GlobalRouter r(opts());
+    GlobalRouter r(opts_no_m1());
     PlacerOptions po;
     po.timing_interval = 0;
     po.keep_placed = false;
@@ -990,7 +1013,12 @@ void test_region_reroute_keeps_outside() {
   }
   CHECK(outside_same);
   CHECK(usage_consistent(d, r));
-  // Moved pins stayed inside the area, so every net is connected again.
+  // Moved pins stayed inside the area, so every net is connected again. Only
+  // pins outside that were joined on M1 to one that moved wait for update().
+  std::size_t open = 0;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) open += !connected(d, r, n);
+  CHECK(open <= res.nets_skipped && open < 5);
+  r.update(d);
   CHECK(all_connected(d, r));
 }
 
@@ -1144,8 +1172,8 @@ void test_shapes_match_routes() {
       for (std::size_t k = 0; k < std::min(w.size(), sw.size()); ++k) {
         const auto& q = sw[k];
         differ += o + Point{q.x, q.y} != w[k].a || o + Point{q.x1(), q.y1()} != w[k].b || q.layer != w[k].layer || q.length <= 0;
-        // M2 also has the short pieces to pins that are off the tracks.
-        wrong_dir += (q.layer != 1 && (sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0)) || !sh->stack().layers[q.layer].routable;
+        // M2 also has the short pieces to pins that are off the tracks; wires on M1 run both ways.
+        wrong_dir += (q.layer > 1 && (sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0)) || (q.layer > 0 && !sh->stack().layers[q.layer].routable);
         wl[q.layer] += static_cast<double>(q.length);
         ++count[q.layer];
       }
@@ -1181,7 +1209,9 @@ bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<W
   for (const WireSegment& q : w) {
     const bool h = q.a.y == q.b.y;
     const LayerInfo& l = g.stack().layers[static_cast<std::size_t>(q.layer)];
-    if ((l.dir == LayerDir::Horizontal) == h) {
+    // Short wires on M1 run both ways.
+    if (q.layer == 0 && t.axis(h, 0).on(h ? q.a.y : q.a.x)) continue;
+    if (q.layer > 0 && (l.dir == LayerDir::Horizontal) == h) {
       if (!t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) return false;
       continue;
     }
@@ -1199,7 +1229,7 @@ bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<W
 /// are in one piece and no two wires overlap. Wires of one layer that cross or
 /// touch are connected. Pins are points on layer 0; with `t`, pins with shapes
 /// are joined on the layer and at the point pin_spot() chose.
-bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v, const TrackMap* t = nullptr) {
+bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v, const TrackMap* t) {
   std::vector<std::size_t> up(w.size() + v.size());
   std::iota(up.begin(), up.end(), std::size_t{0});
   auto find = [&](std::size_t a) {
@@ -1225,7 +1255,7 @@ bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, co
     const PinSpot s = t ? spot_of(d, *t, p) : PinSpot{pin_location(d, p)};
     for (std::size_t i = 0; i < v.size(); ++i)
       if (v[i].from <= s.layer && s.layer <= v[i].to && v[i].at == s.at) at = find(w.size() + i);
-    for (std::size_t k = 0; k < w.size() && s.layer > 0; ++k)
+    for (std::size_t k = 0; k < w.size(); ++k)
       if (w[k].layer == s.layer && on(w[k], s.at)) at = find(k);
     if (at == up.size() || (root != up.size() && at != root)) return false;
     root = at;
@@ -1251,7 +1281,7 @@ void test_nets_inside_one_gcell() {
     std::uint64_t vias = 0;
     for (std::size_t n = 0; n < d.num_nets(); ++n) {
       const Id net = static_cast<Id>(n);
-      if (d.net(net).removed || d.net_pins(net).size() < 2 || pin_nodes(d, g, net).size() != 1) continue;
+      if (d.net(net).removed || d.net_pins(net).size() < 2 || !gr.net_edges(net).empty()) continue;
       w.clear();
       v.clear();
       gr.net_shapes(d, net, w, &v);
@@ -1320,6 +1350,125 @@ void test_nets_inside_one_gcell() {
   fresh.route(d);
   const GlobalRouteResult t3 = check(fresh);
   CHECK(t2.local_nets == t3.local_nets && t2.local_wirelength == t3.local_wirelength && t2.local_vias == t3.local_vias);
+}
+
+// Pins closer than the limit are joined on M1 if one of them is on M1, never
+// two higher ones; no tracks are counted for that; the limit is an option.
+void test_short_wires_on_m1() {
+  // A row of cells, one pin each in the middle, at `at` with pin shapes on layer `layer`.
+  struct P {
+    Point at;
+    int layer;
+  };
+  const auto route = [](const std::vector<P>& pins, const std::string& limit, std::vector<WireSegment>& w, std::vector<ViaShape>& v, bool lef = false) {
+    Design d("m1");
+    d.set_die({0, 0, 40000, 40000});
+    d.set_row_height(1000);
+    if (lef) {
+      std::vector<RoutingLayer> ls;
+      for (int i = 0; i < 6; ++i) {
+        RoutingLayer m;
+        m.name = "M" + std::to_string(i + 1);
+        m.dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+        m.pitch = 100;
+        m.width = 50;
+        ls.push_back(m);
+      }
+      d.set_routing_layers(ls);
+      std::vector<Row> rows;
+      for (int i = 0; i < 40; ++i) {
+        Row row;
+        row.origin = {0, i * 1000};
+        row.site_width = row.site_step = 100;
+        row.site_height = 1000;
+        row.num_sites = 400;
+        rows.push_back(row);
+      }
+      d.set_rows(rows);
+    }
+    auto shapes = std::make_shared<PinShapes>();
+    for (int l = 0; l < 4; ++l) {
+      const PinShapes::Box b{-60, -60, 60, 60, l};
+      shapes->add({&b, 1});
+    }
+    if (lef) d.set_pin_shapes(shapes);
+    const Id net = d.add_net("n");
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+      const Id c = d.add_cell("c" + std::to_string(i), 100, 1000);
+      d.move_cell(c, {pins[i].at.x, pins[i].at.y / 1000 * 1000});
+      const Id p = d.connect(c, net, "A", {0, pins[i].at.y % 1000});
+      if (lef) d.set_pin_shape(p, pins[i].layer);
+    }
+    d.flush();
+    Config c;
+    c.edit<GlobalRouterOptions>() = opts(10);  // GCells of 4000
+    c.set("gr.user.m1_length", limit, "test");
+    GlobalRouter r(c.of<GlobalRouterOptions>());
+    const GlobalRouteResult res = r.route(d);
+    w.clear();
+    v.clear();
+    r.net_shapes(d, net, w, &v);
+    const TrackMap t(d, r.graph()->stack(), r.graph()->h_layers(), r.graph()->v_layers());
+    CHECK(local_net_ok(d, net, w, v, &t) && on_tracks(d, *r.graph(), net, w));
+    CHECK(r.net_edges(net).empty() || res.gcell_wirelength > 0);
+    return std::all_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; });
+  };
+  std::vector<WireSegment> w;
+  std::vector<ViaShape> v;
+  // In one GCell, and across a border.
+  CHECK(route({{{1000, 500}, 0}, {{3000, 700}, 0}}, "1x", w, v) && v.empty());
+  CHECK(route({{{3000, 500}, 0}, {{5000, 700}, 0}}, "1x", w, v) && v.empty());
+  // Too far; the limit as a length, and off.
+  CHECK(!route({{{3000, 500}, 0}, {{7500, 700}, 0}}, "1x", w, v) && v.size() >= 2);
+  CHECK(route({{{3000, 500}, 0}, {{7500, 700}, 0}}, "1.5x", w, v) && v.empty());
+  CHECK(route({{{3000, 500}, 0}, {{11500, 700}, 0}}, "9000dbu", w, v) && v.empty());
+  CHECK(!route({{{3000, 500}, 0}, {{5000, 700}, 0}}, "2000dbu", w, v));
+  CHECK(!route({{{1000, 500}, 0}, {{1500, 500}, 0}}, "0", w, v));
+  // M1 to M2 has one via, M2 to M2 no wire on M1.
+  CHECK(route({{{3000, 500}, 0}, {{5000, 500}, 1}}, "1x", w, v, true) && v.size() == 1 && v[0].from == 0 && v[0].to == 1);
+  route({{{3000, 500}, 1}, {{5000, 500}, 1}}, "1x", w, v, true);
+  CHECK(!w.empty() && std::none_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; }));
+  // Two higher pins with one on M1 between them.
+  CHECK(route({{{3000, 500}, 1}, {{3500, 500}, 0}, {{4500, 500}, 2}}, "1x", w, v, true));
+  // The rails between two rows are on M1.
+  CHECK(!route({{{3000, 900}, 0}, {{3000, 1100}, 0}}, "1x", w, v, true));
+  CHECK(route({{{3000, 900}, 0}, {{3000, 1100}, 0}}, "1x", w, v, false));
+  // Three pins, one far away: the close two on M1, one route for the third.
+  route({{{3000, 500}, 0}, {{5000, 700}, 0}, {{30000, 700}, 0}}, "1x", w, v);
+  CHECK(std::any_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; }));
+
+  // The option's text.
+  const auto text = [](const std::string& t) {
+    Config c;
+    c.set("gr.user.m1_length", t, "test");
+    const GlobalRouterOptions o = c.of<GlobalRouterOptions>();
+    return std::tuple(o.m1_gcells, o.m1_length, o.m1_in_dbu);
+  };
+  CHECK(text("0.5x") == std::tuple(0.5, 0.0, false) && text("1.5 um") == std::tuple(0.0, 1.5, false) && text("300dbu") == std::tuple(0.0, 300.0, true));
+  CHECK(text("0") == std::tuple(0.0, 0.0, false));
+  for (const char* bad : {"5", "x", "-1x", "1mm", ""}) {
+    bool thrown = false;
+    try {
+      text(bad);
+    } catch (const std::exception&) {
+      thrown = true;
+    }
+    CHECK(thrown);
+  }
+
+  // A whole design: fewer vias and wires in the GCell graph; the check for
+  // dense spots leaves out the nets M1 joins.
+  Design d = make(8000);
+  GlobalRouter on(opts()), off(opts_no_m1());
+  const GlobalRouteResult a = on.route(d), b = off.route(d);
+  CHECK(all_connected(d, on) && all_connected(d, off));
+  CHECK(a.vias < 0.9 * static_cast<double>(b.vias) && a.gcell_wirelength < b.gcell_wirelength && a.wirelength < 1.02 * b.wirelength);
+  std::printf("  M1: vias %llu -> %llu, wirelength %.4g -> %.4g, in the graph %.4g -> %.4g\n", (unsigned long long)b.vias, (unsigned long long)a.vias, b.wirelength,
+              a.wirelength, b.gcell_wirelength, a.gcell_wirelength);
+  CHECK(!off.routes_current(d) || !(GlobalRouter(opts()).routes_current(d)));
+  Design p = make(8000, 900);
+  pile_up(p, 5, p.die().width() / 10);
+  CHECK(on.dense_spots(p).overflow < off.dense_spots(p).overflow);
 }
 
 // Nets over several GCells: the real wires join all pins, stay in the GCells
@@ -1508,6 +1657,10 @@ void test_pins_on_their_layers() {
   check(r);
   // The graph's routes depend on the layer a pin is joined on, not on where
   // in its shape.
+  // (Not with M1: a pin's place in its shape decides what it is close to.)
+  GlobalRouter s(opts_no_m1());
+  s.route(d);
+  check(s);
   Design points = make(8000);
   auto small = std::make_shared<PinShapes>();
   for (int l : {0, 0, 2, 4, 3, 5}) {
@@ -1516,9 +1669,9 @@ void test_pins_on_their_layers() {
   }
   points.set_pin_shapes(small);
   for (Id p = 0; p < static_cast<Id>(points.num_pins()); ++p) points.set_pin_shape(p, p % 7 - 1);
-  GlobalRouter q(opts());
+  GlobalRouter q(opts_no_m1());
   q.route(points);
-  CHECK(routes(d, r) == routes(points, q));
+  CHECK(routes(d, s) == routes(points, q));
   for (Id c = 0; c < static_cast<Id>(d.num_cells()); c += 5)
     if (d.cell(c).movable()) d.move_cell(c, d.cell(c).loc + Point{70, 0});
   d.flush();
@@ -2040,6 +2193,7 @@ int main(int argc, char** argv) {
       {"shapes_match_routes", test_shapes_match_routes},
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},
       {"wires_reach_pins", test_wires_reach_pins},
+      {"short_wires_on_m1", test_short_wires_on_m1},
       {"pin_spot", test_pin_spot},
       {"pins_on_their_layers", test_pins_on_their_layers},
       {"dense_spots", test_dense_spots},

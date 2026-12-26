@@ -214,6 +214,7 @@ DenseSpots find_dense_spots(const Design& d, const RouteGraph& g, const DenseSpo
         }
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
+        if (o.drop) o.drop(net, out);
       },
       o, high);
 }

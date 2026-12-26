@@ -2,6 +2,7 @@
 // nets and regions, change-tracking updates, trials, cancellation, 3-D usage.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1230,6 +1231,98 @@ void test_pattern_overlap_shortens_wires() {
   for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) CHECK(connected(d, joint, n));
 }
 
+// The layers of a net are chosen together: nets get the vias they need and no
+// more where tracks are free, and layers never overflow where the graph does not.
+void test_layers_of_whole_nets() {
+  Design d = make(3000);
+  GlobalRouterOptions o = opts();
+  o.layer_fill = o.layer_length = 0;  // vias only
+  GlobalRouter r(o);
+  const GlobalRouteResult res = r.route(d);
+  const RouteGraph& g = *r.graph();
+  CHECK(res.total_overflow == 0 && res.layer_overflow == 0);
+  // Exhaustive for nets of up to 6 edges: no other choice of layers has fewer
+  // vias, except where a cheaper layer is full.
+  auto vias = [&](std::span<const std::uint32_t> E, const std::vector<int>& L, const std::vector<int>& pins) {
+    std::vector<std::array<int, 3>> at;  // node, lowest, highest
+    auto touch = [&](int n, int l) {
+      for (auto& a : at)
+        if (a[0] == n) {
+          a[1] = std::min(a[1], l);
+          a[2] = std::max(a[2], l);
+          return;
+        }
+      at.push_back({n, l, l});
+    };
+    for (int p : pins) touch(p, 0);
+    for (std::size_t k = 0; k < E.size(); ++k) {
+      touch(g.ends(E[k]).first, L[k]);
+      touch(g.ends(E[k]).second, L[k]);
+    }
+    int v = 0;
+    for (const auto& a : at) v += a[2] - a[1];
+    return v;
+  };
+  int checked = 0, worse = 0;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    const auto E = r.net_edges(n);
+    if (E.empty() || E.size() > 6) continue;
+    const auto pins = pin_nodes(d, g, n);
+    const auto now = r.net_layers(n);
+    const std::vector<int> mine(now.begin(), now.end());
+    const int have = vias(E, mine, pins);
+    std::vector<std::size_t> pick(E.size(), 0);
+    for (bool more = true; more;) {
+      std::vector<int> L(E.size());
+      bool fits = true;
+      for (std::size_t k = 0; k < E.size(); ++k) {
+        L[k] = g.layers_of(E[k])[pick[k]];
+        fits = fits && (L[k] == mine[k] || static_cast<float>(g.layer_use(L[k], E[k]) + 1) <= g.layer_cap(L[k], E[k]));
+      }
+      worse += fits && vias(E, L, pins) < have;
+      more = false;
+      for (std::size_t k = 0; k < E.size() && !more; ++k) {
+        more = ++pick[k] < g.layers_of(E[k]).size();
+        if (!more) pick[k] = 0;
+      }
+    }
+    ++checked;
+  }
+  CHECK(checked > 500);
+  CHECK(worse == 0);
+
+  // Another round keeps the wires, and about the same vias or fewer.
+  Design c = make(20000, 1100);
+  GlobalRouter one(opts());
+  o = opts();
+  o.layer_passes = 1;
+  GlobalRouter two(o);
+  const GlobalRouteResult a = one.route(c), b = two.route(c);
+  CHECK(a.gcell_wirelength == b.gcell_wirelength && static_cast<double>(b.vias) <= 1.01 * static_cast<double>(a.vias));
+  CHECK(a.layer_overflow <= a.total_overflow + 1e-3);
+  CHECK(usage_consistent(c, two));
+}
+
+// Shortening keeps every net connected, saves wire and never adds overflow.
+void test_shorten_wires() {
+  Design d = make(20000, 1100);
+  GlobalRouterOptions o = opts();
+  o.shorten_passes = 0;
+  GlobalRouter off(o);
+  o.shorten_passes = 2;
+  GlobalRouter on(o);
+  const GlobalRouteResult a = off.route(d), b = on.route(d);
+  std::fprintf(stderr, "  GCell wire %.6g -> %.6g, overflow %.1f -> %.1f\n", a.gcell_wirelength, b.gcell_wirelength, a.total_overflow,
+               b.total_overflow);
+  CHECK(b.gcell_wirelength < a.gcell_wirelength);
+  CHECK(b.total_overflow <= a.total_overflow);
+  CHECK(all_connected(d, on));
+  CHECK(usage_consistent(d, on));
+  // With layers already there, they stay complete.
+  on.run_stage(d, RouteStage::RipupReroute);
+  CHECK(on.complete() && usage_consistent(d, on) && all_connected(d, on));
+}
+
 void test_route_stages() {
   Design d = make(3000, 1300);
   GlobalRouter full(opts()), r(opts());
@@ -1298,6 +1391,8 @@ int main(int argc, char** argv) {
       {"congested_reroute_deterministic", test_congested_reroute_deterministic},
       {"region_reroute_never_adds_overflow", test_region_reroute_never_adds_overflow},
       {"rip_up_and_reroute_reduces_overflow", test_rip_up_and_reroute_reduces_overflow},
+      {"layers_of_whole_nets", test_layers_of_whole_nets},
+      {"shorten_wires", test_shorten_wires},
       {"reroute_connections", test_reroute_connections},
       {"reroute_nets_changes_only_scope", test_reroute_nets_changes_only_scope},
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},

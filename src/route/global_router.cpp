@@ -385,6 +385,7 @@ struct Ctx {
   const GlobalRouterOptions& o;
   float pen;
   const float* cost = nullptr;  ///< Optional: present_cost() of every edge the search can reach.
+  bool plain = false;           ///< Wire length only (plain_cost()), for shorten_stage(); `cost` holds it.
 };
 
 /// How full an edge would be, 0 to 1, with `over` tracks more than it has
@@ -407,9 +408,16 @@ inline float present_cost(const RouteGraph& g, float pen, std::uint32_t e, std::
   if (over > 0.0f) cost += pen * over;
   return cost;
 }
+/// Cost of one more track where only length matters: an edge without a free
+/// track is closed, and fuller edges lose ties.
+inline float plain_cost(const RouteGraph& g, std::uint32_t e, std::int32_t use) {
+  const float over = static_cast<float>(use) + 1.0f - g.cap(e);
+  return over > 1e-4f ? 1e6f : 1.0f + 1e-3f * fullness(over);
+}
 inline float edge_cost(const Ctx& c, std::uint32_t e) {
   const std::uint32_t own = c.sc.estamp[e] - c.sc.es;
   if (own == 0) return 0.0f;                                             // already part of this net
+  if (own == 1 && c.plain) return plain_cost(c.g, e, c.g.use(e) - 1);
   if (own == 1) return present_cost(c.g, c.pen, e, c.g.use(e) - 1);      // still counted, but being ripped up
   return c.cost ? c.cost[e] : present_cost(c.g, c.pen, e, c.g.use(e));
 }
@@ -507,6 +515,7 @@ bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const in
   auto& heap = sc.heap;
   heap.clear();
   const int tx = g.node_x(target), ty = g.node_y(target);
+  const float bend = static_cast<float>(c.o.maze_bend_cost);
   auto h = [&](int n) { return static_cast<float>(std::abs(g.node_x(n) - tx) + std::abs(g.node_y(n) - ty)); };
   for (int s : sources) {
     if (!w.contains(g.node_x(s), g.node_y(s)) || !F.contains(g.node_x(s), g.node_y(s))) continue;
@@ -529,7 +538,10 @@ bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const in
     }
     auto relax = [&](int m, std::uint32_t e, int hm) {
       if (F.mask && !(*F.mask)[static_cast<std::size_t>(m)]) return;
-      const float nd = dn + edge_cost(c, e);
+      // A turn needs a via. Approximate: only the best way into n is known.
+      const int p = sc.prev[static_cast<std::size_t>(n)];
+      const bool turn = p >= 0 && (p == n - 1 || p == n + 1) != (m == n - 1 || m == n + 1);
+      const float nd = dn + edge_cost(c, e) + (turn ? bend : 0.0f);
       const std::size_t mi = static_cast<std::size_t>(m);
       if (sc.nstamp[mi] != sc.ns || nd < sc.dist[mi]) {
         sc.nstamp[mi] = sc.ns;
@@ -756,9 +768,10 @@ void pick_connections(const RouteGraph& g, Scratch& sc, std::span<const int> pin
 }
 
 /// Joins the parts of a net (kept edges and pins) inside F again, the
-/// smallest part first, each to the part it reaches at the lowest cost.
+/// smallest part first, each to the part it reaches at the lowest cost. False
+/// if that is not possible for less than `limit` per connection.
 bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std::uint32_t> kept, const Region& F,
-                   std::vector<std::uint32_t>& added) {
+                   std::vector<std::uint32_t>& added, float limit = std::numeric_limits<float>::max()) {
   const RouteGraph& g = c.g;
   Scratch& sc = c.sc;
   added.clear();
@@ -835,15 +848,17 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
       stamp[n] = ns;
       dist[n] = 0.0f;
       prev[n] = -1;
-      heap.push(h(x, y), n);
+      if (h(x, y) < limit) heap.push(h(x, y), n);
     }
     int goal = -1;
+    const float bend = static_cast<float>(c.o.maze_bend_cost);
     const std::uint8_t* mask = F.mask ? F.mask->data() : nullptr;
     while (!heap.empty()) {
       const auto [f, n] = heap.pop();
       const int y = n / nx, x = n - y * nx;
       const float dn = dist[n], hn = h(x, y);
       if (f > (dn + hn) * 1.00001f) continue;  // stale
+      if (f >= limit) break;
       if (hn == 0.0f) {
         goal = n;
         break;
@@ -851,7 +866,9 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
       auto relax = [&](int m, std::uint32_t e, int mx, int my) {
         if (mask && !mask[m]) return;
         if (stamp[m] == ns && dist[m] <= dn) return;
-        const float d = dn + edge_cost(c, e);
+        const int p = prev[n];  // a turn needs a via, as in maze_route()
+        const bool turn = p >= 0 && (p == n - 1 || p == n + 1) != (m == n - 1 || m == n + 1);
+        const float d = dn + edge_cost(c, e) + (turn ? bend : 0.0f);
         if (stamp[m] != ns || d < dist[m]) {
           stamp[m] = ns;
           dist[m] = d;
@@ -1024,79 +1041,255 @@ std::vector<TreePoint> tree_points(const RouteGraph& g, std::span<const int> nod
   return p;
 }
 
-/// Greedy layer assignment of a net's unassigned edges, run by run.
-void assign_layers(RouteGraph& g, std::span<const std::uint32_t> edges, std::span<std::uint8_t> layers) {
-  std::vector<std::size_t> hs, vs;
-  for (std::size_t i = 0; i < edges.size(); ++i)
-    if (layers[i] == kNoLayer) (g.is_h(edges[i]) ? hs : vs).push_back(i);
-  // Vertical edges ordered by column, then row.
-  auto vkey = [&](std::size_t i) {
-    const int n = static_cast<int>(edges[i] - g.num_h_edges());
-    return static_cast<long long>(g.node_x(n)) * g.ny() + g.node_y(n);
+/// Layers for the edges of one net, chosen together: dynamic programming over
+/// the net's tree, from the leaves to a root pin. At each GCell a net needs
+/// vias from its lowest to its highest layer there (pins are on layer 0), so
+/// the cost of a layer for one wire depends on the layers next to it.
+///   edge cost = kOver * overflow + layer_fill * fullness^4
+///               + layer_length * |rank - rank for the run's length| / run length
+///   via cost  = 1 per layer
+/// `now`: the layers the edges have and are counted on (kNoLayer: none). With
+/// `keep`, edges that have a layer keep it. Only reads the graph; the result
+/// goes to `out`.
+void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& o, std::span<const int> pins,
+                   std::span<const std::uint32_t> edges, std::span<const std::uint8_t> now, bool keep,
+                   std::vector<std::uint8_t>& out) {
+  constexpr float kFar = 1e18f;
+  constexpr float kOver = 100.0f;
+  const std::size_t E = edges.size();
+  const std::size_t L = static_cast<std::size_t>(g.num_layers());
+  auto at = [](int i) { return static_cast<std::size_t>(i); };
+  out.assign(E, kNoLayer);
+  if (E == 0) return;
+  if (g.h_layers().empty() || g.v_layers().empty()) {
+    // Nothing to choose between; no layer at all for one direction.
+    for (std::size_t i = 0; i < E; ++i)
+      out[i] = keep && now[i] != kNoLayer       ? now[i]
+               : g.layers_of(edges[i]).empty() ? kNoLayer
+                                               : static_cast<std::uint8_t>(g.layers_of(edges[i]).front());
+    return;
+  }
+
+  // The net as a graph on local node ids.
+  thread_local std::vector<std::array<int, 4>> adj;  // edge indices per node
+  thread_local std::vector<std::pair<int, int>> ends;
+  thread_local std::vector<int> deg, order, up, run, run_len;
+  thread_local std::vector<std::uint8_t> pin, tree;
+  sc.next_marks();
+  adj.clear();
+  deg.clear();
+  ends.clear();
+  auto id = [&](int n) {
+    const std::size_t ni = at(n);
+    if (sc.mstamp[ni] != sc.ms) {
+      sc.mstamp[ni] = sc.ms;
+      sc.local[ni] = static_cast<int>(deg.size());
+      deg.push_back(0);
+      adj.push_back({-1, -1, -1, -1});
+    }
+    return sc.local[ni];
   };
-  std::sort(vs.begin(), vs.end(), [&](std::size_t a, std::size_t b) { return vkey(a) < vkey(b); });
-  // One straight run: dynamic programming over (edge, layer) so a run stays
-  // on one layer unless overflow makes a layer change (vias) cheaper.
-  //   edge cost   = 100 * overflow + utilization + 0.25 * |rank - preferred| / len
-  //   layer change = 2 vias per rank step (layers of a direction alternate)
-  std::vector<double> dp, nd;
-  std::vector<std::uint8_t> from;
-  auto do_run = [&](std::span<const std::size_t> run, const std::vector<int>& ls) {
-    if (ls.empty()) return;
-    const int R = static_cast<int>(ls.size());
-    const std::size_t len = run.size();
-    const int pref = std::min(length_tier(static_cast<int>(len)), R - 1);
-    auto cost = [&](std::size_t k, int r) {
-      const int l = ls[static_cast<std::size_t>(r)];
-      const std::uint32_t e = edges[run[k]];
-      const double cap = g.layer_cap(l, e), u = g.layer_use(l, e) + 1.0;
-      const double ovf = u > cap + 1e-4 ? u - cap : 0.0;
-      return 100.0 * ovf + (cap > 0 ? u / cap : 10.0) + 0.25 * std::abs(r - pref) / static_cast<double>(len);
-    };
-    constexpr double kVia = 1.0;
-    dp.assign(static_cast<std::size_t>(R), 0.0);
-    from.assign(len * static_cast<std::size_t>(R), 0);
-    for (int r = 0; r < R; ++r) dp[static_cast<std::size_t>(r)] = cost(0, r);
-    for (std::size_t k = 1; k < len; ++k) {
-      nd.assign(static_cast<std::size_t>(R), 0.0);
-      for (int r = 0; r < R; ++r) {
-        double best = std::numeric_limits<double>::max();
-        int arg = r;
-        for (int q = 0; q < R; ++q) {
-          const double v = dp[static_cast<std::size_t>(q)] + 2.0 * kVia * std::abs(r - q);
-          if (v < best || (v == best && q == r)) {
-            best = v;
-            arg = q;
-          }
+  for (std::size_t i = 0; i < E; ++i) {
+    const auto [a, b] = g.ends(edges[i]);
+    const int la = id(a), lb = id(b);
+    ends.push_back({la, lb});
+    for (int n : {la, lb}) adj[at(n)][at(deg[at(n)]++)] = static_cast<int>(i);
+  }
+  const std::size_t N = deg.size();
+  pin.assign(N, 0);
+  for (int p : pins)
+    if (sc.mstamp[at(p)] == sc.ms) pin[at(sc.local[at(p)])] = 1;
+
+  // Breadth first from a pin: `up` is the edge to the parent (-1: a root).
+  // An edge that closes a loop is not in the tree and gets its layer last.
+  // Straight runs: an edge continues its parent's run, or that of the edge
+  // across the node.
+  up.assign(N, -2);
+  tree.assign(E, 0);
+  run.assign(E, -1);
+  run_len.clear();
+  order.clear();
+  auto grow = [&](int root) {
+    std::size_t q = order.size();
+    up[at(root)] = -1;
+    order.push_back(root);
+    for (; q < order.size(); ++q) {
+      const int v = order[q], pe = up[at(v)];
+      int hr = -1, vr = -1;  // runs through v
+      if (pe >= 0) (g.is_h(edges[at(pe)]) ? hr : vr) = run[at(pe)];
+      for (int k = 0; k < deg[at(v)]; ++k) {
+        const int i = adj[at(v)][at(k)];
+        if (i == pe || tree[at(i)]) continue;
+        const int w = ends[at(i)].first == v ? ends[at(i)].second : ends[at(i)].first;
+        if (up[at(w)] != -2) continue;
+        up[at(w)] = i;
+        tree[at(i)] = 1;
+        int& r = g.is_h(edges[at(i)]) ? hr : vr;
+        if (r < 0) {
+          r = static_cast<int>(run_len.size());
+          run_len.push_back(0);
         }
-        nd[static_cast<std::size_t>(r)] = best + cost(k, r);
-        from[k * static_cast<std::size_t>(R) + static_cast<std::size_t>(r)] = static_cast<std::uint8_t>(arg);
+        run[at(i)] = r;
+        ++run_len[at(r)];
+        order.push_back(w);
       }
-      dp.swap(nd);
-    }
-    int r = 0;
-    for (int q = 1; q < R; ++q)
-      if (dp[static_cast<std::size_t>(q)] < dp[static_cast<std::size_t>(r)]) r = q;
-    for (std::size_t k = len; k-- > 0;) {
-      const int l = ls[static_cast<std::size_t>(r)];
-      ++g.layer_use_vec(l)[edges[run[k]]];
-      layers[run[k]] = static_cast<std::uint8_t>(l);
-      if (k > 0) r = from[k * static_cast<std::size_t>(R) + static_cast<std::size_t>(r)];
     }
   };
-  const std::uint32_t rowlen = static_cast<std::uint32_t>(std::max(1, g.nx() - 1));
-  for (std::size_t a = 0; a < hs.size();) {
-    std::size_t b = a + 1;
-    while (b < hs.size() && edges[hs[b]] == edges[hs[b - 1]] + 1 && edges[hs[b]] % rowlen != 0) ++b;
-    do_run(std::span<const std::size_t>(hs.data() + a, b - a), g.h_layers());
-    a = b;
+  for (std::size_t v = 0; v < N; ++v)
+    if (pin[v] && up[v] == -2) grow(static_cast<int>(v));
+  for (std::size_t v = 0; v < N; ++v)
+    if (up[v] == -2) grow(static_cast<int>(v));
+
+  const float fill = static_cast<float>(o.layer_fill), by_length = static_cast<float>(o.layer_length);
+  auto cost = [&](std::size_t i, std::size_t rank, int l, int len) {
+    const std::uint32_t e = edges[i];
+    if (keep && now[i] != kNoLayer) return now[i] == l ? 0.0f : kFar;
+    const float cap = g.layer_cap(l, e), u = static_cast<float>(g.layer_use(l, e) + (now[i] == l ? 0 : 1));
+    float c = 0.0f;
+    if (u > cap + 1e-4f) c = kOver * (u - cap) + fill;
+    else {
+      const float f = u / cap;
+      c = fill * f * f * f * f;
+    }
+    if (by_length > 0.0f) {
+      const int R = static_cast<int>(g.layers_of(e).size());
+      c += by_length * static_cast<float>(std::abs(static_cast<int>(rank) - std::min(length_tier(len), R - 1))) / static_cast<float>(len);
+    }
+    return c;
+  };
+
+  // below[v][l]: cost of everything under node v, with the edge to its parent
+  // on layer l, that edge included. lo/hi: the vias at v for that choice.
+  thread_local std::vector<float> below;
+  thread_local std::vector<std::uint8_t> lo_at, hi_at;
+  below.assign(N * L, kFar);
+  lo_at.assign(N * L, 0);
+  hi_at.assign(N * L, 0);
+  thread_local std::vector<std::pair<std::uint8_t, std::uint8_t>> roots;  // per root, in order
+  roots.clear();
+  for (std::size_t q = order.size(); q-- > 0;) {
+    const int v = order[q], pe = up[at(v)];
+    std::array<const float*, 4> kid{};
+    std::size_t kids = 0;
+    for (int k = 0; k < deg[at(v)]; ++k) {
+      const int i = adj[at(v)][at(k)];
+      if (i == pe || !tree[at(i)]) continue;
+      const int w = ends[at(i)].first == v ? ends[at(i)].second : ends[at(i)].first;
+      kid[kids++] = below.data() + at(w) * L;
+    }
+    float* const mine = below.data() + at(v) * L;
+    std::uint8_t* const ml = lo_at.data() + at(v) * L;
+    std::uint8_t* const mh = hi_at.data() + at(v) * L;
+    // All ranges of layers [lo, hi] that reach every child.
+    float root_best = std::numeric_limits<float>::max();
+    std::pair<std::uint8_t, std::uint8_t> root_range{0, 0};
+    const std::vector<int>* const own = pe >= 0 ? &g.layers_of(edges[at(pe)]) : nullptr;
+    if (own)
+      for (int l : *own) mine[l] = std::numeric_limits<float>::max();
+    if (own && kids == 1 && !pin[at(v)]) {
+      // A wire passing through or turning: the child's cheapest layer, plus
+      // the vias from there. Sweeps up, then down.
+      const float* const m = kid[0];
+      thread_local std::vector<float> best;
+      thread_local std::vector<std::uint8_t> from;
+      best.assign(m, m + L);
+      from.resize(L);
+      for (std::size_t l = 0; l < L; ++l) {
+        from[l] = static_cast<std::uint8_t>(l);
+        if (l > 0 && best[l - 1] + 1.0f < best[l]) best[l] = best[l - 1] + 1.0f, from[l] = from[l - 1];
+      }
+      for (std::size_t l = L - 1; l-- > 0;)
+        if (best[l + 1] + 1.0f < best[l]) best[l] = best[l + 1] + 1.0f, from[l] = from[l + 1];
+      for (int l : *own) {
+        mine[l] = best[at(l)];
+        ml[l] = std::min(from[at(l)], static_cast<std::uint8_t>(l));
+        mh[l] = std::max(from[at(l)], static_cast<std::uint8_t>(l));
+      }
+      const int len = run_len[at(run[at(pe)])];
+      for (std::size_t r = 0; r < own->size(); ++r) mine[(*own)[r]] += cost(at(pe), r, (*own)[r], len);
+      continue;
+    }
+    const std::size_t first_max = pin[at(v)] ? 1 : L;
+    for (std::size_t lo = 0; lo < first_max; ++lo) {
+      std::array<float, 4> m{kFar, kFar, kFar, kFar};
+      for (std::size_t hi = lo; hi < L; ++hi) {
+        float sum = static_cast<float>(hi - lo);
+        for (std::size_t k = 0; k < kids; ++k) {
+          m[k] = std::min(m[k], kid[k][hi]);
+          sum += m[k];
+        }
+        if (own) {
+          for (int l : *own)
+            if (static_cast<std::size_t>(l) >= lo && static_cast<std::size_t>(l) <= hi && sum < mine[l]) {
+              mine[l] = sum;
+              ml[l] = static_cast<std::uint8_t>(lo);
+              mh[l] = static_cast<std::uint8_t>(hi);
+            }
+        } else if (sum < root_best) {
+          root_best = sum;
+          root_range = {static_cast<std::uint8_t>(lo), static_cast<std::uint8_t>(hi)};
+        }
+      }
+    }
+    if (own) {
+      const int len = run_len[at(run[at(pe)])];
+      for (std::size_t r = 0; r < own->size(); ++r) mine[(*own)[r]] += cost(at(pe), r, (*own)[r], len);
+    } else {
+      roots.push_back(root_range);
+    }
   }
-  for (std::size_t a = 0; a < vs.size();) {
-    std::size_t b = a + 1;
-    while (b < vs.size() && edges[vs[b]] == edges[vs[b - 1]] + static_cast<std::uint32_t>(g.nx())) ++b;
-    do_run(std::span<const std::size_t>(vs.data() + a, b - a), g.v_layers());
-    a = b;
+  // Back from the roots: each child takes its best layer in its parent's range.
+  std::size_t next_root = roots.size();
+  for (int v : order) {
+    const int pe = up[at(v)];
+    std::pair<std::uint8_t, std::uint8_t> range;
+    if (pe < 0) {
+      range = roots[--next_root];
+    } else {
+      const std::size_t l = out[at(pe)];
+      range = {lo_at[at(v) * L + l], hi_at[at(v) * L + l]};
+    }
+    for (int k = 0; k < deg[at(v)]; ++k) {
+      const int i = adj[at(v)][at(k)];
+      if (i == pe || !tree[at(i)]) continue;
+      const int w = ends[at(i)].first == v ? ends[at(i)].second : ends[at(i)].first;
+      const float* b = below.data() + at(w) * L;
+      const auto& ls = g.layers_of(edges[at(i)]);
+      int best = ls.front();
+      float c = std::numeric_limits<float>::max();
+      for (int l : ls)
+        if (l >= range.first && l <= range.second && b[l] < c) {
+          c = b[l];
+          best = l;
+        }
+      out[at(i)] = static_cast<std::uint8_t>(best);
+    }
   }
+  for (std::size_t i = 0; i < E; ++i) {
+    if (tree[i]) continue;
+    const auto& ls = g.layers_of(edges[i]);
+    if (keep && now[i] != kNoLayer) {
+      out[i] = now[i];
+      continue;
+    }
+    std::size_t r = 0;
+    for (std::size_t q = 1; q < ls.size(); ++q)
+      if (cost(i, q, ls[q], 1) < cost(i, r, ls[r], 1)) r = q;
+    out[i] = static_cast<std::uint8_t>(ls[r]);
+  }
+}
+
+/// Puts a net's edges without a layer on layers.
+void assign_layers(RouteGraph& g, const GlobalRouterOptions& o, std::span<const int> pins, std::span<const std::uint32_t> edges,
+                   std::span<std::uint8_t> layers) {
+  if (std::find(layers.begin(), layers.end(), kNoLayer) == layers.end()) return;
+  thread_local std::vector<std::uint8_t> out;
+  choose_layers(g, scratch(g), o, pins, edges, layers, true, out);
+  for (std::size_t i = 0; i < edges.size(); ++i)
+    if (layers[i] == kNoLayer && out[i] != kNoLayer) {
+      layers[i] = out[i];
+      ++g.layer_use_vec(out[i])[edges[i]];
+    }
 }
 
 /// Vias of one net: at each GCell, from its lowest to its highest layer
@@ -1165,10 +1358,8 @@ void rip(GlobalRouter::State& s, Id net) {
 }
 
 /// Adds `added` (sorted, inside F, disjoint from the net's edges) to the net
-/// and the usage; with `la`, assigns their layers. `add_layers` (optional)
-/// gives fixed layers instead (restore).
-void add(GlobalRouter::State& s, Id net, std::span<const std::uint32_t> added, const std::uint8_t* add_layers,
-         bool la) {
+/// and the usage, on `add_layers` or without layers.
+void add(GlobalRouter::State& s, Id net, std::span<const std::uint32_t> added, const std::uint8_t* add_layers = nullptr) {
   const std::size_t i = static_cast<std::size_t>(net);
   auto& E = s.edges[i];
   auto& Lv = s.layers[i];
@@ -1195,7 +1386,6 @@ void add(GlobalRouter::State& s, Id net, std::span<const std::uint32_t> added, c
   }
   E.swap(ne);
   Lv.swap(nl);
-  if (la && !add_layers) assign_layers(s.g, E, Lv);
 }
 
 /// Straight runs of a net on one layer: f(first node, last node, layer).
@@ -1386,7 +1576,7 @@ void measure_all(GlobalRouter::State& s, const Design& d) {
 void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
   for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
     rip(s, it->net);
-    add(s, it->net, it->edges, it->layers.data(), false);
+    add(s, it->net, it->edges, it->layers.data());
     const std::size_t i = static_cast<std::size_t>(it->net);
     s.key[i] = it->key;
     s.box[i] = it->box;
@@ -1812,7 +2002,12 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         continue;
       }
       rip(s, net, w.old);
-      add(s, net, w.added, nullptr, la);
+      add(s, net, w.added);
+      if (la) {
+        thread_local std::vector<int> pins;
+        pin_nodes(d, g, net, pins);
+        assign_layers(g, o, pins, s.edges[static_cast<std::size_t>(net)], s.layers[static_cast<std::size_t>(net)]);
+      }
       s.box[static_cast<std::size_t>(net)] = w.box;
       for (std::uint32_t e : w.old) --s.grown[e];
       for (std::uint32_t e : w.added) ++s.grown[e];
@@ -2115,21 +2310,173 @@ void pattern_stage(GlobalRouter::State& s, const Design& design, const GlobalRou
   res.steiner_dropped = dropped;
 }
 
-/// Puts all routes on layers, long nets first: they need the upper layers most.
-void layer_stage(GlobalRouter::State& s, std::vector<Id> order, RunControl* ctl) {
+/// Shortens wires where there are free tracks. Rip-up and reroute leaves
+/// detours around edges that have room again since, and connects pins, not
+/// the nearest wire. Each connection of a net (its wire between two pins or
+/// branches) is taken out and the two parts are joined again by the shortest
+/// way over free tracks, from any point to any point, if that is shorter. So
+/// overflow never rises. Only nets longer than the half-perimeter of their
+/// pins are tried. Chunks as in layer_stage(): the result does not depend on
+/// the thread count. Returns the GCell edges saved.
+std::size_t shorten_stage(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, const std::vector<Id>& order,
+                          RunControl* ctl) {
+  RouteGraph& g = s.g;
+  auto& use = g.use_vec();
+  const bool la = s.layered;
+  s.cost.resize(g.num_edges());
+  par::parallel_for(0, g.num_edges(), 1 << 14, [&](std::size_t lo, std::size_t hi) {
+    for (std::size_t e = lo; e < hi; ++e) s.cost[e] = plain_cost(g, static_cast<std::uint32_t>(e), use[e]);
+  });
+  constexpr std::size_t kChunk = 256;
+  struct Work {
+    std::vector<std::uint32_t> old, added;
+  };
+  std::vector<Work> work(kChunk);
+  std::size_t saved = 0;
+  std::vector<Id> nets;
+  for (int pass = 0; pass < o.shorten_passes; ++pass) {
+    std::vector<std::uint8_t> longer(order.size(), 0);
+    par::parallel_for(0, order.size(), 1024, [&](std::size_t lo, std::size_t hi) {
+      std::vector<int> pins;
+      for (std::size_t k = lo; k < hi; ++k) {
+        pin_nodes(d, g, order[k], pins);
+        GBox b;
+        for (int p : pins) b.add(g.node_x(p), g.node_y(p));
+        longer[k] = s.edges[static_cast<std::size_t>(order[k])].size() > static_cast<std::size_t>(b.x1 - b.x0 + b.y1 - b.y0);
+      }
+    });
+    nets.clear();
+    for (std::size_t k = 0; k < order.size(); ++k)
+      if (longer[k]) nets.push_back(order[k]);
+    const std::size_t before = saved;
+    for (std::size_t lo = 0; lo < nets.size(); lo += kChunk) {
+      if (ctl && ctl->cancelled()) return saved;
+      const std::size_t m = std::min(kChunk, nets.size() - lo);
+      par::parallel_for_each(0, m, [&](std::size_t i) {
+        thread_local std::vector<int> pins;
+        thread_local std::vector<std::uint32_t> route, conn, kept, added, tried;
+        thread_local std::uint32_t round = 0;  // tried[e] == round: e's connection is as short as it gets
+        const std::size_t n = static_cast<std::size_t>(nets[lo + i]);
+        Work& w = work[i];
+        w.old.clear();
+        w.added.clear();
+        pin_nodes(d, g, nets[lo + i], pins);
+        Scratch& sc = scratch(g);
+        route = s.edges[n];
+        // An edge of the net's route now is es + 1 in estamp: counted in the usage.
+        sc.next_net();
+        for (std::uint32_t e : route) sc.estamp[e] = sc.es + 1;
+        const Ctx c{g, sc, o, 0.0f, s.cost.data(), true};
+        if (tried.size() < g.num_edges()) tried.assign(g.num_edges(), 0);
+        if (++round == 0) std::fill(tried.begin(), tried.end(), 0), round = 1;
+        bool changed = false;
+        for (std::size_t k = 0; k < route.size(); ++k) {
+          const std::uint32_t seed = route[k];
+          if (tried[seed] == round) continue;
+          conn.clear();
+          kept.clear();
+          GBox box;
+          pick_connections(
+              g, sc, pins, route, [&](std::uint32_t e) { return e == seed; }, [](std::uint32_t) { return true; }, conn, kept, box);
+          for (std::uint32_t e : conn) tried[e] = round;
+          if (conn.size() < 2) continue;
+          const int margin = std::min(o.maze_margin, static_cast<int>(conn.size()) / 2);
+          const Region F(box.expanded(margin, g.nx(), g.ny()), nullptr, g.nx());
+          if (!connect_parts(c, pins, kept, F, added, static_cast<float>(conn.size()) - 0.5f) || added.size() >= conn.size()) continue;
+          route.swap(kept);
+          route.insert(route.end(), added.begin(), added.end());
+          std::sort(route.begin(), route.end());
+          changed = true;
+          k = static_cast<std::size_t>(-1);  // from the start: the connections are others now
+        }
+        if (!changed) return;
+        const auto& E = s.edges[n];
+        std::set_difference(E.begin(), E.end(), route.begin(), route.end(), std::back_inserter(w.old));
+        std::set_difference(route.begin(), route.end(), E.begin(), E.end(), std::back_inserter(w.added));
+      });
+      for (std::size_t i = 0; i < m; ++i) {
+        Work& w = work[i];
+        if (w.old.size() <= w.added.size()) continue;
+        const Id net = nets[lo + i];
+        // An earlier net of the chunk took a track: this one stays as it is.
+        if (std::any_of(w.added.begin(), w.added.end(), [&](std::uint32_t e) { return static_cast<float>(use[e] + 1) > g.cap(e) + 1e-4f; }))
+          continue;
+        saved += w.old.size() - w.added.size();
+        rip(s, net, w.old);
+        add(s, net, w.added);
+        thread_local std::vector<int> pins;
+        pin_nodes(d, g, net, pins);
+        if (la) assign_layers(g, o, pins, s.edges[static_cast<std::size_t>(net)], s.layers[static_cast<std::size_t>(net)]);
+        s.recompute_box(net, pins);
+        for (std::uint32_t e : w.old) s.cost[e] = plain_cost(g, e, use[e]);
+        for (std::uint32_t e : w.added) s.cost[e] = plain_cost(g, e, use[e]);
+      }
+    }
+    HLOG_DEBUG_ID(log_rrr, "GRT-0013", "shorten wires, round {}: {} nets tried, {} GCell edges saved", pass + 1, nets.size(), saved - before);
+    if (saved - before < order.size() / 1000) break;
+  }
+  return saved;
+}
+
+/// Puts all routes on layers. Nets that gain most from the low layers, with
+/// many pins for little wire, choose first. Then layer_passes more rounds, in
+/// which each net chooses again next to all others. Nets go in chunks: those
+/// of a chunk choose in parallel, against the usage the chunk before left, and
+/// are committed in order; one that would now overflow a layer chooses again.
+/// The result does not depend on the thread count.
+void layer_stage(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, std::vector<Id> order, RunControl* ctl) {
   if (ctl) ctl->stage_progress(0.9, "layer assignment");
-  for (int l = 0; l < s.g.num_layers(); ++l) {
-    auto& lu = s.g.layer_use_vec(l);
+  RouteGraph& g = s.g;
+  for (int l = 0; l < g.num_layers(); ++l) {
+    auto& lu = g.layer_use_vec(l);
     std::fill(lu.begin(), lu.end(), 0);
   }
-  std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) {
-    return s.edges[static_cast<std::size_t>(a)].size() > s.edges[static_cast<std::size_t>(b)].size();
+  constexpr std::size_t kChunk = 1024;
+  std::vector<float> score(s.edges.size(), 0.0f);
+  par::parallel_for(0, order.size(), 1024, [&](std::size_t lo, std::size_t hi) {
+    std::vector<int> pins;
+    for (std::size_t k = lo; k < hi; ++k) {
+      const std::size_t n = static_cast<std::size_t>(order[k]);
+      pin_nodes(d, g, order[k], pins);
+      score[n] = static_cast<float>(s.edges[n].size()) / static_cast<float>(pins.size());
+      std::fill(s.layers[n].begin(), s.layers[n].end(), kNoLayer);
+    }
   });
-  for (Id n : order) {
-    auto& Lv = s.layers[static_cast<std::size_t>(n)];
-    std::fill(Lv.begin(), Lv.end(), kNoLayer);
-    assign_layers(s.g, s.edges[static_cast<std::size_t>(n)], Lv);
-  }
+  std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) { return score[static_cast<std::size_t>(a)] < score[static_cast<std::size_t>(b)]; });
+  std::vector<std::vector<std::uint8_t>> out(kChunk);
+  std::size_t again = 0;
+  for (int pass = 0; pass <= o.layer_passes; ++pass)
+    for (std::size_t lo = 0; lo < order.size(); lo += kChunk) {
+      const std::size_t m = std::min(kChunk, order.size() - lo);
+      auto choose = [&](std::size_t i) {
+        thread_local std::vector<int> pins;
+        const std::size_t n = static_cast<std::size_t>(order[lo + i]);
+        pin_nodes(d, g, order[lo + i], pins);
+        choose_layers(g, scratch(g), o, pins, s.edges[n], s.layers[n], false, out[i]);
+      };
+      par::parallel_for(0, m, 16, [&](std::size_t a, std::size_t b) {
+        for (std::size_t i = a; i < b; ++i) choose(i);
+      });
+      for (std::size_t i = 0; i < m; ++i) {
+        const std::size_t n = static_cast<std::size_t>(order[lo + i]);
+        const auto& E = s.edges[n];
+        auto& now = s.layers[n];
+        for (std::size_t k = 0; k < E.size(); ++k)
+          if (out[i][k] != now[k] && static_cast<float>(g.layer_use(out[i][k], E[k]) + 1) > g.layer_cap(out[i][k], E[k]) + 1e-4f) {
+            choose(i);
+            ++again;
+            break;
+          }
+        for (std::size_t k = 0; k < E.size(); ++k) {
+          if (out[i][k] == now[k]) continue;
+          if (now[k] != kNoLayer) --g.layer_use_vec(now[k])[E[k]];
+          ++g.layer_use_vec(out[i][k])[E[k]];
+          now[k] = out[i][k];
+        }
+      }
+    }
+  HLOG_DEBUG_ID(log_la, "GRT-0030", "layer assignment: {} nets, {} rounds, {} nets chose again after a conflict", order.size(),
+                o.layer_passes + 1, again);
   s.layered = true;
 }
 
@@ -2178,9 +2525,15 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   s.penalty = std::max(static_cast<float>(opts_.overflow_penalty), ns.final_penalty);
   res.cancelled = ns.cancelled || (ctl && ctl->cancelled());
 
+  if (opts_.shorten_passes > 0 && !res.cancelled) {
+    clock.stage("shorten wires");
+    shorten_stage(s, design, opts_, order, ctl);
+    res.cancelled = ctl && ctl->cancelled();
+  }
+
   if (opts_.layer_assignment && !res.cancelled) {
     clock.stage("layer assignment");
-    layer_stage(s, order, ctl);
+    layer_stage(s, design, opts_, order, ctl);
   }
   clock.stage("pin connections");
   measure_all(s, design);
@@ -2300,9 +2653,14 @@ GlobalRouteResult GlobalRouter::run_stage(const Design& design, RouteStage stage
       res.iterations = ns.iterations;
       s.penalty = std::max(static_cast<float>(opts_.overflow_penalty), ns.final_penalty);
       res.cancelled = ns.cancelled;
+      if (opts_.shorten_passes > 0 && !res.cancelled) {
+        clock.stage("shorten wires");
+        shorten_stage(s, design, opts_, order, ctl);
+        res.cancelled = ctl && ctl->cancelled();
+      }
     } else {
       clock.stage("layer assignment");
-      layer_stage(s, order, ctl);
+      layer_stage(s, design, opts_, order, ctl);
     }
   }
   clock.stage("pin connections");
@@ -2955,6 +3313,11 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
   o.user("stall_min_gain", &R::stall_min_gain, "The overflow reduction those iterations must reach (0.03 = 3%)", at_least(0));
   o.user("repair_iterations", &R::repair_iterations, "Most repair iterations after an incremental route", at_least(0));
   o.debug("layer_assignment", &R::layer_assignment, "Put wires on layers; false = no layers, no wires in the GUI").shorts({"layer_assignment"});
+  o.user("layer_passes", &R::layer_passes, "Layer assignment: rounds in which every net chooses its layers again; fewer vias, more time", at_least(0));
+  o.priv("layer_fill", &R::layer_fill, "Layer assignment: cost of a full track, in vias; higher spreads wires over the layers", at_least(0));
+  o.priv("layer_length", &R::layer_length, "Layer assignment: cost, in vias, of a long run one layer too low or a short one too high", at_least(0));
+  o.user("shorten_passes", &R::shorten_passes, "After rip-up and reroute: rounds that shorten wires over free tracks; 0 = off", at_least(0));
+  o.priv("maze_bend_cost", &R::maze_bend_cost, "Rip-up and reroute: cost per bend", at_least(0));
   o.debug("local_rrr", &R::local_rrr, "Reroute only the connections of a net that overflow, not the whole net");
   o.debug("max_grid", &R::max_grid, "Automatic grid: most GCells per side", at_least(1));
   o.priv("initial_rounds", &R::initial_rounds, "Pattern routing rounds", at_least(1));

@@ -77,6 +77,7 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.priv("screen_stop_overflow", &P::screen_stop_overflow, "The density screen no longer changes below this density overflow", at_least(0));
   o.priv("screen_interval", &P::screen_interval, "Iterations between updates of the density screen", at_least(1));
   o.priv("screen_window", &P::screen_window, "Largest area the density screen looks at, GCells per side", at_least(2));
+  o.priv("screen_closed", &P::screen_closed, "The density screen acts only where at most this share of the tracks across the border is open; 1 = everywhere", above(0));
   o.priv("screen_usable", &P::screen_usable, "Share of the tracks the density screen counts on", above(0));
   o.priv("refine_min_overlap", &P::refine_min_overlap, "Share of cell area on macros that starts the refinement pass", at_least(0));
   o.priv("refine_lambda_scale", &P::refine_lambda_scale, "First density penalty of the refinement pass, relative to the last one", above(0));

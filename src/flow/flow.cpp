@@ -121,7 +121,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("pin_density_interval", p.pin_density_interval).kv("pin_density_rounds", p.pin_density_rounds);
   j.kv("pin_density_window", p.pin_density_window).kv("pin_density_usable", p.pin_density_usable);
   j.kv("screen", p.screen).kv("screen_start_overflow", p.screen_start_overflow).kv("screen_stop_overflow", p.screen_stop_overflow);
-  j.kv("screen_interval", p.screen_interval).kv("screen_window", p.screen_window).kv("screen_usable", p.screen_usable);
+  j.kv("screen_interval", p.screen_interval).kv("screen_window", p.screen_window).kv("screen_usable", p.screen_usable).kv("screen_closed", p.screen_closed);
   if (!p.density_regions.empty()) {
     j.key("density_regions").begin_array();
     for (const DensityRegion& r : p.density_regions) {

@@ -9,7 +9,12 @@
 // cells. Where cells already fill a good part of that, c is the window's own
 // instead: some logic has far more nets than the average. A GCell gets the lowest cell density of all windows it is in. So
 // areas between macros, with few tracks inside and leading out, get a low
-// limit and open areas none that matters.
+// limit.
+//
+// Only windows that are hard to leave count: those whose border has at most
+// `closed` of the tracks it would have without macros, obstructions and power
+// in the way (the tracks of the design's most open GCell borders). In open
+// areas no limit is set, however dense they are.
 
 #include <vector>
 
@@ -21,7 +26,7 @@ namespace hermes {
 
 struct DensityScreen {
   BinGrid grid;
-  std::vector<float> cells_per_area;  ///< Most std cells per DBU^2 of free row area, per GCell (infinity: no limit).
+  std::vector<float> cells_per_area;  ///< Most std cells per DBU^2 of free row area, per GCell (infinity: no limit, not in a hard window).
   std::vector<float> macro_share;     ///< Share of each GCell under movable macros.
   double rent_c = 0.0, rent_p = 0.0;  ///< The fit; 0: too little data, no limits.
   bool empty() const { return rent_p <= 0.0; }
@@ -29,6 +34,6 @@ struct DensityScreen {
 
 /// `graph`: the GCell graph with its track capacities. Windows up to
 /// max_size GCells a side; `usable`: share of the border's tracks counted.
-DensityScreen density_screen(const Design& d, const RouteGraph& graph, const RowArea& rows, int max_size, double usable);
+DensityScreen density_screen(const Design& d, const RouteGraph& graph, const RowArea& rows, int max_size, double usable, double closed);
 
 }  // namespace hermes

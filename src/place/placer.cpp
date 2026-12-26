@@ -886,7 +886,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
         last_screen = it;
         screen_overflow = gp.overflow();
         gp.write_back();
-        DensityScreen s = density_screen(design, router->empty_graph(design), gp.rows(), opts_.screen_window, opts_.screen_usable);
+        DensityScreen s = density_screen(design, router->empty_graph(design), gp.rows(), opts_.screen_window, opts_.screen_usable, opts_.screen_closed);
         // Limits follow the cells and the cells the limits: change them gradually.
         if (screen_limits.size() == s.cells_per_area.size() && !s.empty())
           for (std::size_t i = 0; i < screen_limits.size(); ++i) {

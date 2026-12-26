@@ -76,11 +76,13 @@ struct PlacerOptions {
   /// Density screen: from early in global placement, areas get a lower
   /// density limit where the cells they could hold have more nets than the
   /// tracks inside and leading out can take (src/place/density_screen.hpp).
-  /// Mostly areas between macros. Needs a router and routability_interval > 0.
+  /// Only areas that are hard to leave, such as between macros: their border has
+  /// at most screen_closed of the tracks of an open one. Needs a router and routability_interval > 0.
   bool screen = true;
   double screen_start_overflow = 0.8;  ///< Set up below this density overflow, then updated
   double screen_stop_overflow = 0.3;   ///< every screen_interval iterations down to this one.
   int screen_interval = 25;            ///< (Not where the cells have hardly spread since.)
+  double screen_closed = 0.6;          ///< 1: every area.
   int screen_window = 32;              ///< Largest area looked at, GCells per side.
   double screen_usable = 0.85;         ///< Share of the tracks counted on.
 

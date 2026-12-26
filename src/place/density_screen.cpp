@@ -30,7 +30,7 @@ struct Sums {
 
 }  // namespace
 
-DensityScreen density_screen(const Design& d, const RouteGraph& graph, const RowArea& rows, int max_size, double usable) {
+DensityScreen density_screen(const Design& d, const RouteGraph& graph, const RowArea& rows, int max_size, double usable, double closed) {
   DensityScreen r;
   r.grid = graph.grid();
   const BinGrid& g = r.grid;
@@ -106,6 +106,21 @@ DensityScreen density_screen(const Design& d, const RouteGraph& graph, const Row
   std::vector<std::vector<const DenseSpot*>> known(static_cast<std::size_t>(max_size) + 1);
   for (const DenseSpot& w : now.spots) known[static_cast<std::size_t>(w.size)].push_back(&w);
 
+  // Tracks across an open GCell border, for each direction.
+  double open_h = 0.0, open_v = 0.0;
+  {
+    std::vector<float> h, v;
+    for (std::uint32_t e = 0; e < graph.num_edges(); ++e) (graph.is_h(e) ? h : v).push_back(graph.cap(e));
+    const auto high = [](std::vector<float>& c) -> double {
+      if (c.empty()) return 0.0;
+      const auto at = c.begin() + static_cast<std::ptrdiff_t>((c.size() - 1) * 19 / 20);
+      std::nth_element(c.begin(), at, c.end());
+      return *at;
+    };
+    open_h = high(h);
+    open_v = high(v);
+  }
+
   r.cells_per_area.assign(N, std::numeric_limits<float>::infinity());
   for (int k = 2; k <= std::min({max_size, nx, ny}); k = (k & (k - 1)) ? k / 3 * 4 : k / 2 * 3) {
     const int step = std::max(1, k / 4);
@@ -119,8 +134,12 @@ DensityScreen density_screen(const Design& d, const RouteGraph& graph, const Row
           const int x = static_cast<int>(i) * step, y = static_cast<int>(j) * step;
           const double area = sum_open.in(x, y, k);
           if (area <= 0.0) continue;
-          double tracks = 0.0;
-          for_each_border_edge(graph, x, y, k, [&](std::uint32_t e, int) { tracks += graph.cap(e); });
+          double tracks = 0.0, without = 0.0;
+          for_each_border_edge(graph, x, y, k, [&](std::uint32_t e, int) {
+            tracks += graph.cap(e);
+            without += graph.is_h(e) ? open_h : open_v;
+          });
+          if (tracks > closed * without) continue;
           // c of this window's own cells; the design's where few cells are yet.
           const double here = sum_cells.in(x, y, k), scale = here > 0.0 ? std::pow(here, r.rent_p) : 0.0;
           const int e = nets[j * across + i];

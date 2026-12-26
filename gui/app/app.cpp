@@ -513,13 +513,31 @@ void App::select(Selection s, bool zoom) {
 
 Selection App::click_target(const PickResult& r) const {
   // A wire selects its whole net: all its wires and pins are highlighted.
-  return {r.kind, r.id};
+  return {r.kind, r.id, r.part};
+}
+
+std::optional<MetalShape> App::metal_of(const Selection& s) const {
+  const auto t = session.tech();
+  const auto snap = session.snapshot();
+  return t && snap ? metal_shape(*t, *snap, s.kind, s.id, s.part) : std::nullopt;
+}
+
+std::string App::pg_net_text(const Selection& s) const {
+  const auto t = session.tech();
+  if (!t || !t->pg || s.kind != PickResult::Kind::Pg) return {};
+  const PgNetwork& P = *t->pg;
+  const auto i = static_cast<std::size_t>(s.id), nw = P.wires.size();
+  if (i >= nw + P.vias.size()) return {};
+  const PgNetwork::Net& n = P.nets[static_cast<std::size_t>(i < nw ? P.wires[i].net : P.vias[i - nw].net)];
+  const char* use = n.use == PgNetwork::Use::Power ? "power" : n.use == PgNetwork::Use::Ground ? "ground" : "special";
+  return std::format("{} net {}", use, n.name);
 }
 
 void App::click(Point p) {
   if (!scene_) return;
   const Detail* d = detail_wanted_ ? detail_.get() : nullptr;
-  const PickContext ctx{scene_.get(), d, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale)};
+  const auto tech = session.tech();
+  const PickContext ctx{scene_.get(), d, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale), tech.get()};
   const PickResult r = pick(ctx, p);
   select(click_target(r));
   if (d && r.wire >= 0) clicked_wire = d->wires[static_cast<std::size_t>(r.wire)];
@@ -538,6 +556,12 @@ void App::zoom_to_selection(bool animate) {
     r = snap->net_bbox(selection.id);
     const Dbu m = std::max<Dbu>({r.width(), r.height(), snap->row_height() * 4}) / 4;
     r = {r.xlo - m, r.ylo - m, r.xhi + m, r.yhi + m};
+  } else if (const auto b = metal_of(selection)) {
+    r = b->box;
+    const Dbu m = std::max<Dbu>(std::max(r.width(), r.height()) / 4, std::min(r.width(), r.height()) * 4);
+    r = {r.xlo - m, r.ylo - m, r.xhi + m, r.yhi + m};
+  } else if (selection.kind != PickResult::Kind::Pin) {
+    return;
   } else {
     const Point p = snap->pin_location(selection.id);
     const Dbu m = std::max<Dbu>(snap->row_height() * 6, 100);
@@ -622,8 +646,8 @@ std::string App::stats() const {
                      scene_->num_std, scene_->num_macros, scene_->tiles_x, scene_->tiles_y, scene_->build_ms,
                      scene_->density_ms);
   if (detail_)
-    s += std::format("detail: {} pins, {} nets, {} wires ({} NDR width), {} vias, {} PG shapes in {:.1f} ms{}\n", detail_->pins.size(),
-                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->vias.size(), detail_->pg.size(), detail_->build_ms,
+    s += std::format("detail: {} pins, {} nets, {} wires ({} NDR width), {} vias, {} PG shapes, {} obstructions in {:.1f} ms{}\n", detail_->pins.size(),
+                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->vias.size(), detail_->pg.size(), detail_->obs.size(), detail_->build_ms,
                      detail_->truncated ? " (truncated)" : "");
   s += std::format("view: {:.4g} um/px, mode {}, {} cells in view\n", view_.world_per_px() / std::max(1e-12, dbu_per_um() > 0 ? dbu_per_um() : 1.0),
                    density_mode_ ? "density" : detail_wanted_ ? "cells+detail" : "cells", fstats.visible_cells);
@@ -696,6 +720,22 @@ std::string App::describe(const Selection& sel) const {
       if (!on.empty()) on = std::format(" ({}{})", on, assumed ? ", assumed" : "");
       return p.cell == kInvalidId ? std::format("I/O pin {}{}", snap->pin_name(sel.id), on)
                                   : std::format("pin {}/{}{}", snap->cell_name(p.cell), snap->pin_name(sel.id), on);
+    }
+    case PickResult::Kind::Pg:
+    case PickResult::Kind::Obs: {
+      const auto b = metal_of(sel);
+      const auto tech = session.tech();
+      if (!b) return {};
+      const char* unit = dbu_per_um() > 0 ? " um" : "";
+      const std::string on = std::format("on {}, {} x {}{}", tech->stack.layers[static_cast<std::size_t>(b->layer)].name,
+                                         um(b->box.width()), um(b->box.height()), unit);
+      if (sel.kind == PickResult::Kind::Obs)
+        return std::format("obstruction {}, of {}{} ({})", on, snap->cell(sel.id).is_macro ? "macro " : "cell ",
+                           snap->cell_name(sel.id), snap->cell_master(sel.id));
+      const PgNetwork& P = *tech->pg;
+      const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
+      return i < nw ? std::format("{}: wire {}", pg_net_text(sel), on)
+                    : std::format("{}: via {} {}", pg_net_text(sel), P.via_defs[static_cast<std::size_t>(P.vias[i - nw].def)].name, on);
     }
     default:
       return {};
@@ -785,6 +825,7 @@ void App::upload_detail() {
   renderer_->upload(BufferId::Wires, detail_->wires);
   renderer_->upload(BufferId::Vias, detail_->vias);
   renderer_->upload(BufferId::Pg, detail_->pg);
+  renderer_->upload(BufferId::Obs, detail_->obs);
 }
 
 void App::request_detail_if_needed() {
@@ -793,20 +834,23 @@ void App::request_detail_if_needed() {
   // Pins once cells are clearly visible. Wires and vias at any zoom: their
   // layers are off until someone turns them on to see them.
   const double cell_h_px = scene_->avg_cell_h * view_.scale;
-  const bool pins = !density_mode_ && layers.visible(LayerSet::kPins) && cell_h_px >= 10.0 &&
-                    fstats.visible_cells <= 300000;
+  const bool close = !density_mode_ && cell_h_px >= 10.0 && fstats.visible_cells <= 300000;
+  const bool pins = close && layers.visible(LayerSet::kPins);
   const auto routes = session.routes();
   const bool wires = routes && layers.wires_on() && layers.any_metal_visible();
   const bool vias = routes && layers.wires_on() && layers.visible(LayerSet::kVias);
   const auto tech = session.tech();
   const auto pg = tech && layers.visible(LayerSet::kPg) && layers.any_metal_visible() ? tech->pg : nullptr;
-  if (!pins && !wires && !vias && !pg) return;
+  // Obstructions of macros at any zoom, of the std cells once their pins show.
+  const auto obs = tech && layers.visible(LayerSet::kObs) && layers.any_metal_visible() ? tech->obs : nullptr;
+  if (!pins && !wires && !vias && !pg && !obs) return;
   detail_wanted_ = true;
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
   const Rect vis{static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
                  static_cast<Dbu>(view_.cy + hh)};
   const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) | (pg ? 16 : 0) |
-                            (wires || pg ? static_cast<std::uint64_t>(layers.visible_mask()) << 8 : 0);
+                            (obs ? 32 : 0) | (obs && close ? 64 : 0) |
+                            (wires || pg || obs ? static_cast<std::uint64_t>(layers.visible_mask()) << 8 : 0);
   const auto want_routes = wires || vias ? routes : nullptr;
   auto covers = [&](const Rect& w) {
     return w.xlo <= vis.xlo && w.ylo <= vis.ylo && w.xhi >= vis.xhi && w.yhi >= vis.yhi;
@@ -828,6 +872,8 @@ void App::request_detail_if_needed() {
   o.layer_mask = layers.visible_mask();
   o.routes = want_routes;
   o.pg = pg;
+  o.obs = obs;
+  o.cell_obs = close;
   pending_detail_ = o;
   pending_detail_version_ = scene_->version;
   detail_pending_ = true;
@@ -890,6 +936,9 @@ void App::update_selection_geometry() {
   } else if (selection.kind == PickResult::Kind::Pin && static_cast<std::size_t>(selection.id) < snap->num_pins()) {
     add_pin(selection.id);
     if (snap->pin(selection.id).net != kInvalidId) add_net(snap->pin(selection.id).net);
+  } else if (const auto m = metal_of(selection)) {
+    const Rect& b = m->box;
+    rects.push_back({scene_->fx(b.xlo), scene_->fy(b.ylo), scene_->fx(b.xhi), scene_->fy(b.yhi), rs});
   }
   renderer_->upload(BufferId::SelRects, rects);
   renderer_->upload(BufferId::SelWires, wires);
@@ -1015,9 +1064,10 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
 
   // Hover tooltip target (after the mouse rests).
   if (!hover_done_ && now_ms() - last_move_ms_ > 250 && scene_ && !mouse_over_ui && !script_running()) {
-    PickContext ctx{scene_.get(), detail_wanted_ ? detail_.get() : nullptr, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale)};
+    const auto tech = session.tech();
+    PickContext ctx{scene_.get(), detail_wanted_ ? detail_.get() : nullptr, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale), tech.get()};
     const PickResult r = pick(ctx, screen_to_world(mouse_x, mouse_y));
-    hover = {r.kind, r.id};
+    hover = {r.kind, r.id, r.part};
     hover_done_ = true;
   }
 
@@ -1103,17 +1153,21 @@ void App::render() {
       r.draw_image(ImageId::Heatmap, is);
     };
     if (!overflow_on()) draw_heatmap();
-    // Power/ground metal of the visible routing layers, hatched, under
-    // everything else that is on them.
-    if (detail_wanted_ && detail_ && layers.visible(LayerSet::kPg) && !detail_->pg.empty()) {
+    // Obstructions and power/ground metal of the visible routing layers, in
+    // patterns, under everything else that is on them.
+    const auto draw_metal = [&](int layer, BufferId buf, const std::vector<std::uint32_t>& begin) {
+      if (!detail_wanted_ || !detail_ || !layers.visible(layer)) return;
       DrawStyle s = st;
-      s.fill_alpha = 0.5f;
-      s.alpha = overflow_on() ? 0.25f : 0.7f;
+      s.alpha = overflow_on() ? 0.25f : 0.8f;
       s.min_px = 1.0f;
-      const auto& pb = detail_->pg_begin;
-      for (std::size_t l = 0; l + 1 < pb.size(); ++l)
-        if (pb[l + 1] > pb[l] && layers.visible(static_cast<int>(l)))
-          r.draw_rects(BufferId::Pg, pb[l], pb[l + 1] - pb[l], s);
+      s.pattern_px = std::max(1.0f, ui_scale);
+      s.border_px = std::max(1.0f, ui_scale * 0.75f);
+      for (std::size_t l = 0; l + 1 < begin.size(); ++l)
+        if (begin[l + 1] > begin[l] && layers.visible(static_cast<int>(l))) r.draw_rects(buf, begin[l], begin[l + 1] - begin[l], s);
+    };
+    if (detail_) {
+      draw_metal(LayerSet::kObs, BufferId::Obs, detail_->obs_begin);
+      draw_metal(LayerSet::kPg, BufferId::Pg, detail_->pg_begin);
     }
     // Tracks of the visible routing layers, under the wires. Only those in
     // view are built, and none closer than a few pixels: at most a few

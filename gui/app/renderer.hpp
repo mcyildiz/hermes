@@ -31,7 +31,7 @@ struct ViewXform {
   double world_per_px() const { return 1.0 / scale; }
 };
 
-enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Tracks, Pg, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Region, Count };
+enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Tracks, Pg, Obs, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Region, Count };
 enum class ImageId : int { Density, Heatmap, Count };
 
 struct DrawStyle {
@@ -43,6 +43,7 @@ struct DrawStyle {
   float grow_px = 0.0f;         ///< Inflate rectangles and segments (selection halo).
   float line_px = 1.0f;         ///< Minimum segment width; wires wider than this on screen keep their width.
   float alpha = 1.0f;           ///< Global alpha multiplier.
+  float pattern_px = 1.0f;      ///< Size of the PG and obstruction fill patterns (1 = for a standard display).
   bool outline_only = false;
   bool override_color = false;
   Color color;                  ///< With override_color.

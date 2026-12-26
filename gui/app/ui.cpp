@@ -166,6 +166,24 @@ void direction_mark(const Color& c, bool horizontal) {
   else dl->AddRectFilled({cx - 1, a.y + pad}, {cx + 1, b.y - pad}, col);
 }
 
+/// The fill pattern of power/ground metal or obstructions (as in the
+/// renderer's rectangle shader), where other layers have their color.
+void pattern_swatch(bool pg) {
+  const float n = ImGui::GetFrameHeight();
+  ImGui::Dummy({n, n});
+  const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+  const ImU32 col = IM_COL32(200, 210, 230, 255);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  dl->PushClipRect(a, b, true);
+  const float step = pg ? 9.0f : 8.0f, w = pg ? 3.2f : 1.0f;
+  for (float x = -n; x < n; x += step) {
+    dl->AddLine({a.x + x, a.y}, {a.x + x + n, b.y}, col, w);
+    if (!pg) dl->AddLine({a.x + x + n, a.y}, {a.x + x, b.y}, col, w);
+  }
+  dl->PopClipRect();
+  dl->AddRect(a, b, col);
+}
+
 char g_open_path[1024] = "";
 int g_synth_cells = 200000;
 char g_find[256] = "";
@@ -338,6 +356,8 @@ void layers_panel(App& app, float x, float y, float h) {
         return det && app.detail_wanted() ? count_str(det->vias.size()) : "";
       case LayerKind::Pg:
         return tech && tech->pg ? count_str(tech->pg->wires.size() + tech->pg->vias.size()) : "";
+      case LayerKind::Obstructions:
+        return det && app.detail_wanted() ? count_str(det->obs.size()) : "";
       case LayerKind::Metal:
         // Of the whole design, also while hidden: tells which layers have wires.
         if (routes && i - LayerSet::kFirstMetal < routes->stack().num_layers())
@@ -373,7 +393,8 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::PushID(i);
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
-      if (l.kind == LayerKind::Tracks || l.kind == LayerKind::Wires || l.kind == LayerKind::Pg) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
+      if (l.kind == LayerKind::Tracks || l.kind == LayerKind::Wires) ImGui::Dummy({ImGui::GetFrameHeight(), 1});  // The layers' colors.
+      else if (l.kind == LayerKind::Pg || l.kind == LayerKind::Obstructions) pattern_swatch(l.kind == LayerKind::Pg);
       else color_swatch("##c", l.color);
       if (l.kind == LayerKind::Metal && tech && l.metal < tech->stack.num_layers())
         direction_mark(l.color, tech->stack.layers[static_cast<std::size_t>(l.metal)].dir == LayerDir::Horizontal);
@@ -392,7 +413,11 @@ void layers_panel(App& app, float x, float y, float h) {
       ImGui::Checkbox("##v", &l.visible);
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip(l.kind == LayerKind::Tracks  ? "Show the routing tracks of the layers that are on"
-                          : l.kind == LayerKind::Pg     ? "Show the power/ground rails, straps and via enclosures of the layers that are on"
+                          : l.kind == LayerKind::Pg     ? "Show the power/ground rails, straps and via enclosures of the layers that are on:\n"
+                                                         "striped, in the layer's color. Signal wires are solid."
+                          : l.kind == LayerKind::Obstructions
+                              ? "Show the obstructions of macros and cells (LEF OBS) on the layers that are on:\n"
+                                "crossed lines, in the layer's color. Those of standard cells show when you zoom in."
                           : l.kind == LayerKind::Wires ? "Show the wires and vias of the layers that are on (key: W).\n"
                                                          "Off: the layers stay on for the overflow view and the tracks."
                                                        : "Show %s",
@@ -431,6 +456,16 @@ void layers_panel(App& app, float x, float y, float h) {
       const char* why = !tech || !tech->pg         ? "PG: this design has no power/ground shapes."
                         : !L.any_metal_visible() ? "PG: turn on the layers to see it for."
                                                  : nullptr;
+      ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+      if (why) ImGui::TextWrapped("%s", why);
+      ImGui::PopStyleColor();
+    }
+    if (L.visible(LayerSet::kObs)) {
+      const char* why = !tech || !tech->obs      ? "Obstructions: this design lists none (LEF OBS). The router then closes the lower layers over whole macros."
+                        : !L.any_metal_visible() ? "Obstructions: turn on the layers to see them for."
+                        : det && app.detail_wanted() && det->opts.obs && !det->opts.cell_obs
+                            ? "Obstructions: only macros here. Zoom in for the standard cells."
+                            : nullptr;
       ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
       if (why) ImGui::TextWrapped("%s", why);
       ImGui::PopStyleColor();
@@ -682,6 +717,31 @@ void pin_details(App& app, const DesignSnapshot& s, Id id) {
     app.select({PickResult::Kind::Net, p.net});
 }
 
+void metal_details(App& app, const DesignSnapshot& s, const Selection& sel) {
+  const auto m = app.metal_of(sel);
+  const auto tech = app.session.tech();
+  if (!m || !tech) return;
+  const bool pg = sel.kind == PickResult::Kind::Pg;
+  const std::string& layer = tech->stack.layers[static_cast<std::size_t>(m->layer)].name;
+  std::string title = "Obstruction", shape;
+  if (pg) {
+    const PgNetwork& P = *tech->pg;
+    const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
+    title = P.nets[static_cast<std::size_t>(i < nw ? P.wires[i].net : P.vias[i - nw].net)].name;
+    shape = i < nw ? "wire" : "via " + P.via_defs[static_cast<std::size_t>(P.vias[i - nw].def)].name;
+  }
+  if (app.font_big) ImGui::PushFont(app.font_big);
+  ImGui::TextWrapped("%s", title.c_str());
+  if (app.font_big) ImGui::PopFont();
+  chip(pg ? "power/ground" : "obstruction", rgba(pg ? 0xffd166 : 0xd08bff));
+  const char* unit = app.dbu_per_um() > 0 ? " um" : " dbu";
+  if (pg) ImGui::TextWrapped("%s, %s", app.pg_net_text(sel).c_str(), shape.c_str());
+  ImGui::Text("Layer %s", layer.c_str());
+  ImGui::Text("Size %s x %s%s", app.um(m->box.width()).c_str(), app.um(m->box.height()).c_str(), unit);
+  ImGui::Text("at %s, %s", app.um(m->box.xlo).c_str(), app.um(m->box.ylo).c_str());
+  if (!pg && ImGui::Button(std::format("Cell {}", s.cell_name(sel.id)).c_str())) app.select({PickResult::Kind::Cell, sel.id});
+}
+
 void inspector_panel(App& app, float x, float y, float h) {
   ImGui::SetNextWindowPos({x, y});
   ImGui::SetNextWindowSize({330, h});
@@ -711,7 +771,7 @@ void inspector_panel(App& app, float x, float y, float h) {
   const Selection sel = app.selection;
   if (!snap || sel.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped(snap ? "Click a cell, macro, pin or wire to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back. R, then drag, sets the region to work in."
+    ImGui::TextWrapped(snap ? "Click a cell, macro, pin, wire, power shape or obstruction to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back. R, then drag, sets the region to work in."
                             : "Open a design to start.");
     ImGui::PopStyleColor();
   } else if (sel.kind == PickResult::Kind::Cell && static_cast<std::size_t>(sel.id) < snap->num_cells()) {
@@ -720,6 +780,8 @@ void inspector_panel(App& app, float x, float y, float h) {
     net_details(app, *snap, sel.id);
   } else if (sel.kind == PickResult::Kind::Pin && static_cast<std::size_t>(sel.id) < snap->num_pins()) {
     pin_details(app, *snap, sel.id);
+  } else if (sel.kind == PickResult::Kind::Pg || sel.kind == PickResult::Kind::Obs) {
+    metal_details(app, *snap, sel);
   }
   if (snap && !sel.empty()) {
     if (ImGui::Button("Zoom to  Z")) app.zoom_to_selection(true);

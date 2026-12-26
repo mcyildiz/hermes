@@ -1645,9 +1645,11 @@ class DefParser {
         x.height = um(m->height);
         x.has_obs = !m->obs.empty();
         add_all(m->obs, true);
+        x.obs_end = static_cast<std::uint32_t>(out.shapes.size());
         for (const LefPin& p : m->pins()) add_all(p.shapes, false);
       }
       x.end = static_cast<std::uint32_t>(out.shapes.size());
+      x.obs_end = std::max(x.obs_end, x.begin);
     }
     out.spacing = spacing_tables();
     design_.set_master_shapes(std::make_shared<const MasterShapes>(std::move(out)));

@@ -20,9 +20,10 @@ void atomic_add(T& slot, T v) {
   std::atomic_ref<T>(slot).fetch_add(v, std::memory_order_relaxed);
 }
 
-Dbu default_pitch(const Design& d) {
-  if (d.row_height() > 0) return std::max<Dbu>(1, d.row_height() / 9);
-  return std::max<Dbu>(1, std::min(d.die().width(), d.die().height()) / 2000);
+/// Not rounded: Bookshelf designs have rows of 12 units, so a pitch of 1.33.
+double default_pitch(const Design& d) {
+  if (d.row_height() > 0) return static_cast<double>(d.row_height()) / 9.0;
+  return std::max(1.0, static_cast<double>(std::min(d.die().width(), d.die().height())) / 2000.0);
 }
 
 }  // namespace
@@ -41,7 +42,7 @@ std::uint64_t RouteUsage3D::total_vias() const {
 
 static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) {
   LayerStack st;
-  const Dbu p0 = default_pitch(d);
+  const double p0 = default_pitch(d);
   if (!d.routing_layers().empty()) {
     st.source = "lef";
     const auto layers = d.routing_layers();
@@ -49,7 +50,7 @@ static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) 
     const int first = n >= o.first_routing_layer + 2 ? o.first_routing_layer : 0;
     for (int i = 0; i < n; ++i) {
       const RoutingLayer& l = layers[static_cast<std::size_t>(i)];
-      Dbu pitch = l.pitch > 0 ? l.pitch : l.width + l.spacing;
+      double pitch = static_cast<double>(l.pitch > 0 ? l.pitch : l.width + l.spacing);
       if (pitch <= 0) pitch = p0;
       st.layers.push_back({l.name, l.dir, pitch, i >= first, l.width});
     }
@@ -63,7 +64,7 @@ static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) 
         return static_cast<std::size_t>(l) < v.size() ? v[static_cast<std::size_t>(l)] : 0.0;
       };
       const double h = at(rg.horizontal_capacity), v = at(rg.vertical_capacity);
-      Dbu pitch = static_cast<Dbu>(std::llround(at(rg.min_wire_width) + at(rg.min_wire_spacing)));
+      double pitch = std::round(at(rg.min_wire_width) + at(rg.min_wire_spacing));
       if (pitch <= 0) pitch = p0;
       st.layers.push_back({"M" + std::to_string(l + 1), h >= v ? LayerDir::Horizontal : LayerDir::Vertical,
                            pitch, h > 0.0 || v > 0.0, static_cast<Dbu>(std::llround(at(rg.min_wire_width)))});
@@ -72,7 +73,7 @@ static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) 
   }
   // Default: a typical 6-metal stack for a 9-track library, M1 horizontal.
   st.source = "default (assumed)";
-  const Dbu mult[6] = {1, 1, 1, 2, 2, 4};
+  const double mult[6] = {1, 1, 1, 2, 2, 4};
   for (int i = 0; i < 6; ++i) {
     st.layers.push_back({"M" + std::to_string(i + 1), i % 2 == 0 ? LayerDir::Horizontal : LayerDir::Vertical,
                          p0 * mult[i], i >= o.first_routing_layer});
@@ -83,7 +84,7 @@ static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) 
 LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
   LayerStack st = base_layer_stack(d, o);
   for (LayerInfo& l : st.layers)
-    if (l.width <= 0) l.width = std::max<Dbu>(1, l.pitch / 2);
+    if (l.width <= 0) l.width = std::max<Dbu>(1, static_cast<Dbu>(l.pitch / 2.0));
   for (const RouteRule& r : d.route_rules()) {
     auto& w = st.rule_width.emplace_back();
     for (std::size_t l = 0; l < st.layers.size(); ++l)
@@ -153,7 +154,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
     double file_tracks = -1.0;
     if (from_file) {
       const auto& cap = li.dir == LayerDir::Horizontal ? rg.horizontal_capacity : rg.vertical_capacity;
-      file_tracks = l < cap.size() ? cap[l] / static_cast<double>(std::max<Dbu>(1, li.pitch)) : 0.0;
+      file_tracks = l < cap.size() ? cap[l] / std::max(1.0, li.pitch) : 0.0;
     }
     std::size_t sn = 0;
     const double keep = 1.0 - reserve(l);
@@ -165,7 +166,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
         double t = file_tracks >= 0.0
                        ? file_tracks
                        : static_cast<double>(li.dir == LayerDir::Horizontal ? br.height() : br.width()) /
-                             static_cast<double>(li.pitch);
+                             li.pitch;
         const double all = t;
         if (!blocked[l].empty()) {
           // Overlapping macros can sum past 1, and float sums of a fully

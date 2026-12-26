@@ -85,10 +85,22 @@ class RouteGraph {
   std::vector<std::int32_t>& use_vec() { return use_; }
   std::vector<float>& hist_vec() { return hist_; }
   std::vector<std::int32_t>& layer_use_vec(int l) { return luse_[static_cast<std::size_t>(l)]; }
+  /// GlobalRouterOptions::full_cost, for the router's edge costs.
+  float full_cost() const { return full_cost_; }
+  void set_full_cost(float c) { full_cost_ = c; }
   void clear_usage();
+  /// Sets the tracks of layer l in GCell n that wires inside it take from the
+  /// edges. refresh_capacity() then updates the capacity of one edge.
+  void set_taken(int l, int n, float tracks) {
+    auto& t = taken_[static_cast<std::size_t>(l)];
+    if (t.empty()) t.assign(num_nodes(), 0.0f);
+    t[static_cast<std::size_t>(n)] = tracks;
+  }
+  void refresh_capacity(std::uint32_t e);
 
  private:
   BinGrid grid_;
+  float full_cost_ = 0.0f;
   LayerStack stack_;
   int nx_ = 0, ny_ = 0;
   std::uint32_t nh_ = 0, nv_ = 0;
@@ -96,6 +108,7 @@ class RouteGraph {
   std::vector<float> cap_, hist_;
   std::vector<std::int32_t> use_;
   std::vector<std::vector<float>> lcap_;
+  std::vector<std::vector<float>> lcap0_, taken_;  // before / tracks taken off by local wires (empty: none)
   std::vector<std::vector<std::int32_t>> luse_;
   std::vector<std::vector<float>> gcap_;
 };

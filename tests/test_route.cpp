@@ -422,6 +422,42 @@ void test_rip_up_and_reroute_reduces_overflow() {
   CHECK(usage_consistent(d, nego));
 }
 
+// Rerouting single connections keeps every route a tree whose ends are pins,
+// and gets lower than rerouting whole nets.
+void test_reroute_connections() {
+  Design d = make(20000, 1500);
+  GlobalRouterOptions o = opts();
+  o.max_iterations = 30;
+  GlobalRouter r(o);
+  const double of = r.route(d).total_overflow;
+  const RouteGraph& g = *r.graph();
+  std::size_t loops = 0, loose = 0;
+  std::vector<int> deg(g.num_nodes(), 0);
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    const auto E = r.net_edges(n);
+    if (E.empty()) continue;
+    std::vector<int> nodes;
+    for (std::uint32_t e : E) {
+      const auto [x, y] = g.ends(e);
+      for (int k : {x, y})
+        if (deg[static_cast<std::size_t>(k)]++ == 0) nodes.push_back(k);
+    }
+    loops += nodes.size() != E.size() + 1;
+    const auto pins = pin_nodes(d, g, n);
+    for (int k : nodes) {
+      loose += deg[static_cast<std::size_t>(k)] == 1 && !std::binary_search(pins.begin(), pins.end(), k);
+      deg[static_cast<std::size_t>(k)] = 0;
+    }
+  }
+  CHECK(loops == 0 && loose == 0);
+  o.local_rrr = false;
+  GlobalRouter whole(o);
+  const double whole_of = whole.route(d).total_overflow;
+  std::fprintf(stderr, "  overflow %.1f, whole nets %.1f\n", of, whole_of);
+  CHECK(of < whole_of);
+  CHECK(all_connected(d, whole) && usage_consistent(d, whole));
+}
+
 void test_reroute_nets_changes_only_scope() {
   Design d = make(8000);
   GlobalRouter r(opts());
@@ -887,6 +923,78 @@ void test_wires_reach_pins() {
   check(r);
 }
 
+// GCells of a number of tracks of one layer.
+void test_gcell_tracks() {
+  Design d = make(8000);
+  auto grid = [&](double tracks, const std::string& layer) {
+    GlobalRouterOptions o = opts();
+    o.gcell_tracks = tracks;
+    o.gcell_layer = layer;
+    return GlobalRouter(o).gcell_grid(d);
+  };
+  const LayerStack st = layer_stack_for(d);
+  for (const auto& [layer, l] : {std::pair<std::string, std::size_t>{"M2", 1}, {"m2", 1}, {"metal2", 1}, {"2", 1}, {"M5", 4}}) {
+    const BinGrid g = grid(15, layer);
+    const double side = 15 * st.layers[l].pitch;
+    CHECK(static_cast<double>(g.bin_width()) >= side && static_cast<double>(g.bin_width()) < 1.1 * side + 1);
+    CHECK(static_cast<double>(g.bin_height()) >= side && static_cast<double>(g.bin_height()) < 1.1 * side + 1);
+  }
+  for (const char* bad : {"M9", "poly", "0", ""}) {
+    bool thrown = false;
+    try {
+      grid(15, bad);
+    } catch (const std::runtime_error&) {
+      thrown = true;
+    }
+    CHECK(thrown);
+  }
+}
+
+// local_net_tracks: nets inside one GCell lower the capacities around it, and
+// the capacities follow moves and trials.
+void test_local_net_tracks() {
+  Design d = make(8000);
+  GlobalRouterOptions o = opts();
+  GlobalRouter off(o);
+  off.route(d);
+  o.local_net_tracks = true;
+  GlobalRouter r(o);
+  r.route(d);
+  auto caps = [](const GlobalRouter& gr) {
+    std::vector<float> c;
+    for (std::uint32_t e = 0; e < gr.graph()->num_edges(); ++e) {
+      c.push_back(gr.graph()->cap(e));
+      for (int l : gr.graph()->layers_of(e)) c.push_back(gr.graph()->layer_cap(l, e));
+    }
+    return c;
+  };
+  const auto full = caps(off), first = caps(r);
+  std::size_t less = 0, more = 0;
+  for (std::size_t i = 0; i < full.size(); ++i) less += first[i] < full[i], more += first[i] > full[i];
+  CHECK(less > 100 && more == 0);
+  CHECK(r.route_usage(d).total_wirelength() == r.stats().wirelength);
+  // Moves in a trial, rolled back; then for good: as a new router.
+  std::vector<Point> home;
+  for (Id c = 0; c < 60; ++c) home.push_back(d.cell(c).loc);
+  auto move = [&] {
+    for (Id c = 0; c < 60; ++c) d.move_cell(c, d.cell(c + 1000).loc);
+    d.flush();
+    r.update(d);
+  };
+  r.begin_trial();
+  move();
+  CHECK(caps(r) != first);
+  r.rollback_trial();
+  CHECK(caps(r) == first);
+  for (Id c = 0; c < 60; ++c) d.move_cell(c, home[static_cast<std::size_t>(c)]);
+  d.flush();
+  CHECK(r.update(d).nets_rerouted == 0 && caps(r) == first);
+  move();
+  GlobalRouter fresh(o);
+  fresh.route(d);
+  CHECK(caps(r) == caps(fresh));
+}
+
 // Every wire has a width: the layer's default, or that of the net's rule.
 void test_wire_widths() {
   Design d = make(3000);
@@ -1190,6 +1298,7 @@ int main(int argc, char** argv) {
       {"congested_reroute_deterministic", test_congested_reroute_deterministic},
       {"region_reroute_never_adds_overflow", test_region_reroute_never_adds_overflow},
       {"rip_up_and_reroute_reduces_overflow", test_rip_up_and_reroute_reduces_overflow},
+      {"reroute_connections", test_reroute_connections},
       {"reroute_nets_changes_only_scope", test_reroute_nets_changes_only_scope},
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},
       {"update_follows_design_changes", test_update_follows_design_changes},
@@ -1205,6 +1314,8 @@ int main(int argc, char** argv) {
       {"shapes_match_routes", test_shapes_match_routes},
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},
       {"wires_reach_pins", test_wires_reach_pins},
+      {"gcell_tracks", test_gcell_tracks},
+      {"local_net_tracks", test_local_net_tracks},
       {"placer_map_in_tracks", test_placer_map_in_tracks},
       {"routability_feedback_on_track_map", test_routability_feedback_on_track_map},
   };

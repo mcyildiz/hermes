@@ -22,9 +22,12 @@
 // Z, where wire the net already has is free. Congestion only breaks ties in
 // the shared choice: rip-up and reroute resolves it. Nets go in rounds that
 // read a frozen usage (deterministic, parallel). Rip-up and reroute then
-// repeats, while edges overflow: raise history cost on overflowed edges,
-// rip up the nets that use them and reroute them with A* in their box plus a
-// margin, under PathFinder costs (1 + history) * (1 + penalty * overflow).
+// repeats, while edges overflow: raise the history cost of overflowed edges,
+// rip up the connections that use them (the wire between two pins or
+// branches of a net) and join the net's parts again with A*, from any point
+// of one to any point of another, in a window that grows each time the net is
+// tried. An edge costs 1, plus up to full_cost as it fills, plus its history,
+// plus the penalty per track of overflow.
 // Nets are rerouted in fixed-size chunks: all nets of a chunk in parallel
 // against the same frozen congestion, even where their search windows
 // overlap, then committed one by one in a fixed order. A route that would
@@ -35,8 +38,9 @@
 //
 // Nets with all pins in one GCell have no edge in that graph. They get a
 // Steiner tree on their real pin positions, with L shapes that share wire, on
-// the lowest routing layer of each direction. They take no tracks from the
-// graph's edges.
+// the lowest routing layer of each direction. With local_net_tracks, they
+// take tracks from the graph's edges: all wire of such nets in a GCell, over
+// the GCell's side, is the tracks the other nets lose at its borders.
 //
 // Real wires. The graph's routes run from GCell to GCell. The real wires of a
 // net follow from its route: each straight wire goes where it makes the net
@@ -85,6 +89,13 @@ struct GlobalRouterOptions {
   int grid_x = 0;
   int grid_y = 0;
   double gcell_rows = 6.0;
+  /// > 0: the automatic GCell side is this many tracks of `gcell_layer`
+  /// (a layer name of the design, M2 for its second layer, or a number from
+  /// 1 = bottom) instead of gcell_rows. GCells get at least this many tracks.
+  double gcell_tracks = 0.0;
+  std::string gcell_layer;
+  /// Wires of nets inside one GCell take tracks away from the other nets.
+  bool local_net_tracks = false;
   int max_grid = 1024;              ///< Auto grid cap per side.
   /// > 0: the placer's 2-D map (make_map) uses this uniform capacity per
   /// GCell in DBU of wire and `macro_blockage` (the old model). 0: the map
@@ -113,18 +124,21 @@ struct GlobalRouterOptions {
   /// in the other pattern costs. 0: congestion only decides between choices
   /// of equal length (rip-up and reroute resolves it later).
   double pattern_congestion = 0.0;
-  int max_iterations = 60;          ///< Rip-up and reroute iterations (full route).
+  int max_iterations = 100;         ///< Rip-up and reroute iterations (full route).
   int maze_margin = 8;              ///< GCells added around a connection's box for the A* search.
-  /// Rip-up and reroute only the part of a net around its overflowed edges
-  /// (their box plus rrr_margin), not the whole net: less work,
-  /// and fewer conflicts between nets rerouted together. Falls back to the whole net when
-  /// the part cannot be reconnected locally.
+  /// Rip up and reroute only the connections of a net (its wire between two
+  /// pins or branches) that overflow, not the whole net, within rrr_margin
+  /// GCells, and margin_growth more each time the net is tried again. Falls
+  /// back to the whole net where that fails.
   bool local_rrr = true;
-  int rrr_margin = 6;
-  double history_increment = 1.0;   ///< Added per overflowed track per iteration.
+  int rrr_margin = 8;
+  double margin_growth = 1.0;
+  int retry_spacing = 8;            ///< Nets tried this many times wait one more iteration before the next.
+  double full_cost = 4.0;           ///< Cost of a full edge above that of an empty one (1), rising smoothly before.
+  double history_increment = 5.0;   ///< Added per iteration in which an edge overflows.
   double overflow_penalty = 4.0;    ///< Initial penalty per overflowed track.
   double penalty_growth = 1.5;      ///< Penalty factor per iteration.
-  double max_penalty = 1000.0;
+  double max_penalty = 20.0;
   /// Rip-up and reroute stops when the last stall_iterations iterations
   /// together lowered the best overflow by less than stall_min_gain (0 =
   /// never; short repairs use at most half their iterations).
@@ -233,6 +247,7 @@ class GlobalRouter {
   void set_options(const GlobalRouterOptions& o) { opts_ = o; }
 
   /// The GCell grid this router uses for a design.
+  /// Throws std::runtime_error if gcell_layer is not a layer of the design.
   BinGrid gcell_grid(const Design& design) const;
 
   // --- Placer-side estimate ---------------------------------------------------

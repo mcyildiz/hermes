@@ -113,6 +113,11 @@ void test_default_layer_stack() {
   CHECK(!st.layers[0].routable);
   CHECK(st.layers[1].routable && st.layers[1].dir == LayerDir::Vertical);
   CHECK(st.layers[0].pitch == 100);
+  // Rows of 12 units (Bookshelf): the pitch is not rounded to 1.
+  d.set_row_height(12);
+  const LayerStack fine = layer_stack_for(d);
+  CHECK(std::abs(fine.layers[1].pitch - 12.0 / 9.0) < 1e-12 && std::abs(fine.layers[5].pitch - 48.0 / 9.0) < 1e-12);
+  CHECK(fine.layers[1].width >= 1);
 }
 
 // --- 3-D usage ---------------------------------------------------------------

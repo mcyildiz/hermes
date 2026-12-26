@@ -1,6 +1,7 @@
 #include "hermes/route/pin_access.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 
 namespace hermes {

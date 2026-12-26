@@ -187,6 +187,11 @@ std::string App::um(Dbu v) const {
   return std::format("{:.3f}", static_cast<double>(v) / d);
 }
 
+std::string App::width_um(double v) const {
+  const double d = dbu_per_um();
+  return d <= 0 ? std::format("{:.6g}", std::round(v * 100.0) / 100.0) : std::format("{:.3f}", v / d);
+}
+
 // --- Commands / script --------------------------------------------------------
 
 void App::print_terminal(const std::string& text) {

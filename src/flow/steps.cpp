@@ -243,6 +243,7 @@ QorReport qor_design(const Design& design, const FlowEngines& eng, QorOptions op
   const BinGrid g = eng.router.gcell_grid(design);
   opts.pg_reserve = eng.router.options().pg_reserve;
   opts.pg_mar_factor = eng.router.options().pg_mar_factor;
+  opts.stacked_via_tracks = eng.router.options().stacked_via_tracks;
   return compute_qor(design, opts, nullptr, g.nx(), g.ny());
 }
 

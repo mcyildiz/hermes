@@ -1187,6 +1187,8 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("pg_mar_factor", &GlobalRouterOptions::pg_mar_factor,
                      "A gap between PG shapes along a track is usable from 2 x end-of-line spacing + this many times "
                      "the shortest legal wire (minimum area / width).")
+      .def_readwrite("stacked_via_tracks", &GlobalRouterOptions::stacked_via_tracks,
+                     "Vias take tracks on layers they pass through without a wire of their net.")
       .def_readwrite("max_iterations", &GlobalRouterOptions::max_iterations)
       .def_readwrite("stall_iterations", &GlobalRouterOptions::stall_iterations)
       .def_readwrite("stall_min_gain", &GlobalRouterOptions::stall_min_gain)

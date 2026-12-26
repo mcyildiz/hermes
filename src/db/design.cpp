@@ -75,6 +75,7 @@ Design::Design(const Design& o)
       route_rules_(o.route_rules_),
       cell_edge_rules_(o.cell_edge_rules_),
       pg_(o.pg_),
+      master_shapes_(o.master_shapes_),
       pin_shapes_(o.pin_shapes_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
@@ -116,6 +117,7 @@ Design::Design(Design&& o) noexcept
       route_rules_(std::move(o.route_rules_)),
       cell_edge_rules_(std::move(o.cell_edge_rules_)),
       pg_(std::move(o.pg_)),
+      master_shapes_(std::move(o.master_shapes_)),
       pin_shapes_(std::move(o.pin_shapes_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
@@ -154,6 +156,7 @@ Design& Design::operator=(Design&& o) noexcept {
   route_rules_ = std::move(o.route_rules_);
   cell_edge_rules_ = std::move(o.cell_edge_rules_);
   pg_ = std::move(o.pg_);
+  master_shapes_ = std::move(o.master_shapes_);
   pin_shapes_ = std::move(o.pin_shapes_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
@@ -286,6 +289,19 @@ void Design::set_pg(std::shared_ptr<const PgNetwork> pg) {
     if (!ok) throw std::invalid_argument("Design: inconsistent power/ground shapes");
   }
   pg_ = std::move(pg);
+  pending_.floorplan = true;
+}
+
+void Design::set_master_shapes(std::shared_ptr<const MasterShapes> shapes) {
+  if (shapes && shapes->empty()) shapes.reset();
+  if (shapes) {
+    bool ok = true;
+    for (const auto& s : shapes->shapes) ok = ok && s.layer >= 0 && static_cast<std::size_t>(s.layer) < routing_layers_.size();
+    for (const auto& m : shapes->masters) ok = ok && m.begin <= m.end && m.end <= shapes->shapes.size();
+    for (const auto& t : shapes->spacing) ok = ok && t.spacing.size() == t.widths.size() * t.lengths.size();
+    if (!ok) throw std::invalid_argument("Design: inconsistent shapes of library cells");
+  }
+  master_shapes_ = std::move(shapes);
   pending_.floorplan = true;
 }
 

@@ -6,7 +6,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <set>
 #include <numeric>
 #include <random>
 #include <string_view>
@@ -93,6 +95,13 @@ Design make(int cells, Dbu pitch = 900, unsigned seed = 1) { return local_design
 GlobalRouterOptions opts(int grid = 0) {
   GlobalRouterOptions o;
   o.grid_x = o.grid_y = grid;  // 0: auto (6 rows per GCell)
+  return o;
+}
+
+/// The same without the tracks that vias take on layers they pass through.
+GlobalRouterOptions opts_wires_only() {
+  GlobalRouterOptions o = opts();
+  o.stacked_via_tracks = false;
   return o;
 }
 
@@ -285,6 +294,247 @@ void test_pg_gaps_along_tracks() {
   o.macro_blocked_layers = 2;
   const auto cap = m2_capacity(m, o);
   CHECK(cap[0] == 0.0f && near(cap[1], 5 - 2 * 0.5) && near(cap[2], 8));
+}
+
+/// pg_design() with a macro of 3000 x 1000 at (2000, 0) that has these shapes.
+Design obs_design(std::vector<MasterShapes::Shape> shapes, std::vector<Rect> pg = {}, bool has_obs = true, Orient o = Orient::N) {
+  Design d = pg_design(pg);
+  const Id c = d.add_cell("ram", 3000, 1000, true);
+  d.set_cell_master(c, "RAM");
+  auto ms = std::make_shared<MasterShapes>();
+  ms->masters.resize(d.master_names().size());
+  auto& m = ms->masters[static_cast<std::size_t>(d.cell_master_ids()[static_cast<std::size_t>(c)])];
+  m.width = 3000;
+  m.height = 1000;
+  m.has_obs = has_obs;
+  m.end = static_cast<std::uint32_t>(shapes.size());
+  ms->shapes = std::move(shapes);
+  PgNetwork::SpacingTable t;  // 150 next to metal wider than 40
+  t.widths = {0, 40};
+  t.lengths = {0};
+  t.spacing = {50, 150};
+  ms->spacing.assign(4, t);
+  d.set_master_shapes(ms);
+  d.move_cell(c, {2000, 0});
+  d.set_orient(c, o);
+  d.flush();
+  return d;
+}
+
+// Obstructions of a macro block tracks shape by shape, each with its spacing.
+void test_obstructions_block_tracks() {
+  const auto edges = [](const Design& d, int layer) {
+    RouteUsageOptions o;
+    std::vector<std::vector<float>> e;
+    layer_capacity(d, layer_stack_for(d, o), BinGrid(d.die(), 10, 1), o, &e);
+    return e[static_cast<std::size_t>(layer)];
+  };
+  // Between tracks 450 and 550: both are closer than 50 / 2 + 50. Not the
+  // whole macro, and no other layer.
+  const Rect bar{100, 475, 2900, 525};
+  const Design d = obs_design({{bar, 1}});
+  auto cap = m2_capacity(d);
+  CHECK(near(cap[1], 10) && near(cap[3], 8) && near(cap[5], 10));
+  // It starts and ends within GCells 2 and 4: wires can come up to it there,
+  // but none passes.
+  CHECK(near(cap[2], 9) && near(cap[4], 9));
+  auto e = edges(d, 1);
+  CHECK(near(e[1], 10) && near(e[2], 8) && near(e[3], 8) && near(e[4], 10) && e[9] == 0.0f);
+  const RouteUsageOptions o;
+  CHECK(layer_capacity(d, layer_stack_for(d, o), BinGrid(d.die(), 10, 1), o)[2] ==
+        layer_capacity(pg_design({}), layer_stack_for(d, o), BinGrid(d.die(), 10, 1), o)[2]);
+  // Rules: spacing by real width (150), DESIGNRULEWIDTH, SPACING.
+  CHECK(near(m2_capacity(obs_design({{bar, 1, -1}}))[3], 6));
+  CHECK(near(m2_capacity(obs_design({{bar, 1, 41}}))[3], 6) && near(m2_capacity(obs_design({{bar, 1, 40}}))[3], 8));
+  CHECK(near(m2_capacity(obs_design({{bar, 1, 0, 0}}))[3], 10) && near(m2_capacity(obs_design({{bar, 1, 0, 150}}))[3], 6));
+  // Power/ground metal and obstructions on the same tracks count once.
+  cap = m2_capacity(obs_design({{bar, 1}, {bar, 1}, {{0, 480, 3000, 520}, 1}}, {{0, 475, 10000, 525}}));
+  CHECK(near(cap[3], 8) && near(cap[7], 8));
+  // The shapes turn with the cell: tracks 50 and 150 in GCell 2, or 850 and
+  // 950 in GCell 4.
+  const std::vector<MasterShapes::Shape> corner{{{100, 75, 900, 125}, 1}};
+  cap = m2_capacity(obs_design(corner));
+  CHECK(near(cap[2], 8) && near(cap[4], 10));
+  cap = m2_capacity(obs_design(corner, {}, true, Orient::S));
+  CHECK(near(cap[2], 10) && near(cap[4], 8));
+  // A macro without obstructions in the library blocks whole layers.
+  RouteUsageOptions low;
+  low.macro_blocked_layers = 2;
+  cap = m2_capacity(obs_design({}, {}, false), low);
+  CHECK(cap[3] == 0.0f && near(cap[1], 5) && near(cap[6], 10));  // the spacing reaches into GCell 1
+  CHECK(near(m2_capacity(obs_design({}), low)[3], 10));
+}
+
+// All turns of a shape agree with the cell's box.
+void test_master_shapes_turn() {
+  MasterShapes::Master m;
+  m.width = 30;
+  m.height = 10;
+  const Rect r{1, 2, 7, 5};
+  const auto is = [&](Orient o, const Rect& q) {
+    const Rect a = MasterShapes::placed(r, m, o, {100, 200});
+    return a.xlo == 100 + q.xlo && a.ylo == 200 + q.ylo && a.xhi == 100 + q.xhi && a.yhi == 200 + q.yhi;
+  };
+  CHECK(is(Orient::N, {1, 2, 7, 5}) && is(Orient::S, {23, 5, 29, 8}));
+  CHECK(is(Orient::W, {5, 1, 8, 7}) && is(Orient::E, {2, 23, 5, 29}));
+  CHECK(is(Orient::FN, {23, 2, 29, 5}) && is(Orient::FS, {1, 5, 7, 8}));
+  CHECK(is(Orient::FW, {2, 1, 5, 7}) && is(Orient::FE, {5, 23, 8, 29}));
+}
+
+// A macro that blocks all layers can be connected: a way to each pin.
+void test_pins_of_blocked_macros() {
+  std::vector<MasterShapes::Shape> all;
+  for (int l = 0; l < 4; ++l) all.push_back({{0, 0, 3000, 1000}, l});
+  Design d = obs_design(all);
+  const Id c = d.add_cell("inv", 100, 100);
+  d.move_cell(c, {8000, 500});
+  const Id n = d.add_net("n");
+  d.connect(static_cast<Id>(0), n, "q", {2500, 500}, PinDir::Output);  // 500 from its right side
+  d.connect(c, n, "a");
+  d.flush();
+  GlobalRouterOptions o = opts();
+  o.grid_x = 10;
+  o.grid_y = 1;
+  GlobalRouter r(o);
+  const GlobalRouteResult res = r.route(d);
+  const RouteGraph& g = *r.graph();
+  CHECK(res.total_overflow == 0 && all_connected(d, r));
+  CHECK(g.cap(g.h_edge(4, 0)) > 0 && g.layer_cap(1, g.h_edge(2, 0)) == 0 && g.layer_cap(1, g.h_edge(3, 0)) == 0);
+
+  // A pin with shapes: the track is on its own layer if that runs towards the
+  // side, else on the next one above that does. M2 and M4 are horizontal here.
+  std::vector<RoutingLayer> layers(d.routing_layers().begin(), d.routing_layers().end());
+  layers[3].dir = LayerDir::Horizontal;
+  d.set_routing_layers(layers);
+  const LayerStack st = layer_stack_for(d, {});
+  for (int pin_layer = 0; pin_layer < 4; ++pin_layer) {
+    auto ps = std::make_shared<PinShapes>();
+    const PinShapes::Box b{-50, -50, 50, 50, pin_layer};
+    const std::int32_t id = ps->add({&b, 1});
+    d.set_pin_shapes(ps);
+    d.set_pin_shape(d.net_pins(n)[0], id);
+    std::vector<std::vector<float>> edge;
+    layer_capacity(d, st, g.grid(), {}, &edge);
+    const bool low = pin_layer < 2;
+    CHECK(edge[low ? 1 : 3][4] >= edge[low ? 3 : 1][4] + 0.99f);
+  }
+}
+
+// Vias passing through a layer without a wire of their net take tracks there,
+// always as many as the routes say, also after incremental changes.
+void test_stacked_vias() {
+  // The shortest wire (400) and the end-of-line spacing (60), of 1000.
+  const Design p = pg_design({});
+  const LayerStack st = layer_stack_for(p, {});
+  CHECK(near(stacked_via_demand(p, st, BinGrid(p.die(), 10, 1), 1), 0.46));
+  CHECK(stacked_via_demand(p, st, BinGrid(p.die(), 10, 1), 0) == 0.0);    // pins only
+  CHECK(stacked_via_demand(p, st, BinGrid(p.die(), 100, 1), 1) == 1.0);  // no more than its track
+
+  Design d = make(8000);
+  GlobalRouter r(opts()), off(opts_wires_only());
+  r.route(d);
+  off.route(d);
+  const auto counted = [&](const GlobalRouter& gr) {
+    const RouteGraph& g = *gr.graph();
+    const int L = g.num_layers();
+    std::vector<int> want(g.num_nodes() * static_cast<std::size_t>(L), 0);
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+      const auto E = gr.net_edges(n);
+      const auto Lv = gr.net_layers(n);
+      if (E.empty()) continue;
+      std::map<int, std::set<int>> at;
+      for (int q : pin_nodes(d, g, n)) at[q].insert(0);
+      for (std::size_t k = 0; k < E.size(); ++k) {
+        at[g.ends(E[k]).first].insert(Lv[k]);
+        at[g.ends(E[k]).second].insert(Lv[k]);
+      }
+      for (const auto& [node, ls] : at)
+        for (int l = *ls.begin() + 1; l < *ls.rbegin(); ++l)
+          if (!ls.count(l) && g.stack_tracks(l) > 0) ++want[static_cast<std::size_t>(node) * static_cast<std::size_t>(L) + static_cast<std::size_t>(l)];
+    }
+    long sum = 0;
+    bool same = true;
+    for (int n = 0; n < static_cast<int>(g.num_nodes()); ++n)
+      for (int l = 0; l < L; ++l) {
+        const int w = want[static_cast<std::size_t>(n) * static_cast<std::size_t>(L) + static_cast<std::size_t>(l)];
+        sum += w;
+        same = same && g.stacks(l, n) == w;
+      }
+    CHECK(sum > 1000);
+    return same;
+  };
+  const auto caps = [](const GlobalRouter& gr) {
+    std::vector<float> c;
+    for (std::uint32_t e = 0; e < gr.graph()->num_edges(); ++e) c.push_back(gr.graph()->cap(e));
+    return c;
+  };
+  CHECK(counted(r));
+  const auto full = caps(off), first = caps(r);
+  std::size_t less = 0, more = 0;
+  for (std::size_t i = 0; i < full.size(); ++i) less += first[i] < full[i], more += first[i] > full[i];
+  CHECK(less > 100 && more == 0);
+  // The usage report has them: the tracks of the wires plus these.
+  double extra = 0.0, tracks = 0.0;
+  const RouteUsage3D u = r.route_usage(d);
+  const RouteGraph& g = *r.graph();
+  for (int l = 0; l < g.num_layers(); ++l)
+    for (int n = 0; n < static_cast<int>(g.num_nodes()); ++n) {
+      extra += static_cast<double>(g.stack_tracks(l)) * g.stacks(l, n);
+      tracks += static_cast<double>(u.demand[static_cast<std::size_t>(l)][static_cast<std::size_t>(n)]);
+      g.for_each_edge_at(l, n, [&](std::uint32_t e) { tracks -= 0.5 * g.layer_use(l, e); });
+    }
+  CHECK(std::abs(tracks - extra) < 1e-3 * extra);
+  // A trial and back; then for good. An edge's capacity is always that of
+  // the vias at its ends.
+  auto move = [&] {
+    for (Id c = 0; c < 60; ++c) d.move_cell(c, d.cell(c + 1000).loc);
+    d.flush();
+    r.update(d);
+  };
+  std::vector<Point> home;
+  for (Id c = 0; c < 60; ++c) home.push_back(d.cell(c).loc);
+  r.begin_trial();
+  move();
+  CHECK(counted(r) && caps(r) != first);
+  r.rollback_trial();
+  CHECK(caps(r) == first);
+  for (Id c = 0; c < 60; ++c) d.move_cell(c, home[static_cast<std::size_t>(c)]);
+  d.flush();
+  CHECK(r.update(d).nets_rerouted == 0 && counted(r));
+  move();
+  CHECK(counted(r) && usage_consistent(d, r) && all_connected(d, r));
+  r.run_stage(d, RouteStage::RipupReroute);
+  CHECK(counted(r));
+  bool right = true;
+  for (std::uint32_t e = 0; e < g.num_edges(); ++e)
+    for (int l : g.layers_of(e)) right = right && g.layer_cap(l, e) == g.cap_with_stacks(l, e, g.ends(e).first, 0);
+  CHECK(right);
+}
+
+// A cell with metal on a routing layer moves: the capacities follow, without a
+// full route.
+void test_moved_obstructions() {
+  Design d = obs_design({{{100, 475, 900, 525}, 1}});
+  const Id c = d.add_cell("std", 1000, 1000);
+  d.set_cell_master(c, "RAM");
+  d.move_cell(c, {7000, 0});
+  const Id a = d.add_cell("a", 100, 100), b = d.add_cell("b", 100, 100), n = d.add_net("n");
+  d.move_cell(b, {1500, 0});
+  d.connect(a, n, "z", {}, PinDir::Output);
+  d.connect(b, n, "a");
+  d.flush();
+  GlobalRouterOptions o = opts();
+  o.grid_x = 10;
+  o.grid_y = 1;
+  GlobalRouter r(o);
+  r.route(d);
+  CHECK(near(r.graph()->gcell_capacity()[1][7], 8) && near(r.graph()->gcell_capacity()[1][9], 10));
+  d.move_cell(c, {9000, 0});
+  d.flush();
+  CHECK(!r.routes_current(d));
+  CHECK(r.update(d).nets_rerouted == 0);
+  CHECK(near(r.graph()->gcell_capacity()[1][7], 10) && near(r.graph()->gcell_capacity()[1][9], 8));
+  CHECK(r.routes_current(d));
 }
 
 void test_pg_reserve() {
@@ -494,7 +744,7 @@ void test_reroute_nets_changes_only_scope() {
 }
 
 void test_region_reroute_keeps_outside() {
-  Design d = make(20000, 1100);
+  Design d = make(20000, 900);
   GlobalRouter r(opts());
   r.route(d);
   const RouteGraph& g = *r.graph();
@@ -1123,7 +1373,7 @@ void test_gcell_tracks() {
 // the capacities follow moves and trials.
 void test_local_net_tracks() {
   Design d = make(8000);
-  GlobalRouterOptions o = opts();
+  GlobalRouterOptions o = opts_wires_only();
   GlobalRouter off(o);
   off.route(d);
   o.local_net_tracks = true;
@@ -1403,7 +1653,7 @@ void test_pattern_overlap_shortens_wires() {
 // more where tracks are free, and layers never overflow where the graph does not.
 void test_layers_of_whole_nets() {
   Design d = make(3000);
-  GlobalRouterOptions o = opts();
+  GlobalRouterOptions o = opts_wires_only();
   o.layer_fill = o.layer_length = 0;  // vias only
   GlobalRouter r(o);
   const GlobalRouteResult res = r.route(d);
@@ -1461,8 +1711,8 @@ void test_layers_of_whole_nets() {
 
   // Another round keeps the wires, and about the same vias or fewer.
   Design c = make(20000, 1100);
-  GlobalRouter one(opts());
-  o = opts();
+  GlobalRouter one(opts_wires_only());
+  o = opts_wires_only();
   o.layer_passes = 1;
   GlobalRouter two(o);
   const GlobalRouteResult a = one.route(c), b = two.route(c);
@@ -1555,6 +1805,11 @@ int main(int argc, char** argv) {
       {"pg_blocks_tracks", test_pg_blocks_tracks},
       {"pg_gaps_along_tracks", test_pg_gaps_along_tracks},
       {"pg_reserve", test_pg_reserve},
+      {"obstructions_block_tracks", test_obstructions_block_tracks},
+      {"master_shapes_turn", test_master_shapes_turn},
+      {"pins_of_blocked_macros", test_pins_of_blocked_macros},
+      {"stacked_vias", test_stacked_vias},
+      {"moved_obstructions", test_moved_obstructions},
       {"deterministic_across_threads", test_deterministic_across_threads},
       {"congested_reroute_deterministic", test_congested_reroute_deterministic},
       {"region_reroute_never_adds_overflow", test_region_reroute_never_adds_overflow},

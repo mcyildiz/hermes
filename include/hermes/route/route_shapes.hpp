@@ -5,8 +5,9 @@
 //
 // RouteShapes is an immutable copy of every net's route (GlobalRouter::
 // shapes()), so it can be read from any thread while the router works on.
-// Wires connect the pins at their real positions. They have a layer but no
-// track: wires of different nets may lie on each other.
+// Every wire lies on a track of its layer; wires of different nets may lie on
+// each other. Pins off the tracks have a short piece, on M1 or M2, that does
+// not follow the layer's direction.
 
 #include <cstdint>
 #include <span>

@@ -44,9 +44,11 @@
 // the GCell's side, is the tracks the other nets lose at its borders.
 //
 // Real wires. The graph's routes run from GCell to GCell. The real wires of a
-// net follow from its route: each straight wire goes where it makes the net
-// shortest inside its row or column of GCells (the median of the pins and
-// wires it joins), and each pin is joined to the nearest wire of the net.
+// net follow from its route: each straight wire goes to the track where it
+// makes the net shortest inside its row or column of GCells (nearest to the
+// median of the pins and wires it joins), and each pin is joined to the nearest
+// wire of the net. All wires are on tracks (hermes/route/tracks.hpp), but for
+// a short piece on M1 or M2 at a pin that is not; different nets may overlap.
 // The route itself does not change, nor does the overflow. Totals (wirelength,
 // vias), shapes and usage per layer are those of the real wires.
 //
@@ -325,8 +327,7 @@ class GlobalRouter {
   /// Total 2-D overflow inside a DBU rectangle (edges with both ends in it).
   double overflow_in(const Rect& area) const;
   /// The real wires and vias of one net, connecting its pins where they are
-  /// now. If pins left their GCells since the net was routed: its route on
-  /// GCell centers, without the pins.
+  /// now. Pins that left their GCells since the net was routed are left out.
   void net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
                   std::vector<ViaShape>* vias = nullptr) const;
   /// The same route from GCell center to GCell center, for tools that work on

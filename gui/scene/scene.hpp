@@ -26,6 +26,7 @@
 
 #include "hermes/db/snapshot.hpp"
 #include "hermes/route/route_shapes.hpp"
+#include "hermes/route/tracks.hpp"
 #include "gui/scene/layers.hpp"
 
 namespace hermes::gui {
@@ -62,15 +63,6 @@ inline constexpr std::uint32_t width_of(std::uint32_t s) { return s >> kWidthShi
 inline constexpr bool is_ndr(std::uint32_t s) { return (s & kNdr) != 0; }
 inline constexpr int layer_of(std::uint32_t s) { return static_cast<int>(s & kLayerMask); }
 }  // namespace style
-
-/// Evenly spaced tracks of one layer, in DBU. As TrackGrid, but the assumed
-/// layers of a design without layer data can have a fractional pitch.
-struct TrackLines {
-  std::int32_t layer = 0;
-  LayerDir dir = LayerDir::Horizontal;
-  double start = 0, step = 0;
-  std::int64_t count = 0;
-};
 
 /// Static technology data the viewer needs, taken from the Design once at
 /// load (it does not change while engines run).

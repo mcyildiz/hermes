@@ -7,9 +7,14 @@
 // a via up, if that is below the bottom routing layer: with M2 as the bottom
 // one, M1 to M1 or M1 to a pin above it, never two pins that are both higher.
 // "Close" is GlobalRouterOptions::direct_pin_connection_gcells or
-// direct_pin_connection_length. Such a wire lies on that layer's tracks and may
-// run both ways there, unless the LEF forbids that. These layers have no congestion count: a detailed router
+// direct_pin_connection_length. No wire runs against its layer's direction:
+// where the pins are not on one line, the part across is on the next layer up,
+// and must not leave its GCell. The
+// layers below the routing layers have no congestion count: a detailed router
 // finds the way for wires this short.
+//
+// A pin may also get to a wire of its net on the next layer that way
+// (reaches()), instead of over the layer above that.
 //
 // In designs with a LEF both pins must be in the same row: the power and
 // ground rails between rows are on such layers, too, and no wire crosses them.
@@ -34,16 +39,33 @@ class ShortWires {
 
   bool on() const { return length_ > 0; }
   Dbu length() const { return length_; }
-  /// The layers they are on are all below this one.
-  int bottom() const { return static_cast<int>(tracks_.size()); }
-  /// The tracks for them: everything on `layer`.
+  /// The tracks for them: `layer` in its direction, the next one up across it.
   const TrackMap& tracks(int layer) const { return tracks_[static_cast<std::size_t>(layer)]; }
   /// The layer of a wire that joins these pins, if it may (joins()).
   static int layer(const RoutePin& a, const RoutePin& b) { return a.layer < b.layer ? a.layer : b.layer; }
   bool on_layer(int l) const { return l < 32 && ((layers_ >> l) & 1u) != 0; }
   /// May a direct wire join these pins?
   bool joins(const RoutePin& a, const RoutePin& b) const {
-    return on_layer(layer(a, b)) && straight(a.at, b.at, layer(a, b)) && gap(a.at, b.at) < length_ && (row_height_ <= 0 || row(a.at) == row(b.at));
+    const int l = layer(a, b);
+    if (!on_layer(l) || gap(a.at, b.at) >= length_ || (row_height_ > 0 && row(a.at) != row(b.at))) return false;
+    const TrackMap& t = tracks(l);
+    // Only the wire on layer l may leave the GCell: the graph counts the others.
+    if (t.hl == l ? a.gy != b.gy : a.gx != b.gx) return false;
+    return !t.rule[static_cast<std::size_t>(l)].right_way_only || (t.crossed(a.at, l) && t.crossed(b.at, l));
+  }
+  /// Whether one wire on their layer joins them.
+  bool straight(const RoutePin& a, const RoutePin& b) const {
+    const int l = layer(a, b);
+    return tracks(l).hl == l ? a.at.y == b.at.y : a.at.x == b.at.x;
+  }
+  /// May a wire on the pin's layer, on a track there, lead from it to a wire
+  /// across that layer's direction at `to`?
+  bool reaches(const RoutePin& p, Dbu to) const {
+    if (!on_layer(p.layer)) return false;
+    const TrackMap& t = tracks(p.layer);
+    const bool h = t.hl == p.layer;
+    const Point end = h ? Point{to, p.at.y} : Point{p.at.x, to};
+    return gap(p.at, end) < length_ && (row_height_ <= 0 || row(p.at) == row(end)) && t.axis(h, p.layer).on(h ? p.at.y : p.at.x);
   }
   static Dbu gap(Point a, Point b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y); }
   /// Takes GCells out of `nodes` (y * nx + x of the net's pins, sorted) that
@@ -51,17 +73,10 @@ class ShortWires {
   void drop(const Design& d, const BinGrid& g, Id net, std::vector<int>& nodes) const;
 
  private:
-  /// Layers without wires against their direction: only pins on one track.
-  bool straight(Point a, Point b, int l) const {
-    if (((only_h_ | only_v_) >> l & 1u) == 0) return true;
-    const bool h = (only_h_ >> l & 1u) != 0;
-    return (h ? a.y == b.y : a.x == b.x) && tracks_[static_cast<std::size_t>(l)].axis(h, l).on(h ? a.y : a.x);
-  }
   Dbu row(Point p) const { return (p.y - row_lo_) / row_height_; }
   Dbu length_ = 0, row_lo_ = 0, row_height_ = 0;
   bool lef_ = false;
   std::uint32_t layers_ = 0;  // bit l: such wires may be on layer l
-  std::uint32_t only_h_ = 0, only_v_ = 0;  // bit l: only horizontal / vertical ones
   TrackMap up_;
   std::vector<TrackMap> tracks_;
 };

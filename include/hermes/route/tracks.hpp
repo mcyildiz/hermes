@@ -58,15 +58,13 @@ struct TrackMap {
   std::vector<TrackAxis> h, v;          ///< [layer]: for horizontal (y) and vertical (x) wires.
   std::vector<int> h_layers, v_layers;  ///< Routing layers of each direction, bottom to top.
   int hl = 0, vl = 0;                   ///< The lowest of each.
-  /// The bottom routing layer: the usual one for a piece against the layer's
-  /// direction, where a pin can be joined in no other way (right_way_layer()).
+  /// The bottom routing layer.
   int jog = 0;
   std::vector<Dbu> width;               ///< [layer]: default wire width.
 
   struct Rule {
     bool horizontal;      ///< The layer's direction.
-    bool right_way_only;  ///< No wire against it.
-    bool wires;           ///< May have wires, at least short ones at pins.
+    bool right_way_only;  ///< The LEF wants wires on tracks and in that direction (RoutingLayer::right_way_only).
   };
   std::vector<Rule> rule;               ///< [layer]
 
@@ -83,26 +81,26 @@ struct TrackMap {
     int x, y;
   };
   Crossing crossing_layers(int layer) const { return cross_[static_cast<std::size_t>(layer)]; }
-  /// Layer for a short piece from a pin at `p` on metal `base`, in the
-  /// direction the layer has: the pin's own, the next one across it (pins
-  /// above the bottom routing layer), or the lowest routing layer of that
-  /// direction. It lies on a track, except on layers below the routing layers
-  /// that do not ask for that. -1 if there is none.
+  /// The same tracks with other lowest routing layers.
+  TrackMap with_lowest(int h_layer, int v_layer) const;
+  /// Whether a track runs through a pin at `p` on metal `base`.
+  bool crossed(Point p, int base) const {
+    const Crossing c = crossing_layers(base);
+    return axis(false, c.x).on(p.x) || axis(true, c.y).on(p.y);
+  }
+  /// Layer for a short piece from a pin at `p` on metal `base` along
+  /// `horizontal`, always one of that direction: the pin's own if that is
+  /// below the routing layers, else one where the piece lies on a track, else,
+  /// for a pin that no track crosses, its own off the tracks. -1 if none.
   int right_way_layer(Point p, int base, bool horizontal) const {
+    const Dbu at = horizontal ? p.y : p.x;
     const Rule& r = rule[static_cast<std::size_t>(base)];
-    if (base < jog && r.horizontal == horizontal && r.wires && (!r.right_way_only || axis(horizontal, base).on(horizontal ? p.y : p.x))) return base;
+    const bool own = r.horizontal == horizontal;
+    if (own && ((base < jog && !r.right_way_only) || axis(horizontal, base).on(at))) return base;
     const Crossing c = crossing_layers(base);
     for (const int l : {horizontal ? c.y : c.x, horizontal ? hl : vl})
-      if (rule[static_cast<std::size_t>(l)].horizontal == horizontal && axis(horizontal, l).on(horizontal ? p.y : p.x)) return l;
-    return -1;
-  }
-  /// Layer for a short piece against a layer's direction: the bottom routing
-  /// layer or, where that may have none, one below it down to the pin's metal.
-  /// -1 if the LEF forbids it on all of them.
-  int wrong_way_layer(int base) const {
-    for (int l = jog; l >= std::min(base, jog); --l)
-      if (const Rule& r = rule[static_cast<std::size_t>(l)]; r.wires && !r.right_way_only) return l;
-    return -1;
+      if (rule[static_cast<std::size_t>(l)].horizontal == horizontal && axis(horizontal, l).on(at)) return l;
+    return own && !crossed(p, base) ? base : -1;
   }
   /// A layer of that direction between two others, else the lowest one.
   int between(int a, int b, bool horizontal) const;

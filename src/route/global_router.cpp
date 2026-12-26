@@ -2883,7 +2883,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
       lost += k;
     });
     if (lost > 0)
-      HLOG_WARN_ID(log_grt, "GRT-0031", "{} pin(s) are on no track, and the LEF forbids the short wire against the layer's direction that would reach them; it is drawn anyway", lost.load());
+      HLOG_WARN_ID(log_grt, "GRT-0031", "{} pin(s) are on no track, and the LEF forbids the short wire beside the tracks that would reach them; it is drawn anyway", lost.load());
   }
   s.penalty = static_cast<float>(o.overflow_penalty);
   HLOG_DEBUG_ID(log_grt, "GRT-0001", "graph: {}x{} GCells ({}x{} DBU), {} layers ({}), {} edges, {:.3f} s",

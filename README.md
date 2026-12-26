@@ -271,6 +271,13 @@ print(report.placement.hpwl, report.global_route.total_overflow)
   need plus 2 points.
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
+* **Soft placement blockages** (DEF `BLOCKAGES`, `- PLACEMENT + SOFT ... RECT`):
+  global placement of the whole design keeps them free; legalization and region
+  placement may use them. If the cells do not fit beside them they are ignored
+  (PLC-0009), and one that belongs to a component counts only while that
+  component is fixed. `.hdb` keeps them, the DEF writer does not write them.
+  Hard and `PARTIAL` placement blockages and other kinds hermes does not use
+  are listed in a warning (DEF-0017).
 * **Density screen** (`screen=`, on by default; needs `routability` above 0):
   areas that are hard to leave, mostly between macros, get a lower density
   limit from early in global placement: those where macros, obstructions and
@@ -738,7 +745,7 @@ Every run ends with a quality report, printed and written to
   hard to hit. Without EOL or AREA in the LEF, the default spacing and one wire
   width are used, with a warning. The shapes stay as read (GUI layer `PG`, off
   by default; `.hdb` keeps them, the DEF writer does not write them). DEF
-  BLOCKAGES are not read. Designs without PG shapes (Bookshelf) can keep a
+  routing blockages are only read for layers they cover whole. Designs without PG shapes (Bookshelf) can keep a
   share of the tracks free: `db.model.user.pg_reserve = 20`, or one percentage per
   layer from the bottom, `[0, 0, 10, 10, 20, 20]`. The factor is
   `db.model.user.pg_mar_factor`; `global_route` takes both by their short names.

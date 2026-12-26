@@ -966,6 +966,28 @@ void test_gp_density_region() {
   CHECK(area_in({{mid, 0.95}}) == open);  // above the target: no effect
 }
 
+// Soft blockages: global placement keeps them free, unless the cells do not
+// fit beside them.
+void test_gp_soft_blockages() {
+  const auto area_in = [](const std::vector<Rect>& soft, const Rect& at) {
+    Design d = random_design(1000, 10, 10, 400, 8, 7);  // 62.5% utilization
+    d.set_soft_blockages(soft);
+    PlacerOptions o = gp_only();
+    o.target_density = 0.8;
+    const PlacementResult r = MixedSizePlacer(o).run(d, nullptr, nullptr);
+    CHECK(r.density_overflow < o.stop_overflow);
+    double a = 0;
+    for (const Cell& c : d.cells())
+      if (!c.fixed) a += static_cast<double>(c.bbox().overlap_area(at));
+    return a / at.area();
+  };
+  const Rect mid{150, 150, 250, 250}, most{0, 0, 400, 200};
+  CHECK(area_in({}, mid) > 0.6);
+  CHECK(area_in({mid}, mid) < 0.15);
+  CHECK(area_in({mid, mid}, mid) < 0.15);
+  CHECK(area_in({most}, most) == area_in({}, most));  // no room beside it: ignored
+}
+
 /// A legal placement to work in: rows and sites, pads, a fixed and a movable macro.
 Design placed_design() {
   Design d = random_design(4000, 20, 100, 4000, 40, 5);
@@ -1450,6 +1472,7 @@ int main() {
       {"legalize_cell_edges", test_legalize_cell_edges},
       {"improve_wirelength", test_improve_wirelength},
       {"gp_density_region", test_gp_density_region},
+      {"gp_soft_blockages", test_gp_soft_blockages},
       {"region_scope", test_region_scope},
       {"place_region", test_place_region},
       {"legalize_region", test_legalize_region},

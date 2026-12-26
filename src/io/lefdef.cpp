@@ -267,6 +267,12 @@ PinUse parse_use(std::string_view s) {
 // LEF
 // ---------------------------------------------------------------------------
 
+/// `t` is `word` (upper case), in any spelling: ASAP7 writes "VIA VIA12 Default".
+bool same_word(std::string_view t, std::string_view word) {
+  return std::equal(t.begin(), t.end(), word.begin(), word.end(),
+                    [](char a, char b) { return std::toupper(static_cast<unsigned char>(a)) == b; });
+}
+
 /// Adds the bounding box of the points x0 y0 x1 y1 ... to a via.
 void add_via_shape(LefVia& v, const std::string& layer, const std::vector<double>& c, const Lexer& lx) {
   if (c.size() < 4 || c.size() % 2) lx.fail("bad shape in via '" + v.name + "'");
@@ -738,7 +744,7 @@ class LefParser {
         while (lx_.peek() != ";") c.push_back(lx_.number("coordinate"));
         lx_.next();
         add_via_shape(v, layer, c, lx_);
-      } else if (!gen.option(lx_, t) && t != ";" && t != "DEFAULT" && t != "GENERATED" && t != "TOPOFSTACKONLY") {
+      } else if (!gen.option(lx_, t) && t != ";" && !same_word(t, "DEFAULT") && !same_word(t, "GENERATED") && !same_word(t, "TOPOFSTACKONLY")) {
         lx_.skip_statement();
       }
     }
@@ -1190,8 +1196,9 @@ class DefParser {
   }
 
   // BLOCKAGES n ; {- LAYER name [+ option]... {RECT pt pt | POLYGON pt...}... ;
-  //   | - PLACEMENT ... ;}... END BLOCKAGES. Keeps where signal wires may not
-  // go: not placement, FILLS, SLOTS, or what belongs to a component.
+  //   | - PLACEMENT [+ SOFT | + PARTIAL density] [+ PUSHDOWN] [+ COMPONENT name]
+  //     {RECT pt pt}... ;}... END BLOCKAGES. Keeps where signal wires may not
+  // go and the soft placement blockages; counts the rest for a warning.
   void parse_blockages() {
     section_count();
     for (;;) {
@@ -1202,7 +1209,7 @@ class DefParser {
       }
       if (t != "-") continue;
       if (lx_.expect_any("LAYER or PLACEMENT") != "LAYER") {
-        lx_.skip_statement();
+        parse_placement_blockage();
         continue;
       }
       const std::string layer(lx_.expect_any("layer name"));
@@ -1210,7 +1217,10 @@ class DefParser {
       std::vector<Rect> rects;
       std::size_t shapes = 0;
       for (std::string_view u = lx_.expect_any(";"); u != ";"; u = lx_.expect_any(";")) {
-        if (u == "FILLS" || u == "SLOTS" || u == "COMPONENT") wires = false;
+        if (u == "FILLS" || u == "SLOTS" || u == "COMPONENT") {
+          wires = false;
+          ++unhandled_blockages_["LAYER + " + std::string(u)];
+        }
         shapes += u == "RECT" || u == "POLYGON";
         if (u != "RECT") continue;
         const Point a = point({}), b = point(a);
@@ -1219,8 +1229,50 @@ class DefParser {
       if (!wires) continue;
       auto& q = wire_blockages_[layer];
       q.shapes += shapes;
+      ++q.entries;
       q.rects.insert(q.rects.end(), rects.begin(), rects.end());
     }
+  }
+
+  void parse_placement_blockage() {
+    PlacementBlockage b;
+    bool soft = false, partial = false;
+    for (std::string_view u = lx_.expect_any(";"); u != ";"; u = lx_.expect_any(";")) {
+      if (u == "SOFT") soft = true;
+      else if (u == "PARTIAL") partial = true;
+      else if (u == "COMPONENT") b.component = std::string(lx_.expect_any("component name"));
+      else if (u == "RECT") {
+        const Point p = point({}), q = point(p);
+        b.rects.push_back({std::min(p.x, q.x), std::min(p.y, q.y), std::max(p.x, q.x), std::max(p.y, q.y)});
+      }
+    }
+    if (soft) soft_blockages_.push_back(std::move(b));
+    else ++unhandled_blockages_[partial ? "PLACEMENT + PARTIAL" : "PLACEMENT (hard)"];
+  }
+
+  /// Soft placement blockages into the design, and one warning for all
+  /// blockages that are not used.
+  void finish_blockages() {
+    std::vector<Rect> soft;
+    for (const PlacementBlockage& b : soft_blockages_) {
+      // One that belongs to a component moves with it.
+      if (!b.component.empty()) {
+        const Id c = design_.find_cell(b.component);
+        if (c == kInvalidId || !design_.cells()[static_cast<std::size_t>(c)].fixed) {
+          ++unhandled_blockages_["PLACEMENT + SOFT of a component that is not fixed"];
+          continue;
+        }
+      }
+      soft.insert(soft.end(), b.rects.begin(), b.rects.end());
+    }
+    if (!soft.empty()) design_.set_soft_blockages(std::move(soft));
+    for (const auto& [layer, q] : wire_blockages_)
+      if (std::none_of(lib_.routing_layers.begin(), lib_.routing_layers.end(), [&](const LefLayer& l) { return l.name == layer; }))
+        unhandled_blockages_["LAYER " + layer + " (no routing layer)"] += q.entries;
+    if (unhandled_blockages_.empty()) return;
+    std::string list;
+    for (const auto& [kind, n] : unhandled_blockages_) list += (list.empty() ? "" : ", ") + std::to_string(n) + " " + kind;
+    HERMES_DEF_WARN("DEF-0017", "BLOCKAGES not used by hermes, cells and wires can end up there: " + list);
   }
 
   // TRACKS X|Y start DO count STEP step [MASK n [SAMEMASK]] [LAYER name ...] ;
@@ -2580,6 +2632,7 @@ class DefParser {
       rep_.num_pg_vias = pg_.vias.size();
       if (!pg_.empty()) design_.set_pg(std::make_shared<const PgNetwork>(std::move(pg_)));
     }
+    finish_blockages();
     build_edge_rules();
     build_master_shapes();
     design_.compact();
@@ -2624,8 +2677,15 @@ class DefParser {
   std::vector<DefTracks> def_tracks_;
   struct WireBlockages {
     std::vector<Rect> rects;
-    std::size_t shapes = 0;  // with the polygons
+    std::size_t shapes = 0;   // with the polygons
+    std::size_t entries = 0;  // statements
   };
+  struct PlacementBlockage {
+    std::string component;
+    std::vector<Rect> rects;
+  };
+  std::vector<PlacementBlockage> soft_blockages_;
+  std::map<std::string, std::size_t> unhandled_blockages_;  // kind -> statements
   std::map<std::string, WireBlockages> wire_blockages_;  // by layer
   StringMap<Id> rule_ids_;  // rule name -> Design::route_rules() index
 };

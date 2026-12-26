@@ -161,6 +161,10 @@ class Design {
   /// Routing tracks of the input (DEF TRACKS; may be empty).
   void set_tracks(std::vector<TrackGrid> tracks);
   std::span<const TrackGrid> tracks() const { return tracks_; }
+  /// Areas that global placement keeps free and later steps (legalization)
+  /// may use (DEF BLOCKAGES PLACEMENT + SOFT; may be empty).
+  void set_soft_blockages(std::vector<Rect> rects);
+  std::span<const Rect> soft_blockages() const { return soft_blockages_; }
   /// Non-default routing rules of the input; nets refer to them by index
   /// (Net::rule).
   void set_route_rules(std::vector<RouteRule> rules);
@@ -442,6 +446,7 @@ class Design {
   RouteGrid route_grid_;
   std::vector<RoutingLayer> routing_layers_;
   std::vector<TrackGrid> tracks_;
+  std::vector<Rect> soft_blockages_;
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
   std::shared_ptr<const PgNetwork> pg_;

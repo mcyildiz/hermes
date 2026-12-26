@@ -13,8 +13,9 @@
 //   DEF: DESIGN, UNITS, DIEAREA, ROW, TRACKS, NONDEFAULTRULES (layer widths and
 //        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
 //        NONDEFAULTRULE), VIAS and SPECIALNETS (power/ground wires, vias,
-//        rectangles and polygons: Design::pg()). Other sections (GCELLGRID,
-//        BLOCKAGES, REGIONS, GROUPS, ...) are skipped, and so is routed
+//        rectangles and polygons: Design::pg()). BLOCKAGES: soft placement
+//        ones and layers blocked over the whole die; a warning lists the
+//        rest. Other sections (GCELLGRID, REGIONS, GROUPS, ...) are skipped, and so is routed
 //        wiring inside NETS.
 //
 // Conventions in the resulting Design:

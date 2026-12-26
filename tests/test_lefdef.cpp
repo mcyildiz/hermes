@@ -434,6 +434,45 @@ void test_obstructions() {
 
 // What keeps signal wires off a layer: a special LEF type, or a DEF blockage
 // over the whole die. Not one over a part, or for fill.
+void test_soft_blockages() {
+  const LefLibrary lib = sample_lib();
+  DefReadReport rep;
+  const auto read = [&](const std::string& blockages) {
+    return read_def_string("VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+        "COMPONENTS 2 ;\n- r RAM + FIXED ( 10000 20000 ) N ;\n- q RAM + PLACED ( 50000 20000 ) N ;\nEND COMPONENTS\n"
+        "BLOCKAGES 9 ;\n" + blockages + "END BLOCKAGES\nEND DESIGN\n", lib, &rep);
+  };
+  const Design d = read("- PLACEMENT + SOFT RECT ( 5 6 ) ( 1 2 ) RECT ( 7 7 ) ( 9 9 ) ;\n- PLACEMENT + SOFT + PUSHDOWN + COMPONENT r RECT ( 10 10 ) ( 20 20 ) ;\n");
+  CHECK(rep.num_warnings == 0);
+  const auto check = [](const Design& x) {
+    const auto s = x.soft_blockages();
+    CHECK(s.size() == 3 && s[0].xlo == 1 && s[0].ylo == 2 && s[0].xhi == 5 && s[0].yhi == 6 && s[2].xlo == 10 && s[2].yhi == 20);
+  };
+  check(d);
+  const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_soft.hdb").string();
+  save_design(d, path);
+  check(load_design(path));
+  std::filesystem::remove(path);
+  // Not used, each with a warning: hard, partial, or of a component that can move.
+  for (const char* b : {"- PLACEMENT RECT ( 0 0 ) ( 1 1 ) ;\n", "- PLACEMENT + PARTIAL 40 RECT ( 0 0 ) ( 1 1 ) ;\n",
+                        "- PLACEMENT + SOFT + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n", "- LAYER metal1 + COMPONENT r RECT ( 0 0 ) ( 1 1 ) ;\n"}) {
+    CHECK(read(b).soft_blockages().empty());
+    CHECK(rep.num_warnings == 1);
+  }
+}
+
+// LEF keywords in any spelling: ASAP7 writes "VIA VIA12 Default".
+void test_via_default() {
+  for (const char* word : {"DEFAULT", "Default", ""}) {
+    LefLibrary lib;
+    read_lef_string(std::string("VIA v ") + word + "\n LAYER M1 ;\n RECT -0.1 -0.2 0.1 0.2 ;\n LAYER M2 ;\n RECT -0.2 -0.1 0.2 0.1 ;\nEND v\nEND LIBRARY\n", lib);
+    const auto it = lib.vias.find("v");
+    CHECK(it != lib.vias.end() && it->second.shapes.size() == 2);
+    if (it == lib.vias.end() || it->second.shapes.size() != 2) continue;
+    CHECK(it->second.shapes[0].layer == "M1" && it->second.shapes[1].layer == "M2");
+  }
+}
+
 void test_reserved_layers() {
   LefLibrary lib;
   std::string lef = "PROPERTYDEFINITIONS\n LAYER LEF58_TYPE STRING ;\n LAYER LEF58_BACKSIDE STRING ;\nEND PROPERTYDEFINITIONS\n";
@@ -450,7 +489,7 @@ void test_reserved_layers() {
       "- LAYER m2 RECT ( 0 0 ) ( 5000 10000 ) ;\n- LAYER m3 + SPACING 100 POLYGON ( 0 0 ) ( 0 500 ) ( 500 500 ) ;\n"
       "- LAYER m4 + EXCEPTPGNET RECT ( 1 1 ) ( 2 2 ) RECT ( -10 0 ) ( 10000 10010 ) ;\n- LAYER m9 RECT ( 0 0 ) ( 1 1 ) ;\n"
       "END BLOCKAGES\nEND DESIGN\n", lib, &rep);
-  CHECK(rep.num_warnings == 1);  // m2 and m3
+  CHECK(rep.num_warnings == 2);  // m2 and m3; FILLS and m9
   const auto check = [](const Design& x) {
     const auto L = x.routing_layers();
     CHECK(L.size() == 6 && L[0].reserved.empty() && L[1].reserved.empty() && L[2].reserved.empty());
@@ -684,6 +723,8 @@ int main() {
       {"cell_edge_rules", test_cell_edge_rules},
       {"pad_ring_is_fixed", test_pad_ring_is_fixed},
       {"reserved_layers", test_reserved_layers},
+      {"soft_blockages", test_soft_blockages},
+      {"via_default", test_via_default},
       {"pg_network", test_pg_network},
       {"obstructions", test_obstructions},
       {"flow_on_sample", test_flow_on_sample},

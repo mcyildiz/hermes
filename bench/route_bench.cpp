@@ -20,18 +20,22 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "hermes/db/geometry.hpp"
 #include "hermes/flow/flow.hpp"
 #include "hermes/io/design_file.hpp"
+#include "hermes/io/lefdef.hpp"
 #include "hermes/io/registry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
@@ -104,12 +108,47 @@ void report_tracks(const Design& d, const GlobalRouter& r) {
 }
 
 /// How pins are joined: by their metal, tracks through the spot, and margin.
-void report_pins(const Design& d, const GlobalRouter& r) {
+/// Whether `r` lies in the union of the shapes on its layer, from box `i` on.
+bool covered(Rect r, int layer, std::span<const PinShapes::Box> b, std::size_t i = 0) {
+  if (r.xlo >= r.xhi || r.ylo >= r.yhi) return true;
+  for (; i < b.size(); ++i) {
+    const auto& q = b[i];
+    if (q.layer != layer || q.xlo >= r.xhi || q.xhi <= r.xlo || q.ylo >= r.yhi || q.yhi <= r.ylo) continue;
+    const Dbu x0 = std::max<Dbu>(r.xlo, q.xlo), x1 = std::min<Dbu>(r.xhi, q.xhi);
+    return covered({r.xlo, r.ylo, x0, r.yhi}, layer, b, i + 1) && covered({x1, r.ylo, r.xhi, r.yhi}, layer, b, i + 1) &&
+           covered({x0, r.ylo, x1, q.ylo}, layer, b, i + 1) && covered({x0, q.yhi, x1, r.yhi}, layer, b, i + 1);
+  }
+  return false;
+}
+
+/// The LEF files of a LEF/DEF directory, for their vias (a Design has none).
+io::LefLibrary read_vias(const std::string& dir) {
+  io::LefLibrary lib;
+  if (!std::filesystem::is_directory(dir)) return lib;
+  for (const auto& f : std::filesystem::directory_iterator(dir))
+    if (f.path().extension() == ".lef") io::read_lef(f.path().string(), lib);
+  return lib;
+}
+
+void report_pins(const Design& d, const GlobalRouter& r, const io::LefLibrary& lib) {
   if (!d.pin_shapes()) return;
   const RouteGraph& g = *r.graph();
   const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
-  std::map<int, std::array<std::size_t, 9>> n;
-  std::size_t points = 0, lost = 0;
+  std::map<int, std::array<std::size_t, 6>> n;
+  std::size_t points = 0, lost = 0, ends = 0, out = 0;
+  std::map<int, std::size_t> sticks;  // by the pin's layer
+  // Metal of the LEF's vias on each layer: [0] of vias down from it, [1] up.
+  std::vector<std::array<std::vector<Rect>, 2>> pads(g.stack().layers.size());
+  const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * static_cast<double>(d.dbu_per_micron()))); };
+  for (const auto& [name, via] : lib.vias) {
+    std::map<int, Rect> m;
+    for (const auto& q : via.shapes)
+      for (std::size_t l = 0; l < pads.size(); ++l)
+        if (g.stack().layers[l].name == q.layer) m[static_cast<int>(l)] = {dbu(q.xlo), dbu(q.ylo), dbu(q.xhi), dbu(q.yhi)};
+    if (m.size() != 2) continue;
+    pads[static_cast<std::size_t>(m.begin()->first)][1].push_back(m.begin()->second);
+    pads[static_cast<std::size_t>(m.rbegin()->first)][0].push_back(m.rbegin()->second);
+  }
   std::vector<WireSegment> w;
   std::vector<ViaShape> v;
   for (Id net = 0; net < static_cast<Id>(d.num_nets()); ++net) {
@@ -127,10 +166,19 @@ void report_pins(const Design& d, const GlobalRouter& r) {
         continue;
       }
       const PinSpot s = pin_spot(t, pin_location(d, p), boxes);
-      ++n[s.layer][static_cast<std::size_t>(3 * s.fit + s.room)];
+      ++n[s.layer][static_cast<std::size_t>(2 * s.fit + s.fits)];
       const auto on = [&](const WireSegment& q) {
         return q.layer == s.layer && s.at.x >= q.a.x && s.at.x <= q.b.x && s.at.y >= q.a.y && s.at.y <= q.b.y;
       };
+      // A via on the pin: does any via type of the LEF fit inside it?
+      for (const bool up : {false, true}) {
+        if (std::none_of(v.begin(), v.end(), [&](const ViaShape& q) { return q.at == s.at && (up ? q.from <= s.layer && q.to > s.layer : q.from < s.layer && q.to >= s.layer); })) continue;
+        const Point o = s.at - pin_location(d, p);
+        const auto& pp = pads[static_cast<std::size_t>(s.layer)][up];
+        ++ends;
+        if (std::none_of(pp.begin(), pp.end(), [&](const Rect& q) { return covered({q.xlo + o.x, q.ylo + o.y, q.xhi + o.x, q.yhi + o.y}, s.layer, boxes); }))
+          ++out, ++sticks[s.layer];
+      }
       const bool here = layer < 0 || (s.at == first && s.layer == layer);
       if (layer < 0) first = s.at, layer = s.layer;
       if (here && w.empty() && v.empty()) continue;
@@ -138,10 +186,15 @@ void report_pins(const Design& d, const GlobalRouter& r) {
               std::none_of(w.begin(), w.end(), on);
     }
   }
-  std::printf("pins: %zu points, %zu not joined on their layer. By margin: under half a wire / half a wire / half a track\n", points, lost);
+  std::printf("pins: %zu points, %zu not joined on their layer. In a shape narrower than a wire / wider\n", points, lost);
   for (const auto& [l, c] : n)
-    std::printf("  %-8s crossing %zu / %zu / %zu   one track %zu / %zu / %zu   none %zu / %zu / %zu\n",
-                g.stack().layers[static_cast<std::size_t>(l)].name.c_str(), c[6], c[7], c[8], c[3], c[4], c[5], c[0], c[1], c[2]);
+    std::printf("  %-8s crossing %zu / %zu   one track %zu / %zu   none %zu / %zu\n",
+                g.stack().layers[static_cast<std::size_t>(l)].name.c_str(), c[4], c[5], c[2], c[3], c[0], c[1]);
+  if (!lib.vias.empty()) {
+    std::printf("vias: %zu end on a pin; at %zu no via of the LEF fits inside the pin", ends, out);
+    for (const auto& [l, c] : sticks) std::printf(", %s %zu", g.stack().layers[static_cast<std::size_t>(l)].name.c_str(), c);
+    std::printf("\n");
+  }
 }
 
 }  // namespace
@@ -254,7 +307,7 @@ int main(int argc, char** argv) {
     if (t == threads.back()) best = std::move(r);
   }
   report_tracks(d, best);
-  report_pins(d, best);
+  report_pins(d, best, read_vias(input));
   if (full_only) return 0;
   // GCell size sweep at the last thread count.
   std::printf("\nGCell size (threads %d)\n", par::num_threads());

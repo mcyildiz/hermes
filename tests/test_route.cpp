@@ -1214,7 +1214,7 @@ void test_wires_reach_pins() {
 }
 
 // The point on a pin: the highest layer, then a crossing of tracks, at least
-// half a track inside where the shape is wide enough.
+// half a wire width inside where the shape is wide enough.
 void test_pin_spot() {
   Design d("spot");
   d.set_die({0, 0, 100000, 100000});
@@ -1243,29 +1243,31 @@ void test_pin_spot() {
   const TrackMap t(d, stack, hs, vs);
   using Box = PinShapes::Box;
   auto spot = [&](Point at, std::vector<Box> b) { return pin_spot(t, at, b); };
-  auto is = [](const PinSpot& s, Point at, int layer, PinSpot::Fit fit, PinSpot::Room room) {
-    const bool ok = s.at == at && s.layer == layer && s.fit == fit && s.room == room;
-    if (!ok) std::fprintf(stderr, "  spot (%lld, %lld) layer %d fit %d room %d\n", (long long)s.at.x, (long long)s.at.y, s.layer, s.fit, s.room);
+  auto is = [](const PinSpot& s, Point at, int layer, PinSpot::Fit fit, bool fits) {
+    const bool ok = s.at == at && s.layer == layer && s.fit == fit && s.fits == fits;
+    if (!ok) std::fprintf(stderr, "  spot (%lld, %lld) layer %d fit %d fits %d\n", (long long)s.at.x, (long long)s.at.y, s.layer, s.fit, s.fits);
     return ok;
   };
-  // Tracks at multiples of 200. The nearest crossing with 100 to the edges.
-  CHECK(is(spot({1050, 1050}, {{-250, -250, 250, 250, 0}}), {1000, 1000}, 0, PinSpot::Crossing, PinSpot::Half));
-  // x: 910..1090 is not a full track wide, so half a wire counts: 950..1050.
-  CHECK(is(spot({1000, 1050}, {{-90, -250, 90, 250, 0}}), {1000, 1000}, 0, PinSpot::Crossing, PinSpot::Wire));
-  // A track at 1000 that is less than half a track inside (910..1210) is not used.
-  CHECK(is(spot({1060, 1000}, {{-150, -150, 150, 150, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, PinSpot::Half));
+  // Tracks at multiples of 200, wires 80 wide. The nearest crossing with 40 to the edges.
+  CHECK(is(spot({1050, 1050}, {{-250, -250, 250, 250, 0}}), {1000, 1000}, 0, PinSpot::Crossing, true));
+  // The same in a narrow shape: 910..1090.
+  CHECK(is(spot({1000, 1050}, {{-90, -250, 90, 250, 0}}), {1000, 1000}, 0, PinSpot::Crossing, true));
+  // The track at 1000 is just half a wire inside 960..1260, and too close to the edge of 961..1261.
+  CHECK(is(spot({1110, 1000}, {{-150, -150, 150, 150, 0}}), {1200, 1000}, 0, PinSpot::Crossing, true));
+  CHECK(is(spot({1060, 1000}, {{-100, -150, 100, 150, 0}}), {1000, 1000}, 0, PinSpot::Crossing, true));
+  CHECK(is(spot({1061, 1000}, {{-100, -150, 100, 150, 0}}), {1001, 1000}, 0, PinSpot::OneTrack, true));
   // Narrower than a wire: its middle.
-  CHECK(is(spot({1010, 1000}, {{-20, -200, 20, 200, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, PinSpot::None));
+  CHECK(is(spot({1010, 1000}, {{-20, -200, 20, 200, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, false));
   // The higher layer wins, also when only the lower one has a crossing...
-  CHECK(is(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1090, 1090}, 2, PinSpot::Free, PinSpot::Wire));
+  CHECK(is(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1090, 1090}, 2, PinSpot::Free, true));
   // ...unless no wire fits on it.
   CHECK(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-20, -20, 20, 20, 2}}).layer == 0);
   // On one layer, the shape with a crossing.
-  CHECK(is(spot({1100, 1000}, {{-60, -200, 60, 200, 0}, {100, -100, 500, 100, 0}}), {1400, 1000}, 0, PinSpot::Crossing, PinSpot::Half));
+  CHECK(is(spot({1100, 1000}, {{-60, -200, 60, 200, 0}, {100, -100, 500, 100, 0}}), {1400, 1000}, 0, PinSpot::Crossing, true));
   // M5 with M6 above: tracks at multiples of 400, 200 to the edges.
-  CHECK(is(spot({2100, 2100}, {{-500, -500, 500, 500, 4}}), {2000, 2000}, 4, PinSpot::Crossing, PinSpot::Half));
+  CHECK(is(spot({2100, 2100}, {{-500, -500, 500, 500, 4}}), {2000, 2000}, 4, PinSpot::Crossing, true));
   // No shapes: the point itself on the lowest metal.
-  CHECK(is(spot({123, 456}, {}), {123, 456}, 0, PinSpot::Free, PinSpot::None));
+  CHECK(is(spot({123, 456}, {}), {123, 456}, 0, PinSpot::Free, false));
 }
 
 // Pins with shapes on several layers: joined on their layer at the chosen

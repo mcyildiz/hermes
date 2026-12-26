@@ -47,6 +47,10 @@ struct RoutingLayer {
   double cap_edge = -1.0;  ///< Fringe capacitance per edge, pF/um (EDGECAPACITANCE).
   Dbu eol_spacing = 0;     ///< Spacing at the end of a default-width wire (SPACING ... ENDOFLINE; 0 = not given).
   double min_area = 0.0;   ///< Minimum area of a shape, DBU^2 (AREA; 0 = not given).
+  /// What keeps signal wires off this layer, as the LEF/DEF says it: a special
+  /// type (LEF58_TYPE, LEF58_BACKSIDE), or a DEF routing blockage over the
+  /// whole die. Empty: an ordinary wiring layer.
+  std::string reserved;
 
   /// Shortest default-width wire that can be made: its minimum area over its
   /// width, and no less than its width.

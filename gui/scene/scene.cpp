@@ -502,7 +502,7 @@ void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Insta
           return (v.x == q.x && v.y == q.y) || joined(v.lo, v.hi, v.x, v.y, v.x, v.y);
         }) ||
         std::any_of(ws.begin(), ws.end(), [&](const RouteShapes::Wire& w) {
-          // Without shapes: a point on M1.
+          // Without shapes: a point on the lowest layer.
           if (boxes.empty()) return w.layer == 0 && w.x <= q.x && q.x <= w.x1() && w.y <= q.y && q.y <= w.y1();
           return joined(w.layer, w.layer, w.x, w.y, w.x1(), w.y1());
         }))

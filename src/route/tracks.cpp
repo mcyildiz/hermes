@@ -77,7 +77,7 @@ TrackMap::TrackMap(const Design& d, const LayerStack& stack, std::span<const int
     : h_layers(hs.begin(), hs.end()), v_layers(vs.begin(), vs.end()) {
   hl = h_layers.empty() ? 0 : h_layers.front();
   vl = v_layers.empty() ? 0 : v_layers.front();
-  jog = std::min({hl, vl, 1});
+  jog = std::min(hl, vl);
   std::vector<TrackLines> t;
   for (int l = 0; l < stack.num_layers(); ++l)
     for (const LayerDir dir : {LayerDir::Horizontal, LayerDir::Vertical}) {

@@ -5,8 +5,8 @@
 // Every wire lies on a track of its layer and runs in the layer's direction.
 // Wires of different nets may lie on each other: that is for the detailed
 // router. The only exception is a pin that is on no track: a piece of at most
-// about half a pitch joins it to the nearest one, on TrackMap::jog (M2, or M1
-// if wires use it), never higher. From there vias go up to the net's wire.
+// about half a pitch joins it to the nearest one, on TrackMap::jog (the bottom
+// routing layer), never higher. From there vias go up to the net's wire.
 //
 // Pins on higher layers are joined on their own layer: by a wire on it, along
 // the track through the pin, or by a via to a wire of the next layer whose
@@ -49,8 +49,8 @@ class ShortWires;
 /// Routes pins at `pins` (any order, repeats allowed). The result depends
 /// only on the set of positions. Fewer than two distinct ones: empty.
 void route_local(const TrackMap& tracks, std::span<const RoutePin> pins, LocalRoute& out);
-/// The same, with short connections on M1 where `m1` allows them.
-void route_local(const TrackMap& tracks, const ShortWires& m1, std::span<const RoutePin> pins, LocalRoute& out);
+/// The same, with direct connections where `direct` allows them.
+void route_local(const TrackMap& tracks, const ShortWires& direct, std::span<const RoutePin> pins, LocalRoute& out);
 
 /// A straight piece of a route on the GCell graph, on one layer: GCells lo to
 /// hi (lo < hi) of row `at` (horizontal) or column `at`.
@@ -61,10 +61,10 @@ struct GcellRun {
 
 /// Real wires for a route. `runs`: the horizontal ones first, each kind
 /// ordered by `at`, then `lo`. Pins close to one that is joined already are
-/// joined to it on M1 where `m1` allows it and that is no longer; so are pins
+/// joined to it directly where `direct` allows it and that is no longer; so are pins
 /// in a GCell the route does not reach, else those are left out. `seed` (the net id) spreads the wires of different nets where
 /// their position does not matter.
 void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs,
-                std::span<const RoutePin> pins, const ShortWires& m1, std::uint32_t seed, LocalRoute& out);
+                std::span<const RoutePin> pins, const ShortWires& direct, std::uint32_t seed, LocalRoute& out);
 
 }  // namespace hermes

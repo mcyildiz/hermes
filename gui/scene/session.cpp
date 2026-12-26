@@ -38,7 +38,8 @@ std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOpti
   RouteUsageOptions o;
   o.grid_x = router.grid_x;
   o.grid_y = router.grid_y;
-  o.first_routing_layer = router.first_routing_layer;
+  o.bottom_routing_layer = router.bottom_routing_layer;
+  o.top_routing_layer = router.top_routing_layer;
   o.macro_blocked_layers = router.macro_blocked_layers;
   o.pg_reserve = router.pg_reserve;
   o.pg_mar_factor = router.pg_mar_factor;

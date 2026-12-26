@@ -37,7 +37,8 @@ struct LayerInfo {
   std::string name;
   LayerDir dir = LayerDir::Horizontal;
   double pitch = 0;       ///< Track pitch used for capacity (DBU; whole unless assumed).
-  bool routable = true;   ///< false: pin access only (no global-route demand).
+  bool routable = true;   ///< false: no wires of the global router (not between the bottom and top routing layer, or reserved).
+  bool reserved = false;  ///< The LEF/DEF keeps signal wires off it (RoutingLayer::reserved).
   Dbu width = 0;          ///< Default wire width (> 0; half the pitch when the input gives none).
   /// `width` before it was made whole. They differ only when it is half of an
   /// assumed pitch: rows of 12 units give a pitch of 1.33 and a width of 0.67.
@@ -76,9 +77,11 @@ struct RouteUsageOptions {
   int grid_x = 64;
   int grid_y = 64;
   bool use_route_grid = true;     ///< Use the design's RouteGrid tiles/capacities if present.
-  /// Layers below this index carry no routing (0-based; 1 = M1 is pin access
-  /// only). Ignored with a route file, whose capacities say it.
-  int first_routing_layer = 1;
+  /// Wires go from the bottom to the top routing layer: layer_index() names.
+  /// Empty: the second and the highest wiring layer, without those the LEF/DEF
+  /// reserves (RoutingLayer::reserved); from the lowest if there are fewer
+  /// than three; with a route file, the layers that have capacity.
+  std::string bottom_routing_layer, top_routing_layer;
   /// Macros without obstructions in the library (every macro of a Bookshelf
   /// design) block layers [0, macro_blocked_layers) (clamped so the top two
   /// layers stay open). Ignored with a route file that lists blockages.
@@ -99,6 +102,10 @@ struct RouteUsageOptions {
   /// RouteGraph keeps the free area of the GCells (RouteGraph::via_room()).
   bool via_room = false;
 };
+
+/// Index of a layer by name, else by the number at the end of the name (M2
+/// for metal2), else by position from 1; -1 if there is none.
+int layer_index(const LayerStack& stack, const std::string& name);
 
 /// The layer stack for a design: LEF routing layers, else the route file's
 /// layers, else a default 6-layer stack derived from the row height.

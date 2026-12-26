@@ -665,9 +665,11 @@ another pin. A pin from LEF/DEF is joined inside its shape: on the highest layer
 it has room on, at a crossing of tracks if there is one, and at least half a
 wire width from the shape's edges so that no wire sticks out (a via's metal can,
 where it is wider than the wire). A shape narrower than a wire is joined at its
-middle. A pin on M3 or higher is joined on that layer; if no track passes
-through it, vias go down to M2 for the short piece to a track. Bookshelf pins,
-and `.hdb` files saved before pin shapes were kept, are points on M1. This changes neither the route nor the overflow. Wirelength, vias,
+middle. A pin above the bottom routing layer is joined on its own layer; if no
+track passes through it, vias go down to the bottom routing layer for the short
+piece to a track. Bookshelf pins, and `.hdb` files saved before pin shapes were
+kept, are points on the lowest layer. This changes neither the route nor the
+overflow. Wirelength, vias,
 the QoR report and the GUI all use the real wires; `gcell_wirelength` is the old
 length from GCell center to GCell center. When a cell moves inside its GCells,
 `update()` redoes only these wires. Route files for the ISPD 2008 script keep
@@ -747,18 +749,28 @@ Every run ends with a quality report, printed and written to
   (minimum area / width) plus the end-of-line spacing, over the GCell's
   length. It counts as one track wide, also where it is off track because the
   layers have different pitches; the vias are not moved. Vias to a pin start at
-  the pin's own layer (M1 if the input has no pin shapes). Rip-up and reroute has
+  the pin's own layer (the lowest if the input has no pin shapes). Rip-up and reroute has
   no layers yet and works with an estimate from the pattern routes; after layer
   assignment the real vias count, and new overflow is repaired.
   `db.model.user.stacked_via_tracks = false` turns this off.
-* **Short wires on M1**: routing starts on M2, but two pins of a net closer
-  than `gr.user.direct_pin_connection_length` are joined right on M1 if one of
-  them is on M1, so they need no via up. The limit is a multiple of the GCell side (`1x`, the
-  default) or a length (`1.5um`, `300dbu`); `0` turns it off. Two pins above M1 are
-  never joined that way. The wires lie on M1 tracks, may run both ways, and
-  take no capacity: a detailed router finds the way for wires this short. In
-  LEF designs both pins must be in the same row, because the power rails
-  between rows are on M1. A GCell whose pins all join pins in other GCells
+* **Routing layers**: wires use the layers from `gr.user.bottom_routing_layer`
+  to `gr.user.top_routing_layer`, each a name (`M1`, `Metal1`) or a number from 1. By
+  default (`auto`) that is the second wiring layer up to the highest one (all, if
+  there are fewer than three). Layers the LEF/DEF reserves are left out: a
+  `LEF58_TYPE` (such as `PADMETAL`, `MIMCAP`, `HIGHR`) or `LEF58_BACKSIDE` in the
+  LEF, or a DEF routing blockage (`- LAYER m [+ EXCEPTPGNET] RECT ...`) over the
+  whole die; naming such a layer as bottom or top uses it anyway. A layer with
+  only power shapes, or without `TRACKS`, is not left out on its own. DEF routing
+  blockages over a part of the die are not counted yet (there is a warning).
+* **Direct pin connections**: two pins of a net closer than
+  `gr.user.direct_pin_connection_length` are joined right on the layer of the
+  lower one if that is below the bottom routing layer, so they need no via up.
+  By default these are pins on the lowest layer; two pins that are both higher
+  are not joined there. The limit is a multiple of the GCell side (`1x`, the
+  default) or a length (`1.5um`, `300dbu`); `0` turns it off. The wires lie on
+  that layer's tracks, may run both ways, and take no capacity: a detailed
+  router finds the way for wires this short. In LEF designs both pins must be in
+  the same row, because of the power rails between rows. A GCell whose pins all join pins in other GCells
   needs no route. Not used with a contest's `.route` grid.
 * **Pin density**: where more nets must leave a window of 1x1 to 4x4 GCells
   than tracks cross its border, the excess overflows whatever the routes are;
@@ -977,7 +989,7 @@ drops them. Every wire lies on a track of its layer (DEF `TRACKS`; without
 them one per pitch, rounded to whole units if the pitch is fractional). Wires of
 different nets may lie on each other: sorting that out is the detailed router's
 job. A pin that is off the tracks gets a short piece, at most about half a pitch,
-to the nearest track, on M1 or M2 only; wires on higher layers come down with
+to the nearest track, on the bottom routing layer; wires on higher layers come down with
 vias first. Via stacks may miss the track crossings of layers in between.
 Selecting a
 net whose cells moved since the route adds a thin line from each such pin to the

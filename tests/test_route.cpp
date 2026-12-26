@@ -127,7 +127,7 @@ std::vector<int> pin_nodes(const Design& d, const RouteGraph& g, Id n) {
 bool local_net_ok(const Design& d, Id net, const std::vector<WireSegment>& w, const std::vector<ViaShape>& v, const TrackMap* t = nullptr);
 
 /// The net's route edges connect its pin GCells. Pins of GCells they do not
-/// reach are joined by real wires, on M1.
+/// reach are joined by real wires, below the routing layers.
 bool connected(const Design& d, const GlobalRouter& r, Id n) {
   const RouteGraph& g = *r.graph();
   auto pins = pin_nodes(d, g, n);
@@ -139,7 +139,7 @@ bool connected(const Design& d, const GlobalRouter& r, Id n) {
     std::vector<WireSegment> w;
     std::vector<ViaShape> v;
     r.net_shapes(d, n, w, &v);
-    if (std::none_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; }) || !local_net_ok(d, n, w, v, &t)) return false;
+    if (std::none_of(w.begin(), w.end(), [&](const WireSegment& q) { return q.layer < t.jog; }) || !local_net_ok(d, n, w, v, &t)) return false;
     if (pins.empty()) return r.net_edges(n).empty();
   }
   std::vector<int> par(g.num_nodes());
@@ -1203,15 +1203,16 @@ PinSpot spot_of(const Design& d, const TrackMap& t, Id p) {
 }
 
 /// Every wire on a track of its layer, in the layer's direction; else a piece
-/// of at most half a pitch from a pin to a track, on M1 or M2. Counts those.
+/// of at most half a pitch from a pin to a track, not above the bottom routing
+/// layer. Counts those.
 bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<WireSegment>& w, std::size_t* short_pieces = nullptr) {
   const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
   for (const WireSegment& q : w) {
     const bool h = q.a.y == q.b.y;
     const LayerInfo& l = g.stack().layers[static_cast<std::size_t>(q.layer)];
-    // Short wires on M1 run both ways.
-    if (q.layer == 0 && t.axis(h, 0).on(h ? q.a.y : q.a.x)) continue;
-    if (q.layer > 0 && (l.dir == LayerDir::Horizontal) == h) {
+    // Direct ones below the routing layers run both ways.
+    if (q.layer < t.jog && t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) continue;
+    if (q.layer >= t.jog && (l.dir == LayerDir::Horizontal) == h) {
       if (!t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) return false;
       continue;
     }
@@ -1219,7 +1220,7 @@ bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<W
     // Two pins may share a track from both sides.
     const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
     const bool at_pin = std::any_of(pins.begin(), pins.end(), [&](Id p) { const Point at = spot_of(d, t, p).at; return at == q.a || at == q.b; });
-    if (q.layer > 1 || !at_pin || static_cast<double>(len) > l.pitch + 2) return false;
+    if (q.layer > t.jog || !at_pin || static_cast<double>(len) > l.pitch + 2) return false;
     if (short_pieces) ++*short_pieces;
   }
   return true;
@@ -1469,6 +1470,110 @@ void test_short_wires_on_m1() {
   Design p = make(8000, 900);
   pile_up(p, 5, p.die().width() / 10);
   CHECK(on.dense_spots(p).overflow < off.dense_spots(p).overflow);
+}
+
+// Wires stay between the bottom and the top routing layer, whichever these
+// are; below them only direct pin connections, and nothing above.
+void test_routing_layer_range() {
+  const auto used = [](const LayerStack& st) {
+    std::string s;
+    for (const LayerInfo& l : st.layers) s += l.routable ? '1' : '0';
+    return s;
+  };
+  // Which layers: by default, by name or number, and with reserved ones.
+  Design t("t");
+  t.set_die({0, 0, 40000, 40000});
+  const auto layers = [&](std::initializer_list<const char*> reserved) {
+    std::vector<RoutingLayer> ls;
+    int i = 0;
+    for (const char* r : reserved) {
+      RoutingLayer m;
+      m.name = "Metal" + std::to_string(++i);
+      m.dir = i % 2 ? LayerDir::Horizontal : LayerDir::Vertical;
+      m.pitch = 200, m.width = 100, m.reserved = r;
+      ls.push_back(m);
+    }
+    t.set_routing_layers(ls);
+  };
+  const auto range = [&](const char* bottom, const char* top) {
+    RouteUsageOptions o;
+    o.bottom_routing_layer = bottom;
+    o.top_routing_layer = top;
+    try {
+      return used(layer_stack_for(t, o));
+    } catch (const std::runtime_error&) {
+      return std::string("error");
+    }
+  };
+  layers({"", "", "", "", ""});
+  CHECK(range("", "") == "01111" && range("M1", "") == "11111" && range("metal1", "4") == "11110" && range("3", "Metal4") == "00110");
+  CHECK(range("M7", "") == "error" && range("", "0") == "error" && range("M4", "M3") == "error" && range("", "M2") == "11000");
+  layers({"", "", "", "", "blockage"});
+  CHECK(range("", "") == "01110" && range("", "M5") == "01111");
+  layers({"poly", "", "", "x", "", "x"});
+  CHECK(range("", "") == "00101" "0" && range("1", "") == "111010");
+  layers({"", ""});
+  CHECK(range("", "") == "11");
+
+  // Routes, with pins on several layers.
+  Design d = make(3000);
+  auto shapes = std::make_shared<PinShapes>();
+  for (int l : {0, 0, 0, 1, 1, 3}) {
+    const PinShapes::Box b{-300, -300, 300, 300, l};
+    shapes->add({&b, 1});
+  }
+  std::vector<RoutingLayer> ls;
+  for (const LayerInfo& i : layer_stack_for(d).layers) {
+    RoutingLayer m;
+    m.name = i.name, m.dir = i.dir, m.pitch = static_cast<Dbu>(i.pitch), m.width = m.pitch / 2;
+    ls.push_back(m);
+  }
+  d.set_routing_layers(ls);
+  d.set_pin_shapes(shapes);
+  for (Id p = 0; p < static_cast<Id>(d.num_pins()); ++p) d.set_pin_shape(p, p % 6);
+  d.flush();
+  const std::vector<std::tuple<const char*, const char*, int, int>> cases{
+      {"", "", 1, 5}, {"M1", "", 0, 5}, {"M3", "", 2, 5}, {"M4", "M5", 3, 4}, {"", "M4", 1, 3}};
+  for (const auto& [bottom, top, lo, hi] : cases) {
+    GlobalRouterOptions o = opts();
+    o.bottom_routing_layer = bottom;
+    o.top_routing_layer = top;
+    GlobalRouter r(o);
+    r.route(d);
+    const RouteGraph& g = *r.graph();
+    const TrackMap tm(d, g.stack(), g.h_layers(), g.v_layers());
+    CHECK(tm.jog == lo && all_connected(d, r) && usage_consistent(d, r) && r.routes_current(d));
+    std::size_t bad = 0, off = 0, open = 0;
+    std::vector<std::size_t> on(6, 0);
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+      if (d.net_pins(n).size() < 2) continue;
+      w.clear();
+      v.clear();
+      r.net_shapes(d, n, w, &v);
+      if (w.empty() && v.empty()) continue;
+      for (const WireSegment& q : w) ++on[static_cast<std::size_t>(q.layer)], bad += q.layer > hi;
+      // Below: no wire on a layer that no pin of the net is on.
+      for (const WireSegment& q : w)
+        if (q.layer < lo) {
+          const auto pins = d.net_pins(n);
+          bad += std::none_of(pins.begin(), pins.end(), [&](Id p) { return spot_of(d, tm, p).layer == q.layer; });
+        }
+      off += !on_tracks(d, g, n, w);
+      open += !local_net_ok(d, n, w, v, &tm);
+    }
+    std::printf("  %s-%s: %zu bad, %zu off tracks, %zu open, wires", bottom, top, bad, off, open);
+    for (std::size_t k : on) std::printf(" %zu", k);
+    std::printf("\n");
+    CHECK(bad == 0 && off == 0 && open == 0 && on[static_cast<std::size_t>(lo)] > 0 && (!*top || on[static_cast<std::size_t>(hi)] > 0));
+    // Direct connections on every layer with pins below the bottom one.
+    for (int l = 0; l < lo; ++l) CHECK((on[static_cast<std::size_t>(l)] > 0) == (l < 2));
+    o.top_routing_layer = "M6", o.bottom_routing_layer = "M5";
+    GlobalRouter other(r);
+    other.set_options(o);
+    CHECK(!other.routes_current(d));
+  }
 }
 
 // Nets over several GCells: the real wires join all pins, stay in the GCells
@@ -2194,6 +2299,7 @@ int main(int argc, char** argv) {
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},
       {"wires_reach_pins", test_wires_reach_pins},
       {"short_wires_on_m1", test_short_wires_on_m1},
+      {"routing_layer_range", test_routing_layer_range},
       {"pin_spot", test_pin_spot},
       {"pins_on_their_layers", test_pins_on_their_layers},
       {"dense_spots", test_dense_spots},

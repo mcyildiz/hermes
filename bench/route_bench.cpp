@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
   ro.pattern_congestion = std::max(overlap, 0.0);
   if (iters >= 0) ro.max_iterations = iters;
   if (stall >= 0) ro.stall_iterations = stall;
-  if (first_layer >= 0) ro.first_routing_layer = first_layer;
+  if (first_layer >= 0) ro.bottom_routing_layer = std::to_string(first_layer + 1);
 
   // --- Full route: threads -------------------------------------------------------
   std::printf("full route, %.1f rows per GCell\n", gcell_rows);

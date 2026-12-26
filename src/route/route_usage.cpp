@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <stdexcept>
 #include <cstdlib>
 
 #include "hermes/db/geometry.hpp"
@@ -43,24 +45,77 @@ std::uint64_t RouteUsage3D::total_vias() const {
   return s;
 }
 
-static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) {
+int layer_index(const LayerStack& st, const std::string& name) {
+  auto lower = [](std::string t) {
+    for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return t;
+  };
+  const std::string q = lower(name);
+  for (int l = 0; l < st.num_layers(); ++l)
+    if (lower(st.layers[static_cast<std::size_t>(l)].name) == q) return l;
+  const std::size_t d = q.find_last_not_of("0123456789");
+  const std::string head = d == std::string::npos ? "" : q.substr(0, d + 1), number = q.substr(head.size());
+  if (number.empty() || number.size() > 3) return -1;
+  if (head == "m" || head == "metal")
+    for (int l = 0; l < st.num_layers(); ++l) {
+      const std::string n = lower(st.layers[static_cast<std::size_t>(l)].name);
+      if (n == "m" + number || n == "metal" + number || n == "met" + number) return l;
+    }
+  const int at = std::stoi(number);
+  return head.empty() && at >= 1 && at <= st.num_layers() ? at - 1 : -1;
+}
+
+/// Sets which layers wires may use (LayerInfo::routable).
+static void set_routing_range(LayerStack& st, const RouteUsageOptions& o) {
+  const int n = st.num_layers();
+  const auto named = [&](const std::string& name, const char* option) {
+    if (name.empty()) return -1;
+    const int l = layer_index(st, name);
+    if (l >= 0) return l;
+    std::string all;
+    for (const LayerInfo& i : st.layers) all += (all.empty() ? "" : ", ") + i.name;
+    throw std::runtime_error(std::string(option) + ": no layer '" + name + "' in this design (" + all + ")");
+  };
+  const int bottom = named(o.bottom_routing_layer, "gr.user.bottom_routing_layer"), top = named(o.top_routing_layer, "gr.user.top_routing_layer");
+  // A layer asked for by name is used, reserved or not.
+  const auto usable = [&](int l) {
+    const LayerInfo& i = st.layers[static_cast<std::size_t>(l)];
+    return i.routable && (!i.reserved || l == bottom || l == top);
+  };
+  int hi = top;
+  if (hi < 0)
+    for (hi = n - 1; hi > 0 && !usable(hi);) --hi;
+  int lo = bottom;
+  if (lo < 0) {
+    std::vector<int> wiring;
+    for (int l = 0; l <= hi; ++l)
+      if (st.source == "route file" || usable(l)) wiring.push_back(l);
+    // The file's capacities say which of its layers are for pins only.
+    lo = wiring.empty() ? 0 : wiring[st.source != "route file" && wiring.size() >= 3 ? 1 : 0];
+  }
+  if (lo > hi)
+    throw std::runtime_error("the bottom routing layer " + st.layers[static_cast<std::size_t>(lo)].name + " is above the top routing layer " +
+                             st.layers[static_cast<std::size_t>(hi)].name + " (gr.user.bottom_routing_layer, gr.user.top_routing_layer)");
+  for (int l = 0; l < n; ++l) st.layers[static_cast<std::size_t>(l)].routable = l >= lo && l <= hi && usable(l);
+}
+
+static LayerStack base_layer_stack(const Design& d, bool use_route_grid) {
   LayerStack st;
   const double p0 = default_pitch(d);
   if (!d.routing_layers().empty()) {
     st.source = "lef";
     const auto layers = d.routing_layers();
     const int n = static_cast<int>(layers.size());
-    const int first = n >= o.first_routing_layer + 2 ? o.first_routing_layer : 0;
     for (int i = 0; i < n; ++i) {
       const RoutingLayer& l = layers[static_cast<std::size_t>(i)];
       double pitch = static_cast<double>(l.pitch > 0 ? l.pitch : l.width + l.spacing);
       if (pitch <= 0) pitch = p0;
-      st.layers.push_back({l.name, l.dir, pitch, i >= first, l.width});
+      st.layers.push_back({l.name, l.dir, pitch, true, !l.reserved.empty(), l.width});
     }
     return st;
   }
   const RouteGrid& rg = d.route_grid();
-  if (o.use_route_grid && !rg.empty() && rg.num_layers > 0) {
+  if (use_route_grid && !rg.empty() && rg.num_layers > 0) {
     st.source = "route file";
     for (int l = 0; l < rg.num_layers; ++l) {
       const auto at = [&](const std::vector<double>& v) {
@@ -70,22 +125,23 @@ static LayerStack base_layer_stack(const Design& d, const RouteUsageOptions& o) 
       double pitch = std::round(at(rg.min_wire_width) + at(rg.min_wire_spacing));
       if (pitch <= 0) pitch = p0;
       st.layers.push_back({"M" + std::to_string(l + 1), h >= v ? LayerDir::Horizontal : LayerDir::Vertical,
-                           pitch, h > 0.0 || v > 0.0, static_cast<Dbu>(std::llround(at(rg.min_wire_width)))});
+                           pitch, h > 0.0 || v > 0.0, false, static_cast<Dbu>(std::llround(at(rg.min_wire_width)))});
     }
     return st;
   }
-  // Default: a typical 6-metal stack for a 9-track library, M1 horizontal.
+  // Default: a typical 6-metal stack for a 9-track library, the lowest one horizontal.
   st.source = "default (assumed)";
   const double mult[6] = {1, 1, 1, 2, 2, 4};
   for (int i = 0; i < 6; ++i) {
     st.layers.push_back({"M" + std::to_string(i + 1), i % 2 == 0 ? LayerDir::Horizontal : LayerDir::Vertical,
-                         p0 * mult[i], i >= o.first_routing_layer});
+                         p0 * mult[i]});
   }
   return st;
 }
 
 LayerStack layer_stack_for(const Design& d, const RouteUsageOptions& o) {
-  LayerStack st = base_layer_stack(d, o);
+  LayerStack st = base_layer_stack(d, o.use_route_grid);
+  if (!st.layers.empty()) set_routing_range(st, o);
   for (LayerInfo& l : st.layers) {
     l.exact_width = l.width > 0 ? static_cast<double>(l.width) : l.pitch / 2.0;
     if (l.width <= 0) l.width = std::max<Dbu>(1, static_cast<Dbu>(l.pitch / 2.0));

@@ -604,6 +604,9 @@ class LefParser {
           const std::string_view value = lx_.expect_any("property value");
           if (value == ";") break;
           if (name == "LEF58_SPACING") parse_eol_property(value, eol);
+          if (name == "LEF58_TYPE")
+            if (const auto w = property_words(value); w.size() > 1 && w[0] == "TYPE") l.special = std::string(w[1]);
+          if (name == "LEF58_BACKSIDE") l.special = "BACKSIDE";
         }
       } else if (t == "SPACINGTABLE") {
         parse_spacing_table(table, l);
@@ -1050,8 +1053,9 @@ class DefParser {
         parse_vias();
       } else if (t == "SPECIALNETS") {
         parse_special_nets();
-      } else if (t == "BLOCKAGES" ||
-                 t == "REGIONS" || t == "GROUPS" || t == "FILLS" ||
+      } else if (t == "BLOCKAGES") {
+        parse_blockages();
+      } else if (t == "REGIONS" || t == "GROUPS" || t == "FILLS" ||
                  t == "SCANCHAINS" || t == "PINPROPERTIES" ||
                  t == "PROPERTYDEFINITIONS" || t == "STYLES" || t == "SLOTS" ||
                  t == "COMPONENTMASKSHIFT" || t == "BEGINEXT") {
@@ -1182,6 +1186,40 @@ class DefParser {
       r.origin = {x, y + j * (sy > 0 ? sy : sh)};
       rows_.push_back(r);
       row_sites_.push_back(site);
+    }
+  }
+
+  // BLOCKAGES n ; {- LAYER name [+ option]... {RECT pt pt | POLYGON pt...}... ;
+  //   | - PLACEMENT ... ;}... END BLOCKAGES. Keeps where signal wires may not
+  // go: not placement, FILLS, SLOTS, or what belongs to a component.
+  void parse_blockages() {
+    section_count();
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END BLOCKAGES");
+      if (t == "END" && lx_.peek() == "BLOCKAGES") {
+        lx_.next();
+        return;
+      }
+      if (t != "-") continue;
+      if (lx_.expect_any("LAYER or PLACEMENT") != "LAYER") {
+        lx_.skip_statement();
+        continue;
+      }
+      const std::string layer(lx_.expect_any("layer name"));
+      bool wires = true;
+      std::vector<Rect> rects;
+      std::size_t shapes = 0;
+      for (std::string_view u = lx_.expect_any(";"); u != ";"; u = lx_.expect_any(";")) {
+        if (u == "FILLS" || u == "SLOTS" || u == "COMPONENT") wires = false;
+        shapes += u == "RECT" || u == "POLYGON";
+        if (u != "RECT") continue;
+        const Point a = point({}), b = point(a);
+        rects.push_back({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)});
+      }
+      if (!wires) continue;
+      auto& q = wire_blockages_[layer];
+      q.shapes += shapes;
+      q.rects.insert(q.rects.end(), rects.begin(), rects.end());
     }
   }
 
@@ -2498,8 +2536,22 @@ class DefParser {
         const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * dbu_)); };
         layers.push_back({l.name, l.horizontal ? LayerDir::Horizontal : LayerDir::Vertical, dbu(l.pitch),
                           dbu(l.width), dbu(l.spacing), l.offset < 0 ? Dbu{-1} : dbu(l.offset), l.res_sq,
-                          l.cap_area, l.cap_edge, dbu(l.eol_spacing), l.min_area * dbu_ * dbu_});
+                          l.cap_area, l.cap_edge, dbu(l.eol_spacing), l.min_area * dbu_ * dbu_,
+                          l.special.empty() ? std::string() : "LEF type " + l.special});
       }
+      std::size_t partial = 0;
+      for (RoutingLayer& l : layers) {
+        const auto it = wire_blockages_.find(l.name);
+        if (it == wire_blockages_.end()) continue;
+        const Rect die = design_.die();
+        const bool all = std::any_of(it->second.rects.begin(), it->second.rects.end(), [&](const Rect& r) {
+          return r.xlo <= die.xlo && r.ylo <= die.ylo && r.xhi >= die.xhi && r.yhi >= die.yhi;
+        });
+        if (all) l.reserved = "DEF blockage over the whole die";
+        else partial += it->second.shapes;
+      }
+      if (partial > 0)
+        HERMES_DEF_WARN("DEF-0016", std::to_string(partial) + " routing blockage(s) of the DEF cover only a part of their layer: these are not counted yet");
       std::vector<TrackGrid> tracks;
       for (const DefTracks& t : def_tracks_)
         for (std::size_t i = 0; i < layers.size(); ++i)
@@ -2568,6 +2620,11 @@ class DefParser {
     std::vector<std::string> layers;
   };
   std::vector<DefTracks> def_tracks_;
+  struct WireBlockages {
+    std::vector<Rect> rects;
+    std::size_t shapes = 0;  // with the polygons
+  };
+  std::map<std::string, WireBlockages> wire_blockages_;  // by layer
   StringMap<Id> rule_ids_;  // rule name -> Design::route_rules() index
 };
 

@@ -324,7 +324,7 @@ struct GlobalRouter::State {
 
   RouteGraph g;
   TrackMap tracks;  // of the graph's layers: where real wires go
-  ShortWires m1;    // and short ones on M1
+  ShortWires direct;  // and direct ones between pins below the routing layers
   std::vector<std::uint8_t> shape_layer;  // per PinShapes entry (pin_layers())
   /// pin_nodes() and pin_masks() of all nets, only while route() runs: each of
   /// its stages needs them, and finding them touches every pin's cell.
@@ -395,7 +395,7 @@ struct GlobalRouter::State {
 
   State() { listener.s = this; }
   State(const State& o)
-      : g(o.g), tracks(o.tracks), m1(o.m1), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
+      : g(o.g), tracks(o.tracks), direct(o.direct), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
         macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), layered(o.layered), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
@@ -1480,7 +1480,7 @@ void pin_nodes(const GlobalRouter::State& s, const Design& d, Id net, std::vecto
       return;
     }
     pin_nodes(d, s.g, net, out);
-    s.m1.drop(d, s.g.grid(), net, out);
+    s.direct.drop(d, s.g.grid(), net, out);
     return;
   }
   const auto& b = s.pins.blocks[n / kB];
@@ -1501,7 +1501,7 @@ void cache_pins(GlobalRouter::State& s, const Design& d, std::size_t nn) {
       const std::size_t n = k * Cache::kBlock + i;
       if (n < nn && !d.net(static_cast<Id>(n)).removed) {
         pin_nodes(d, s.g, static_cast<Id>(n), pins);
-        s.m1.drop(d, s.g.grid(), static_cast<Id>(n), pins);
+        s.direct.drop(d, s.g.grid(), static_cast<Id>(n), pins);
         const auto m = pin_masks(s, d, static_cast<Id>(n), pins);
         if (!m.empty() && !high) {
           high = true;
@@ -1801,7 +1801,7 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   if (s.edges[i].empty() && (nodes.size() != 1 || pin_key(nodes) != s.key[i])) return r;
   route_pins_of(d, g.grid(), s.tracks, g.stack().source == "lef", net, pts);
   if (s.edges[i].empty()) {
-    route_local(s.tracks, s.m1, pts, r);
+    route_local(s.tracks, s.direct, pts, r);
     return r;
   }
   runs.clear();
@@ -1811,7 +1811,7 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
     if (h) runs.push_back({true, g.node_y(a), g.node_x(a), g.node_x(b), l});
     else runs.push_back({false, g.node_x(a), g.node_y(a), g.node_y(b), l});
   });
-  route_pins(g.grid(), s.tracks, runs, pts, s.m1, static_cast<std::uint32_t>(net), r);
+  route_pins(g.grid(), s.tracks, runs, pts, s.direct, static_cast<std::uint32_t>(net), r);
   return r;
 }
 
@@ -1854,7 +1854,7 @@ LocalWires local_wires(const GlobalRouter::State& s, const LocalRoute& r, Id net
   w.node = node;
   const int lowest = std::min(s.tracks.hl, s.tracks.vl);
   for (const WireSegment& q : r.wires) {
-    if (q.layer < lowest) continue;  // M1 is not counted
+    if (q.layer < lowest) continue;  // direct pin connections are not counted
     w.h += static_cast<std::uint32_t>(q.b.x - q.a.x);
     w.v += static_cast<std::uint32_t>(q.b.y - q.a.y);
   }
@@ -1953,7 +1953,8 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   RouteUsageOptions u;
   u.grid_x = g.nx();
   u.grid_y = g.ny();
-  u.first_routing_layer = o.first_routing_layer;
+  u.bottom_routing_layer = o.bottom_routing_layer;
+  u.top_routing_layer = o.top_routing_layer;
   u.macro_blocked_layers = o.macro_blocked_layers;
   u.pg_reserve = o.pg_reserve;
   u.pg_mar_factor = o.pg_mar_factor;
@@ -1961,33 +1962,11 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   return u;
 }
 
-/// How far apart pins joined on M1 may be, in DBU; 0 = no such wires.
-double m1_reach(const Design& d, const GlobalRouterOptions& o, const BinGrid& g) {
+/// How far apart directly joined pins may be, in DBU; 0 = no such wires.
+double direct_reach(const Design& d, const GlobalRouterOptions& o, const BinGrid& g) {
   if (!d.route_grid().empty()) return 0.0;
   if (o.direct_pin_connection_length > 0) return o.direct_pin_connection_length * (o.direct_pin_connection_in_dbu || d.dbu_per_micron() <= 0 ? 1.0 : d.dbu_per_micron());
   return o.direct_pin_connection_gcells * static_cast<double>(std::min(g.bin_width(), g.bin_height()));
-}
-
-/// Index of a layer by name, else by the number at the end of the name (M2
-/// for metal2), else by position from 1; -1 if there is none.
-int find_layer(const LayerStack& st, const std::string& name) {
-  auto lower = [](std::string t) {
-    for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return t;
-  };
-  const std::string q = lower(name);
-  for (int l = 0; l < st.num_layers(); ++l)
-    if (lower(st.layers[static_cast<std::size_t>(l)].name) == q) return l;
-  const std::size_t d = q.find_last_not_of("0123456789");
-  const std::string head = d == std::string::npos ? "" : q.substr(0, d + 1), number = q.substr(head.size());
-  if (number.empty() || number.size() > 3) return -1;
-  if (head == "m" || head == "metal")
-    for (int l = 0; l < st.num_layers(); ++l) {
-      const std::string n = lower(st.layers[static_cast<std::size_t>(l)].name);
-      if (n == "m" + number || n == "metal" + number || n == "met" + number) return l;
-    }
-  const int at = std::stoi(number);
-  return head.empty() && at >= 1 && at <= st.num_layers() ? at - 1 : -1;
 }
 
 /// Says which setting makes the GCell grid if several are given.
@@ -2017,7 +1996,7 @@ BinGrid GlobalRouter::gcell_grid(const Design& design) const {
   if (opts_.gcell_tracks > 0.0) {
     // Rounded up, and as many GCells as fit: none has fewer tracks.
     const LayerStack st = layer_stack_for(design, usage_options(opts_, {}));
-    const int l = find_layer(st, opts_.gcell_layer);
+    const int l = layer_index(st, opts_.gcell_layer);
     if (l < 0) {
       std::string names;
       for (const LayerInfo& i : st.layers) names += (names.empty() ? "" : ", ") + i.name;
@@ -2114,10 +2093,10 @@ DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOption
   RouteUsageOptions u = usage_options(opts_, grid);
   u.via_room = o.vias;
   const RouteGraph g(design, grid, u);
-  const ShortWires m1(design, g.stack(), TrackMap(design, g.stack(), g.h_layers(), g.v_layers()), m1_reach(design, opts_, grid));
-  if (!m1.on() || o.drop) return find_dense_spots(design, g, o);
+  const ShortWires direct(design, g.stack(), TrackMap(design, g.stack(), g.h_layers(), g.v_layers()), direct_reach(design, opts_, grid));
+  if (!direct.on() || o.drop) return find_dense_spots(design, g, o);
   DenseSpotOptions with = o;
-  with.drop = [&](Id net, std::vector<int>& nodes) { m1.drop(design, grid, net, nodes); };
+  with.drop = [&](Id net, std::vector<int>& nodes) { direct.drop(design, grid, net, nodes); };
   return find_dense_spots(design, g, with);
 }
 
@@ -2846,7 +2825,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
   s.tracks = TrackMap(design, s.g.stack(), s.g.h_layers(), s.g.v_layers());
-  s.m1 = ShortWires(design, s.g.stack(), s.tracks, m1_reach(design, o, grid));
+  s.direct = ShortWires(design, s.g.stack(), s.tracks, direct_reach(design, o, grid));
   s.shape_layer = pin_layers(s.tracks, s.g.stack().source == "lef" ? design.pin_shapes().get() : nullptr);
   const std::size_t nn = design.num_nets();
   s.edges.assign(nn, {});
@@ -2870,6 +2849,19 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.routed = true;
   s.layered = false;
   s.made_with = o;
+  std::string reserved, no_tracks;
+  for (int l = 0; l < s.g.num_layers(); ++l) {
+    const LayerInfo& i = s.g.stack().layers[static_cast<std::size_t>(l)];
+    if (i.reserved && !i.routable) reserved += std::format("{}{} ({})", reserved.empty() ? "" : ", ", i.name, design.routing_layers()[static_cast<std::size_t>(l)].reserved);
+    if (i.routable && !design.tracks().empty() && s.g.stack().source == "lef" &&
+        std::none_of(design.tracks().begin(), design.tracks().end(), [l](const TrackGrid& t) { return t.layer == l; }))
+      no_tracks += (no_tracks.empty() ? "" : ", ") + i.name;
+  }
+  if (!s.g.h_layers().empty() && s.g.h_layers() == s.g.v_layers())
+    HLOG_WARN(log_grt, "the routing layers all run the same way: wires go both ways on them; see gr.user.bottom_routing_layer and top_routing_layer");
+  if (!reserved.empty()) HLOG_INFO(log_grt, "reserved, no wires there: {}", reserved);
+  if (!no_tracks.empty())
+    HLOG_WARN(log_grt, "the DEF has no tracks on {}: routed with tracks from the LEF pitch; gr.user.top_routing_layer keeps wires off", no_tracks);
   s.penalty = static_cast<float>(o.overflow_penalty);
   HLOG_DEBUG_ID(log_grt, "GRT-0001", "graph: {}x{} GCells ({}x{} DBU), {} layers ({}), {} edges, {:.3f} s",
                 s.g.nx(), s.g.ny(), grid.bin_width(), grid.bin_height(), s.g.num_layers(), s.g.stack().source,
@@ -3527,7 +3519,8 @@ bool GlobalRouter::routes_current(const Design& design) const {
   const State& s = *st_;
   if (!s.routed || s.edges.size() != design.num_nets() || macro_key(design) != s.macro_key || obs_key(design, s.g.stack()) != s.obs_key) return false;
   const GlobalRouterOptions& m = s.made_with;
-  if (m.first_routing_layer != opts_.first_routing_layer || m.macro_blocked_layers != opts_.macro_blocked_layers ||
+  if (m.bottom_routing_layer != opts_.bottom_routing_layer || m.top_routing_layer != opts_.top_routing_layer ||
+      m.macro_blocked_layers != opts_.macro_blocked_layers ||
       m.local_net_tracks != opts_.local_net_tracks || m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor ||
       m.stacked_via_tracks != opts_.stacked_via_tracks || m.direct_pin_connection_gcells != opts_.direct_pin_connection_gcells || m.direct_pin_connection_length != opts_.direct_pin_connection_length ||
       m.direct_pin_connection_in_dbu != opts_.direct_pin_connection_in_dbu)
@@ -3727,12 +3720,12 @@ RerouteResult GlobalRouter::reroute_region(const Design& design, const Rect& are
   req.report = report;
   const std::size_t nn = design.num_nets();
   std::vector<std::uint8_t> pick(nn, 0);
-  // The boxes leave out pins joined on M1: those are this close.
-  const int m1 = s.m1.on() ? 2 + static_cast<int>(s.m1.length() / std::max<Dbu>(1, std::min(s.g.grid().bin_width(), s.g.grid().bin_height()))) : 0;
+  // The boxes leave out directly joined pins: those are this close.
+  const int direct = s.direct.on() ? 2 + static_cast<int>(s.direct.length() / std::max<Dbu>(1, std::min(s.g.grid().bin_width(), s.g.grid().bin_height()))) : 0;
   par::parallel_for(0, nn, 2048, [&](std::size_t lo, std::size_t hi) {
     std::vector<int> pins;
     for (std::size_t n = lo; n < hi; ++n) {
-      if (design.net(static_cast<Id>(n)).removed || !s.box[n].expanded(m1, s.g.nx(), s.g.ny()).overlaps(F)) continue;
+      if (design.net(static_cast<Id>(n)).removed || !s.box[n].expanded(direct, s.g.nx(), s.g.ny()).overlaps(F)) continue;
       bool hit = false;
       for (std::uint32_t e : s.edges[n])
         if (s.edge_in(e, F)) {
@@ -3744,7 +3737,7 @@ RerouteResult GlobalRouter::reroute_region(const Design& design, const Rect& are
         const bool moved = place_key(design, static_cast<Id>(n)) != s.place[n];
         if (pins.size() >= 2 || moved)
           for (int p : pins) hit = hit || F.contains(s.g.node_x(p), s.g.node_y(p));
-        if (!hit && moved && m1 > 0)
+        if (!hit && moved && direct > 0)
           for (Id p : design.net_pins(static_cast<Id>(n))) {
             const auto [x, y] = s.g.grid().bin_of(pin_location(design, p));
             hit = hit || F.contains(x, y);
@@ -4211,14 +4204,21 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
            "Automatic grid: GCell side in tracks of a layer, such as 15:M2, instead of gcell_rows; 0 = off")
       .shorts({"gcell_tracks"});
   o.user("local_net_tracks", &R::local_net_tracks, "Nets inside one GCell use up tracks").shorts({"local_net_tracks"});
-  o.user("first_routing_layer", &R::first_routing_layer, "Lowest layer used for routing; 0 = the bottom one", at_least(0));
+  const auto layer = [&](const char* name, std::string R::*field, const char* help) {
+    o.custom(OptionLevel::User, name, "LAYER",
+             [field](R& r, const OptionValue& v) { r.*field = v.as_text() == "auto" ? std::string() : v.as_text(); },
+             [field](const R& r) { return (r.*field).empty() ? std::string("auto") : r.*field; }, help)
+        .shorts({name});
+  };
+  layer("bottom_routing_layer", &R::bottom_routing_layer, "Lowest layer for wires: a name such as M1, or its number from 1; auto = the second wiring layer");
+  layer("top_routing_layer", &R::top_routing_layer, "Highest layer for wires, given the same way; auto = the highest wiring layer the LEF/DEF does not reserve");
   o.custom(OptionLevel::User, "direct_pin_connection_length", "LENGTH",
            [](R& r, const OptionValue& v) { parse_direct_pin_connection_length(v.as_text(), r); },
            [](const R& r) {
              if (r.direct_pin_connection_length > 0) return std::format("{:.6g}{}", r.direct_pin_connection_length, r.direct_pin_connection_in_dbu ? "dbu" : "um");
              return r.direct_pin_connection_gcells > 0 ? std::format("{:.6g}x", r.direct_pin_connection_gcells) : std::string("0");
            },
-           "Join pins closer than this on M1 if one of them is on it, without counting tracks: 1x = one GCell side, or a length such as 1.5um or 300dbu; 0 = off")
+           "Join pins closer than this right on the layer of the lower one if that is below the bottom routing layer, without counting tracks: 1x = one GCell side, or a length such as 1.5um or 300dbu; 0 = off")
       .shorts({"direct_pin_connection_length"});
   o.user("max_iterations", &R::max_iterations, "Most rip-up and reroute iterations of a full route", at_least(0)).shorts({"rrr_iters"});
   o.user("stall_iterations", &R::stall_iterations, "Stop when this many iterations gain too little; 0 = never", at_least(0));

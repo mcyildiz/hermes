@@ -381,19 +381,19 @@ void add_low(const LocalRoute& tree, LocalRoute& out) {
   out.wires.insert(out.wires.end(), tree.wires.begin(), tree.wires.end());
   out.vias.insert(out.vias.end(), tree.vias.begin(), tree.vias.end());
 }
-/// Joins the wires on M1 that touch end to end or lie on each other, and vias
+/// Joins the wires below layer `bottom` that touch end to end or lie on each other, and vias
 /// on top of each other. They come from several trees that may share a pin.
-void join_low(LocalRoute& out) {
+void join_low(LocalRoute& out, int bottom) {
   thread_local std::vector<Piece> p;
   p.clear();
   std::size_t n = 0;
   for (const WireSegment& w : out.wires) {
-    if (w.layer > 0) {
+    if (w.layer >= bottom) {
       out.wires[n++] = w;
       continue;
     }
-    if (w.a.y == w.b.y) p.push_back({0, true, w.a.y, w.a.x, w.b.x});
-    else p.push_back({0, false, w.a.x, w.a.y, w.b.y});
+    if (w.a.y == w.b.y) p.push_back({w.layer, true, w.a.y, w.a.x, w.b.x});
+    else p.push_back({w.layer, false, w.a.x, w.a.y, w.b.y});
   }
   out.wires.resize(n);
   WireSet::join(p, out.wires);
@@ -410,7 +410,6 @@ void join_low(LocalRoute& out) {
 }
 
 struct PinRouter {
-  static constexpr Dbu m1_slack = 0;
   std::vector<Line> lines;
   std::vector<Dbu> track;       // per run
   std::vector<char> joined_up;  // per run: joined to the next one of its line
@@ -435,20 +434,21 @@ struct PinRouter {
   std::vector<int> open;
   std::vector<Pull> fixed, joined;  // pulls of other lines; pins that joined a line directly
   LocalRoute next;
-  // Pins joined on M1 to a pin joined before.
+  // Pins joined directly to a pin joined before.
   struct Link {
     int pin, to;
     Dbu d;
   };
-  const ShortWires* m1 = nullptr;
+  const ShortWires* direct = nullptr;
   std::vector<Link> links, kept_links;
   std::vector<Link> near;            // per pin of a GCell: the closest one it may be linked to
   std::vector<int> of_group;         // per pin: the last of `groups` it is in
   std::vector<std::vector<RoutePin>> groups;
+  std::vector<int> group_layer;
   std::vector<RoutePin> far;         // in GCells the route does not reach
 
   void run(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, std::span<const RoutePin> pins,
-           const ShortWires& m1_wires, std::uint32_t seed, LocalRoute& out);
+           const ShortWires& direct_wires, std::uint32_t seed, LocalRoute& out);
   void draw_links(LocalRoute& out);
   long long draw(const BinGrid& g, std::span<const GcellRun> runs, int nh, LocalRoute& out);
   void place_lines(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, int nh, std::uint32_t seed);
@@ -567,16 +567,16 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
     for (int s = 0; s < static_cast<int>(segs.size()); ++s) offer(i, s);
     open.push_back(static_cast<int>(i));
   }
-  // The pins still open that could be joined to pin i on M1.
+  // The pins still open that could be joined directly to pin i.
   near.assign(hi - lo, {-1, -1, std::numeric_limits<Dbu>::max()});
-  const auto offer_m1 = [&](std::size_t i) {
-    if (!m1->on()) return;
+  const auto offer_direct = [&](std::size_t i) {
+    if (!direct->on()) return;
     const Pin& a = pin[lo + i];
     for (int k : open) {
       const Pin& b = pin[lo + static_cast<std::size_t>(k)];
       Link& q = near[static_cast<std::size_t>(k)];
       const Dbu d = gap(a.p, b.p);
-      if (d < q.d && m1->joins({a.p, a.layer}, {b.p, b.layer})) q = {static_cast<int>(lo) + k, static_cast<int>(lo + i), d};
+      if (d < q.d && direct->joins({a.p, a.layer}, {b.p, b.layer})) q = {static_cast<int>(lo) + k, static_cast<int>(lo + i), d};
     }
   };
   const auto cost = [&](int k) { return std::min(best[static_cast<std::size_t>(k)].d, near[static_cast<std::size_t>(k)].d); };
@@ -586,12 +586,12 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
       if (cost(open[k]) < cost(open[m])) m = k;
     const auto i = static_cast<std::size_t>(open[m]);
     open.erase(open.begin() + static_cast<std::ptrdiff_t>(m));
-    if (const Link& q = near[i]; q.pin >= 0 && q.d <= best[i].d + m1_slack) {
+    if (const Link& q = near[i]; q.pin >= 0 && q.d <= best[i].d) {
       links.push_back(q);
-      offer_m1(i);
+      offer_direct(i);
       continue;
     }
-    offer_m1(i);
+    offer_direct(i);
     const Point p = pin[lo + i].p;
     const WirePin& end = ends[lo + i];
     const bool lh = end.s.low_h;
@@ -660,8 +660,8 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
 }
 
 void PinRouter::run(const BinGrid& g, const TrackMap& t, std::span<const GcellRun> runs, std::span<const RoutePin> pins,
-                    const ShortWires& m1_wires, std::uint32_t seed, LocalRoute& out) {
-  m1 = &m1_wires;
+                    const ShortWires& direct_wires, std::uint32_t seed, LocalRoute& out) {
+  direct = &direct_wires;
   ws.start(t, Point{g.region().xlo, g.region().ylo});
   lines.clear();
   joints.clear();
@@ -705,7 +705,7 @@ void PinRouter::run(const BinGrid& g, const TrackMap& t, std::span<const GcellRu
   for (const RoutePin& p : pins) {
     const int h = find(0, nh, p.gy, p.gx), v = find(nh, nl, p.gx, p.gy);
     if (h >= 0 || v >= 0) pin.push_back({p.gx, p.gy, h, v, p.at, p.layer});
-    else if (m1->on()) far.push_back(p);
+    else if (direct->on()) far.push_back(p);
   }
   std::sort(pin.begin(), pin.end(), [](const Pin& a, const Pin& b) {
     return a.gy != b.gy ? a.gy < b.gy : a.gx != b.gx ? a.gx < b.gx : a.p.y != b.p.y ? a.p.y < b.p.y : a.p.x != b.p.x ? a.p.x < b.p.x : a.layer < b.layer;
@@ -756,7 +756,7 @@ void PinRouter::run(const BinGrid& g, const TrackMap& t, std::span<const GcellRu
     std::swap(kept_links, links);
   }
   ws.finish_pins(kept_shorts, kept, out);
-  if (m1->on()) draw_links(out);
+  if (direct->on()) draw_links(out);
 }
 
 /// The wires for the lines as placed, without the short pieces, and the stops
@@ -821,22 +821,25 @@ long long PinRouter::draw(const BinGrid& g, std::span<const GcellRun> runs, int 
   return len;
 }
 
-/// Adds the wires on M1: a tree for the pins linked to each other, and the
+/// Adds the direct wires: a tree for the pins linked to each other, and the
 /// pins the route does not reach to the closest one of the others.
 void PinRouter::draw_links(LocalRoute& out) {
   // One tree per group of linked pins. Large ones are split at a pin: that
-  // keeps the trees quick to make. So are those with two pins above M1: their
-  // tree must not join these directly.
+  // keeps the trees quick to make. A group has one
+  // layer, and at most one pin above it: its tree must not join two directly.
   constexpr std::size_t kMost = 12;
   if (kept_links.empty() && far.empty()) return;
   std::size_t used = 0;
   of_group.assign(pin.size(), -1);
-  const auto has_high = [](const std::vector<RoutePin>& v) { return std::any_of(v.begin(), v.end(), [](const RoutePin& p) { return p.layer > 0; }); };
+  const auto has_high = [](const std::vector<RoutePin>& v, int l) { return std::any_of(v.begin(), v.end(), [l](const RoutePin& p) { return p.layer > l; }); };
   const auto link = [&](std::size_t a, std::size_t to) {
     int k = of_group[to];
-    if (k < 0 || groups[static_cast<std::size_t>(k)].size() >= kMost || (pin[a].layer > 0 && has_high(groups[static_cast<std::size_t>(k)]))) {
+    const int l = std::min(pin[a].layer, pin[to].layer);
+    if (k < 0 || groups[static_cast<std::size_t>(k)].size() >= kMost || group_layer[static_cast<std::size_t>(k)] != l ||
+        (pin[a].layer > l && has_high(groups[static_cast<std::size_t>(k)], l))) {
       k = static_cast<int>(used++);
-      if (groups.size() < used) groups.emplace_back();
+      if (groups.size() < used) groups.emplace_back(), group_layer.push_back(0);
+      group_layer[static_cast<std::size_t>(k)] = l;
       groups[static_cast<std::size_t>(k)].assign(1, {pin[to].p, pin[to].layer});
       of_group[to] = k;
     }
@@ -853,7 +856,7 @@ void PinRouter::draw_links(LocalRoute& out) {
     for (std::size_t i = 0; i < far.size(); ++i)
       for (std::size_t k = 0; k < pin.size(); ++k) {
         const Dbu q = gap(far[i].at, pin[k].p);
-        if (q >= d || !m1->joins(far[i], {pin[k].p, pin[k].layer})) continue;
+        if (q >= d || !direct->joins(far[i], {pin[k].p, pin[k].layer})) continue;
         d = q, f = i, to = k;
       }
     if (d == std::numeric_limits<Dbu>::max()) break;
@@ -864,18 +867,18 @@ void PinRouter::draw_links(LocalRoute& out) {
   }
   thread_local LocalRoute tree;
   for (std::size_t k = 0; k < used; ++k) {
-    route_local(m1->tracks(), groups[k], tree);
+    route_local(direct->tracks(group_layer[k]), groups[k], tree);
     add_low(tree, out);
   }
-  join_low(out);
+  join_low(out, direct->bottom());
 }
 
 }  // namespace
 
-void route_local(const TrackMap& tracks, const ShortWires& m1, std::span<const RoutePin> pins, LocalRoute& out) {
+void route_local(const TrackMap& tracks, const ShortWires& direct, std::span<const RoutePin> pins, LocalRoute& out) {
   constexpr std::size_t kMost = 64;
-  if (!m1.on() || pins.size() < 2 || pins.size() > kMost) return route_local(tracks, pins, out);
-  // The shortest tree on the pins; its connections that may be on M1 are.
+  if (!direct.on() || pins.size() < 2 || pins.size() > kMost) return route_local(tracks, pins, out);
+  // The shortest tree on the pins; its connections that may be direct are.
   thread_local std::vector<RoutePin> p, ports, group;
   p.assign(pins.begin(), pins.end());
   std::sort(p.begin(), p.end(), [](const RoutePin& a, const RoutePin& b) {
@@ -884,7 +887,7 @@ void route_local(const TrackMap& tracks, const ShortWires& m1, std::span<const R
   const std::size_t n = p.size();
   struct Edge {
     Dbu d;
-    bool up;  // not on M1
+    bool up;  // not direct
     std::size_t a, b;
   };
   Edge tree[kMost];
@@ -898,7 +901,7 @@ void route_local(const TrackMap& tracks, const ShortWires& m1, std::span<const R
     for (std::size_t i = 0; i < n; ++i) {
       if (in[i]) continue;
       const Dbu d = gap(p[i].at, p[at].at);
-      const bool up = !m1.joins(p[i], p[at]);
+      const bool up = !direct.joins(p[i], p[at]);
       if (d < to[i].d || (d == to[i].d && up < to[i].up)) to[i] = {d, up, i, at};
       if (next == n || to[i].d < to[next].d || (to[i].d == to[next].d && to[i].up < to[next].up)) next = i;
     }
@@ -907,19 +910,26 @@ void route_local(const TrackMap& tracks, const ShortWires& m1, std::span<const R
   }
   std::sort(tree, tree + edges, [](const Edge& a, const Edge& b) { return a.d != b.d ? a.d < b.d : a.a != b.a ? a.a < b.a : a.b < b.b; });
   std::size_t root[kMost];
-  int high[kMost];
-  for (std::size_t i = 0; i < n; ++i) root[i] = i, high[i] = p[i].layer > 0;
+  // Per group: its lowest layer, and whether one tree there can join it: with
+  // two pins above that layer, it could join these directly.
+  int low_layer[kMost], high[kMost];
+  bool mixed[kMost] = {};
+  for (std::size_t i = 0; i < n; ++i) root[i] = i, low_layer[i] = p[i].layer, high[i] = 0;
   std::size_t groups = n;
   for (std::size_t e = 0; e < edges; ++e) {
     const std::size_t a = root[tree[e].a], b = root[tree[e].b];
     if (tree[e].up) continue;
     for (std::size_t i = 0; i < n; ++i)
       if (root[i] == b) root[i] = a;
-    high[a] += high[b];
+    low_layer[a] = std::min(low_layer[a], low_layer[b]);
     --groups;
   }
+  for (std::size_t i = 0; i < n; ++i) high[root[i]] += p[i].layer > low_layer[root[i]];
+  for (std::size_t e = 0; e < edges; ++e)
+    if (const std::size_t a = root[tree[e].a]; !tree[e].up && ShortWires::layer(p[tree[e].a], p[tree[e].b]) != low_layer[a]) mixed[a] = true;
+  const auto one_tree = [&](std::size_t r) { return high[r] <= 1 && !mixed[r]; };
   if (groups == n) return route_local(tracks, pins, out);
-  if (groups == 1 && high[root[0]] <= 1) return route_local(m1.tracks(), pins, out);
+  if (groups == 1 && one_tree(root[0])) return route_local(direct.tracks(low_layer[root[0]]), pins, out);
   // One pin of each group, the closest to another group, goes up.
   thread_local LocalRoute part;
   ports.clear();
@@ -939,28 +949,28 @@ void route_local(const TrackMap& tracks, const ShortWires& m1, std::span<const R
     }
     ports.push_back(p[port]);
     if (group.size() < 2) continue;
-    if (high[r] <= 1) {
-      route_local(m1.tracks(), group, part);
+    if (one_tree(r)) {
+      route_local(direct.tracks(low_layer[r]), group, part);
       add_low(part, low);
       continue;
     }
-    // One by one: a common tree could join two pins above M1 directly.
+    // Else one by one.
     for (std::size_t e = 0; e < edges; ++e) {
       if (tree[e].up || root[tree[e].a] != r) continue;
       const RoutePin two[] = {p[tree[e].a], p[tree[e].b]};
-      route_local(m1.tracks(), two, part);
+      route_local(direct.tracks(ShortWires::layer(two[0], two[1])), two, part);
       add_low(part, low);
     }
   }
   route_local(tracks, ports, out);
   add_low(low, out);
-  join_low(out);
+  join_low(out, direct.bottom());
 }
 
 void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs, std::span<const RoutePin> pins,
-                const ShortWires& m1, std::uint32_t seed, LocalRoute& out) {
+                const ShortWires& direct, std::uint32_t seed, LocalRoute& out) {
   thread_local PinRouter r;
-  r.run(grid, tracks, runs, pins, m1, seed, out);
+  r.run(grid, tracks, runs, pins, direct, seed, out);
 }
 
 }  // namespace hermes

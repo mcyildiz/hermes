@@ -431,6 +431,37 @@ void test_obstructions() {
   CHECK(!off.obs_min_spacing);
 }
 
+// What keeps signal wires off a layer: a special LEF type, or a DEF blockage
+// over the whole die. Not one over a part, or for fill.
+void test_reserved_layers() {
+  LefLibrary lib;
+  std::string lef = "PROPERTYDEFINITIONS\n LAYER LEF58_TYPE STRING ;\n LAYER LEF58_BACKSIDE STRING ;\nEND PROPERTYDEFINITIONS\n";
+  const char* extra[] = {"", "", "", "", "PROPERTY LEF58_TYPE \"TYPE PADMETAL ;\" ;", "PROPERTY LEF58_BACKSIDE \"BACKSIDE ;\" ;"};
+  for (int i = 0; i < 6; ++i) {
+    const std::string n = "m" + std::to_string(i + 1);
+    lef += "LAYER " + n + "\n TYPE ROUTING ;\n DIRECTION " + (i % 2 ? "VERTICAL" : "HORIZONTAL") + " ;\n PITCH 0.2 ;\n WIDTH 0.1 ;\n " + extra[i] + "\nEND " + n + "\n";
+  }
+  read_lef_string(lef + "END LIBRARY\n", lib);
+  const std::string head = "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 10000 10000 ) ;\n";
+  DefReadReport rep;
+  const Design d = read_def_string(head +
+      "BLOCKAGES 6 ;\n- PLACEMENT + SOFT RECT ( 0 0 ) ( 10000 10000 ) ;\n- LAYER m1 + FILLS RECT ( 0 0 ) ( 10000 10000 ) ;\n"
+      "- LAYER m2 RECT ( 0 0 ) ( 5000 10000 ) ;\n- LAYER m3 + SPACING 100 POLYGON ( 0 0 ) ( 0 500 ) ( 500 500 ) ;\n"
+      "- LAYER m4 + EXCEPTPGNET RECT ( 1 1 ) ( 2 2 ) RECT ( -10 0 ) ( 10000 10010 ) ;\n- LAYER m9 RECT ( 0 0 ) ( 1 1 ) ;\n"
+      "END BLOCKAGES\nEND DESIGN\n", lib, &rep);
+  CHECK(rep.num_warnings == 1);  // m2 and m3
+  const auto check = [](const Design& x) {
+    const auto L = x.routing_layers();
+    CHECK(L.size() == 6 && L[0].reserved.empty() && L[1].reserved.empty() && L[2].reserved.empty());
+    CHECK(L[3].reserved == "DEF blockage over the whole die" && L[4].reserved == "LEF type PADMETAL" && L[5].reserved == "LEF type BACKSIDE");
+  };
+  check(d);
+  const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_reserved.hdb").string();
+  save_design(d, path);
+  check(load_design(path));
+  std::filesystem::remove(path);
+}
+
 void test_pg_network() {
   const LefLibrary lib = sample_lib();
   const std::string def =
@@ -651,6 +682,7 @@ int main() {
       {"errors", test_errors},
       {"cell_edge_rules", test_cell_edge_rules},
       {"pad_ring_is_fixed", test_pad_ring_is_fixed},
+      {"reserved_layers", test_reserved_layers},
       {"pg_network", test_pg_network},
       {"obstructions", test_obstructions},
       {"flow_on_sample", test_flow_on_sample},

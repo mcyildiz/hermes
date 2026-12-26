@@ -68,7 +68,7 @@ struct DenseSpotOptions {
   /// Count vias. Not if the graph has a routing's vias: its capacities know them then.
   bool vias = true;
   /// Takes the GCells out of a net's sorted pin GCells where it needs no
-  /// track, such as pins joined on M1. Called from several threads at once.
+  /// track, such as pins joined directly (ShortWires). Called from several threads at once.
   NetPinNodes drop;
 };
 

@@ -57,8 +57,7 @@ struct TrackMap {
   std::vector<TrackAxis> h, v;          ///< [layer]: for horizontal (y) and vertical (x) wires.
   std::vector<int> h_layers, v_layers;  ///< Routing layers of each direction, bottom to top.
   int hl = 0, vl = 0;                   ///< The lowest of each.
-  /// Layer of the short pieces from pins to a track: the lowest routing
-  /// layer, but never above the second metal.
+  /// Layer of the short pieces from pins to a track: the bottom routing layer.
   int jog = 0;
   std::vector<Dbu> width;               ///< [layer]: default wire width.
 

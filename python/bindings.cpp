@@ -954,6 +954,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("cap_edge", &RoutingLayer::cap_edge, "Edge capacitance, pF/um (< 0 = not given).")
       .def_readwrite("eol_spacing", &RoutingLayer::eol_spacing, "End-of-line spacing, DBU (0 = not given).")
       .def_readwrite("min_area", &RoutingLayer::min_area, "Minimum area, DBU^2 (0 = not given).")
+      .def_readwrite("reserved", &RoutingLayer::reserved, "What keeps signal wires off this layer (empty: nothing).")
       .def("__repr__", [](const RoutingLayer& l) {
         return "<RoutingLayer " + l.name + (l.dir == LayerDir::Horizontal ? " H" : " V") + " pitch " +
                std::to_string(l.pitch) + ">";
@@ -1181,7 +1182,10 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("grid_y", &GlobalRouterOptions::grid_y)
       .def_readwrite("capacity_per_gcell", &GlobalRouterOptions::capacity_per_gcell)
       .def_readwrite("macro_blockage", &GlobalRouterOptions::macro_blockage)
-      .def_readwrite("first_routing_layer", &GlobalRouterOptions::first_routing_layer)
+      .def_readwrite("bottom_routing_layer", &GlobalRouterOptions::bottom_routing_layer,
+                     "Lowest layer for wires: a name, or its number from 1; empty = the second wiring layer.")
+      .def_readwrite("top_routing_layer", &GlobalRouterOptions::top_routing_layer,
+                     "Highest layer for wires, given the same way; empty = the highest wiring layer.")
       .def_readwrite("macro_blocked_layers", &GlobalRouterOptions::macro_blocked_layers)
       .def_readwrite("pg_reserve", &GlobalRouterOptions::pg_reserve,
                      "Share of tracks (0..1) kept free for power/ground per layer, bottom to top (one value: all "
@@ -1192,7 +1196,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("stacked_via_tracks", &GlobalRouterOptions::stacked_via_tracks,
                      "Vias take tracks on layers they pass through without a wire of their net.")
       .def_readwrite("direct_pin_connection_gcells", &GlobalRouterOptions::direct_pin_connection_gcells,
-                     "Pins closer than this many GCell sides are joined on M1 if one of them is on it; 0 = off.")
+                     "Pins closer than this many GCell sides are joined right on the layer of the lower one if that is below the routing layers; 0 = off.")
       .def_readwrite("direct_pin_connection_length", &GlobalRouterOptions::direct_pin_connection_length,
                      "If > 0, that limit as a length instead: microns, or design units with direct_pin_connection_in_dbu.")
       .def_readwrite("direct_pin_connection_in_dbu", &GlobalRouterOptions::direct_pin_connection_in_dbu)

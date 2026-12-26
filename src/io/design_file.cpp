@@ -226,6 +226,27 @@ void parse_layer_rules_blob(const std::uint8_t* p, std::size_t n, std::vector<Ro
   }
 }
 
+// Per layer: what reserves it (RoutingLayer::reserved), as length and text.
+std::vector<std::uint8_t> layer_reserved_blob(std::span<const RoutingLayer> layers) {
+  BlobWriter w;
+  w.put<std::uint64_t>(layers.size());
+  for (const RoutingLayer& l : layers) {
+    w.put<std::uint64_t>(l.reserved.size());
+    for (char c : l.reserved) w.put(c);
+  }
+  return std::move(w.b);
+}
+
+void parse_layer_reserved_blob(const std::uint8_t* p, std::size_t n, std::vector<RoutingLayer>& layers) {
+  BlobReader r{p, n};
+  if (r.get<std::uint64_t>() != layers.size()) throw ParseError("design file: bad route.layer_reserved section");
+  for (RoutingLayer& l : layers) {
+    const auto len = r.get<std::uint64_t>();
+    if (len > n) throw ParseError("design file: bad route.layer_reserved section");
+    for (std::uint64_t i = 0; i < len; ++i) l.reserved += r.get<char>();
+  }
+}
+
 // Tracks: count, then per grid: layer, direction, start, step, count.
 std::vector<std::uint8_t> tracks_blob(std::span<const TrackGrid> tracks) {
   BlobWriter w;
@@ -615,6 +636,8 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
     s.push_back(out_blob("route.layers", layers_blob(d.routing_layers())));
     s.push_back(out_blob("route.layer_rc", layer_rc_blob(d.routing_layers())));
     s.push_back(out_blob("route.layer_rules", layer_rules_blob(d.routing_layers())));
+    if (std::any_of(d.routing_layers().begin(), d.routing_layers().end(), [](const RoutingLayer& l) { return !l.reserved.empty(); }))
+      s.push_back(out_blob("route.layer_reserved", layer_reserved_blob(d.routing_layers())));
   }
   if (!d.tracks().empty()) s.push_back(out_blob("route.tracks", tracks_blob(d.tracks())));
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
@@ -1266,6 +1289,10 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
       if (layout.count("route.layer_rules")) {
         const auto b2 = read_whole("route.layer_rules");
         parse_layer_rules_blob(b2.data(), b2.size(), layers);
+      }
+      if (layout.count("route.layer_reserved")) {
+        const auto b2 = read_whole("route.layer_reserved");
+        parse_layer_reserved_blob(b2.data(), b2.size(), layers);
       }
       d.set_routing_layers(std::move(layers));
     }

@@ -567,7 +567,7 @@ QorReport compute_qor(const Design& d, const QorOptions& o, const RouteUsage3D* 
   if (u->stack.source.rfind("default", 0) == 0) {
     q.notes.push_back(std::format(
         "The input has no routing-layer data (no technology LEF, no .route file): an assumed 6-layer "
-        "stack is used (M1 pins only; pitch = row height / 9, x2 on M4-M5, x4 on M6). Capacities are "
+        "stack is used (pitch = row height / 9, x2 on the 4th and 5th layer, x4 on the 6th). Capacities are "
         "therefore relative, not absolute."));
   }
   q.notes.push_back(std::format(

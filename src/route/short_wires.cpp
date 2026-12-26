@@ -42,8 +42,13 @@ ShortWires::ShortWires(const Design& d, const LayerStack& stack, const TrackMap&
     row_lo_ -= ((row_lo_ - d.die().ylo) / row_height_ + 2) * row_height_;
   }
   up_ = tracks;
-  m1_ = tracks;
-  m1_.hl = m1_.vl = m1_.jog = 0;
+  tracks_.assign(static_cast<std::size_t>(std::min(tracks.hl, tracks.vl)), tracks);
+  for (int l = 0; l < bottom(); ++l) {
+    TrackMap& t = tracks_[static_cast<std::size_t>(l)];
+    t.hl = t.vl = t.jog = l;
+    if (l < 32 && !stack.layers[static_cast<std::size_t>(l)].reserved) layers_ |= 1u << l;
+  }
+  if (layers_ == 0) length_ = 0;
 }
 
 void ShortWires::drop(const Design& d, const BinGrid& g, Id net, std::vector<int>& nodes) const {
@@ -84,7 +89,7 @@ void ShortWires::drop(const Design& d, const BinGrid& g, Id net, std::vector<int
     const auto k = static_cast<std::size_t>(std::lower_bound(nodes.begin(), nodes.end(), y * nx + x) - nodes.begin());
     if (k >= n || !has_near[k]) continue;
     pins.push_back({route_pin(d, up_, shapes, q, at, x, y), k});
-    low |= pins.back().p.layer == 0;
+    low |= on_layer(pins.back().p.layer);
   }
   if (!low) return;
   std::stable_sort(pins.begin(), pins.end(), [](const Pin& a, const Pin& b) { return a.node < b.node; });

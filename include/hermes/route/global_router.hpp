@@ -49,7 +49,7 @@
 // median of the pins and wires it joins), and each pin is joined to the nearest
 // wire of the net, on the pin's own layer and at a point inside its shape
 // (hermes/route/pin_access.hpp). All wires are on tracks (hermes/route/tracks.hpp), but for
-// a short piece on M1 or M2 at a pin that is not; different nets may overlap.
+// a short piece on the bottom routing layer at a pin that is not; different nets may overlap.
 // The route itself does not change, nor does the overflow. Totals (wirelength,
 // vias), shapes and usage per layer are those of the real wires.
 //
@@ -107,9 +107,10 @@ struct GlobalRouterOptions {
   /// is in tracks from the layer stack, on the same scale as the router.
   double capacity_per_gcell = 0.0;
   double macro_blockage = 0.8;
-  /// Lowest routing layer (0-based) and layers macros block (see
-  /// RouteUsageOptions).
-  int first_routing_layer = 1;
+  /// Lowest and highest layer for wires, by name ("M2") or number from 1.
+  /// Empty: the second and the highest wiring layer, see RouteUsageOptions.
+  std::string bottom_routing_layer, top_routing_layer;
+  /// Layers macros block (see RouteUsageOptions).
   int macro_blocked_layers = 4;
   /// Tracks kept free for power/ground where the design has no PG shapes
   /// (see RouteUsageOptions::pg_reserve).
@@ -122,8 +123,8 @@ struct GlobalRouterOptions {
   /// of a track there (stacked_via_demand()). Rip-up and reroute has no layers
   /// yet: it works with an estimate from the pattern routes.
   bool stacked_via_tracks = true;
-  /// Two pins of a net closer than this may be joined on the lowest metal (M1)
-  /// if one of them is on it, although routing starts on first_routing_layer.
+  /// Two pins of a net closer than this may be joined right on the layer of the
+  /// lower one if that is below the bottom routing layer.
   /// Such wires take no tracks. The limit is direct_pin_connection_gcells
   /// times the GCell side, or, if direct_pin_connection_length > 0, that
   /// length: in microns, or with direct_pin_connection_in_dbu (and where the
@@ -322,7 +323,7 @@ class GlobalRouter {
   /// Reroutes, inside `area`, every net that has a pin in it or a route
   /// through it. Routes outside `area` are untouched. A net that would need
   /// new wire outside keeps its route until update(): one with a pin outside
-  /// that was joined on M1 to a pin that has moved away, too.
+  /// that was joined directly to a pin that has moved away, too.
   RerouteResult reroute_region(const Design& design, const Rect& area, bool repair = true,
                                RunControl* ctl = nullptr, bool report = false);
   /// Brings the routes up to date with the design: routes new nets, drops

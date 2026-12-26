@@ -2067,6 +2067,11 @@ void GlobalRouter::estimate_congestion(const Design& design, CongestionMap& map)
   map.scale_demand(0.5 * (1.0 / bw + 1.0 / bh));
 }
 
+DenseSpots GlobalRouter::dense_spots(const Design& design, int max_size) const {
+  const BinGrid grid = gcell_grid(design);
+  return find_dense_spots(design, RouteGraph(design, grid, usage_options(opts_, grid)), {.max_size = max_size});
+}
+
 // ---------------------------------------------------------------------------
 // Rip-up and reroute
 // ---------------------------------------------------------------------------

@@ -675,6 +675,64 @@ void test_congested_reroute_deterministic() {
   par::set_num_threads(0);
 }
 
+/// Pulls the cells around some points onto them.
+void pile_up(Design& d, int points, Dbu radius) {
+  const Rect die = d.die();
+  for (int i = 0; i < points; ++i) {
+    const Point at{die.xlo + die.width() * (2 * i + 1) / (2 * points), die.ylo + die.height() * ((3 * i) % points * 2 + 1) / (2 * points)};
+    for (Id c = 0; c < static_cast<Id>(d.num_cells()); ++c) {
+      const Point p = d.cell(c).loc;
+      if (d.cell(c).movable() && std::abs(p.x - at.x) < radius && std::abs(p.y - at.y) < radius)
+        d.move_cell(c, {at.x + (p.x - at.x) / 16, at.y + (p.y - at.y) / 16});
+    }
+  }
+  d.flush();
+}
+
+// The windows with more nets to leave than tracks, against counting them one
+// window at a time; and no routing has less overflow than they say.
+void test_dense_spots() {
+  Design d = make(8000, 900);
+  GlobalRouter r(opts());
+  pile_up(d, 5, d.die().width() / 10);
+  const DenseSpots found = r.dense_spots(d);
+  CHECK(!found.spots.empty());
+  CHECK(found.overflow >= found.spots.front().excess());
+  const GlobalRouteResult res = r.route(d);
+  const RouteGraph& g = *r.graph();
+  const DenseSpots after = find_dense_spots(d, g), routed = find_dense_spots(d, g, {.routed = true});
+  CHECK(after.overflow > 0 && after.overflow <= res.total_overflow + 1e-3);
+  CHECK(routed.overflow == after.overflow && routed.spots.size() == after.spots.size());
+  std::size_t want = 0;
+  std::vector<std::vector<int>> pins;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) pins.push_back(pin_nodes(d, g, n));
+  for (int k = 1; k <= 4; ++k)
+    for (int y = 0; y + k <= g.ny(); ++y)
+      for (int x = 0; x + k <= g.nx(); ++x) {
+        int nets = 0;
+        for (const auto& p : pins) {
+          const auto in = std::count_if(p.begin(), p.end(), [&](int v) {
+            return g.node_x(v) >= x && g.node_x(v) < x + k && g.node_y(v) >= y && g.node_y(v) < y + k;
+          });
+          nets += in > 0 && in < static_cast<std::ptrdiff_t>(p.size());
+        }
+        double cap = 0;
+        for_each_border_edge(g, x, y, k, [&](std::uint32_t e, int) { cap += g.cap(e); });
+        const auto it = std::find_if(after.spots.begin(), after.spots.end(), [&](const DenseSpot& w) { return w.x == x && w.y == y && w.size == k; });
+        CHECK((it != after.spots.end()) == (nets > cap + 1e-3));
+        if (it != after.spots.end()) CHECK(it->nets == nets && it->tracks == cap);
+        want += nets > cap + 1e-3;
+      }
+  CHECK(after.spots.size() == want);
+  std::printf("  %zu dense windows, overflow at least %.0f of %.0f; %zu before routing\n", want, after.overflow, res.total_overflow, found.spots.size());
+  par::set_num_threads(1);
+  CHECK(r.dense_spots(d).overflow == found.overflow);
+  par::set_num_threads(0);
+  // One GCell holds everything: nothing has to leave.
+  GlobalRouterOptions one = opts(1);
+  CHECK(GlobalRouter(one).dense_spots(d).spots.empty());
+}
+
 void test_region_reroute_never_adds_overflow() {
   Design d = make(20000, 1500);
   GlobalRouterOptions o = opts();
@@ -1884,6 +1942,7 @@ int main(int argc, char** argv) {
       {"wires_reach_pins", test_wires_reach_pins},
       {"pin_spot", test_pin_spot},
       {"pins_on_their_layers", test_pins_on_their_layers},
+      {"dense_spots", test_dense_spots},
       {"track_axis", test_track_axis},
       {"gcell_tracks", test_gcell_tracks},
       {"local_net_tracks", test_local_net_tracks},

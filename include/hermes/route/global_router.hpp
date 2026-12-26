@@ -81,6 +81,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/par/stage_clock.hpp"
 #include "hermes/place/congestion.hpp"
+#include "hermes/route/pin_density.hpp"
 #include "hermes/route/route_graph.hpp"
 #include "hermes/route/route_shapes.hpp"
 #include "hermes/route/route_usage.hpp"
@@ -274,6 +275,10 @@ class GlobalRouter {
   /// Fast routability estimate used inside placement (RUDY, converted to
   /// tracks when the map is in tracks).
   void estimate_congestion(const Design& design, CongestionMap& map) const;
+  /// Spots where more nets must leave than there are tracks, with the cells
+  /// where they are now, on the router's GCells and empty layers. Needs no
+  /// routes and does not look at them. See pin_density.hpp.
+  DenseSpots dense_spots(const Design& design, int max_size = 4) const;
 
   // --- Full route -------------------------------------------------------------
   /// Routes every net from scratch (clears all state and history).

@@ -125,6 +125,16 @@ class RouteGraph {
       if (y + 1 < ny_) f(v_edge(x, y));
     }
   }
+  /// refresh_capacity() for one layer. True if the capacity changed.
+  bool refresh_layer(int layer, std::uint32_t e) {
+    const auto l = static_cast<std::size_t>(layer);
+    const auto [a, b] = ends(e);
+    const float c = std::max(0.0f, std::floor(lcap0_[l][e] - std::max(inside(layer, a), inside(layer, b)) + 1e-3f));
+    if (c == lcap_[l][e]) return false;
+    cap_[e] += c - lcap_[l][e];  // whole numbers
+    lcap_[l][e] = c;
+    return true;
+  }
   /// Capacity of edge e on layer l with `more` more stacked vias in GCell n,
   /// one of its ends.
   float cap_with_stacks(int layer, std::uint32_t e, int n, int more) const {

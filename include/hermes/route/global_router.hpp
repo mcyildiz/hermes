@@ -142,11 +142,16 @@ struct GlobalRouterOptions {
   int rrr_margin = 8;
   double margin_growth = 1.0;
   int retry_spacing = 8;            ///< Nets tried this many times wait one more iteration before the next.
+  /// Both while more than crowded_share of all GCell edges overflow: most nets
+  /// there find no better way, however often and widely they are tried.
+  int crowded_rrr_margin = 4;
+  int crowded_retry_spacing = 3;
+  double crowded_share = 0.02;
   double full_cost = 4.0;           ///< Cost of a full edge above that of an empty one (1), rising smoothly before.
   double history_increment = 5.0;   ///< Added per iteration in which an edge overflows.
   double overflow_penalty = 4.0;    ///< Initial penalty per overflowed track.
   double penalty_growth = 1.5;      ///< Penalty factor per iteration.
-  double max_penalty = 20.0;
+  double max_penalty = 8.0;
   /// Rip-up and reroute stops when the last stall_iterations iterations
   /// together lowered the best overflow by less than stall_min_gain (0 =
   /// never; short repairs use at most half their iterations).

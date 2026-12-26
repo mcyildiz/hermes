@@ -9,6 +9,8 @@
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/route/pin_access.hpp"
+#include "hermes/route/tracks.hpp"
 #include "route/blocked_tracks.hpp"
 
 namespace hermes {
@@ -319,6 +321,10 @@ RouteUsage3D build_route_usage(const Design& d, const RouteUsageOptions& o) {
   std::atomic<std::size_t> nseg{0};
   const Dbu bw = g.bin_width(), bh = g.bin_height();
 
+  // The layers of the pins with shapes.
+  const std::vector<std::uint8_t> shape_layer =
+      u.stack.source == "lef" && !hl.empty() && d.pin_shapes() ? pin_layers(TrackMap(d, u.stack, hl, vl), d.pin_shapes().get()) : std::vector<std::uint8_t>{};
+
   auto tier = [](int n) {
     int t = 0;
     for (int m = n + 1; m >= 4; m /= 4) ++t;
@@ -385,7 +391,11 @@ RouteUsage3D build_route_usage(const Design& d, const RouteUsageOptions& o) {
       Point a = pin_location(d, pins.front());
       a = {clampx(a.x), clampy(a.y)};
       const auto [ax, ay] = g.bin_of(a);
-      int src_top = 0;
+      const auto level = [&](Id p) {
+        const std::int32_t q = d.pin(p).shape;
+        return q >= 0 && static_cast<std::size_t>(q) < shape_layer.size() ? static_cast<int>(shape_layer[static_cast<std::size_t>(q)]) : 0;
+      };
+      int src_low = level(pins.front()), src_top = src_low;
       for (std::size_t k = 1; k < pins.size(); ++k) {
         Point b = pin_location(d, pins[k]);
         b = {clampx(b.x), clampy(b.y)};
@@ -401,11 +411,12 @@ RouteUsage3D build_route_usage(const Design& d, const RouteUsageOptions& o) {
         }
         if (lh < 0 && lv < 0) continue;
         ++lseg;
+        src_low = std::min(src_low, lh >= 0 ? lh : lv);
         src_top = std::max(src_top, lh >= 0 ? lh : lv);
-        add_vias(bx, by, 0, lv >= 0 ? lv : lh);
+        add_vias(bx, by, level(pins[k]), lv >= 0 ? lv : lh);
         if (lh >= 0 && lv >= 0) add_vias(bx, ay, lh, lv);
       }
-      add_vias(ax, ay, 0, src_top);
+      add_vias(ax, ay, src_low, src_top);
     }
     for (int l = 0; l < L; ++l)
       if (lwl[static_cast<std::size_t>(l)]) atomic_add(wl[static_cast<std::size_t>(l)], lwl[static_cast<std::size_t>(l)]);

@@ -72,39 +72,58 @@ std::uint64_t route_hash(const Design& d, const GlobalRouter& r) {
   return h;
 }
 
-/// Wires on a track, and the short pieces from pins to a track (`off`: any
-/// other wire).
+/// Wires by whether they lie on a track and run in their layer's direction,
+/// and how pins are reached (PinReach).
 void report_tracks(const Design& d, const GlobalRouter& r) {
   const RouteGraph& g = *r.graph();
   const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
-  std::size_t on = 0, pieces = 0, off = 0, high = 0, pinned = 0;
-  const double reach = std::max(t.h[static_cast<std::size_t>(t.hl)].pitch(), t.v[static_cast<std::size_t>(t.vl)].pitch()) / 2 + 1;
-  double sum = 0.0;
+  std::size_t on = 0;
+  struct Kind {
+    std::size_t n = 0;
+    double length = 0.0;
+  };
+  std::map<int, Kind> off, against;  // by layer
   Dbu longest = 0;
+  std::size_t reach[4] = {}, lower = 0;
+  const PinShapes* shapes = g.stack().source == "lef" ? d.pin_shapes().get() : nullptr;
+  const std::vector<std::uint8_t> layers = pin_layers(t, shapes);
   std::vector<WireSegment> w;
   for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    if (d.net_pins(n).size() < 2) continue;
     w.clear();
     r.net_shapes(d, n, w);
-    pinned += d.net_pins(n).size();
     for (const WireSegment& q : w) {
       const bool h = q.a.y == q.b.y;
       const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
-      if ((g.stack().layers[static_cast<std::size_t>(q.layer)].dir == LayerDir::Horizontal) == h) {
-        // Pins past the last track also have short pieces along the layer.
-        const bool track = t.axis(h, q.layer).on(h ? q.a.y : q.a.x);
-        if (track || q.layer != t.jog || static_cast<double>(len) > reach) {
-          (track ? on : off) += 1;
-          continue;
-        }
+      const bool right = (g.stack().layers[static_cast<std::size_t>(q.layer)].dir == LayerDir::Horizontal) == h;
+      if (right && t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) {
+        ++on;
+        continue;
       }
-      ++pieces;
-      high += q.layer > 1;
-      sum += static_cast<double>(len);
-      longest = std::max(longest, len);
+      Kind& k = (right ? off : against)[q.layer];
+      ++k.n;
+      k.length += static_cast<double>(len);
+      if (!right && q.layer >= t.jog) longest = std::max(longest, len);
+    }
+    for (Id p : d.net_pins(n)) {
+      const std::int32_t q = shapes ? d.pin(p).shape : -1;
+      const PinSpot s = q < 0 ? PinSpot{pin_location(d, p)} : pin_spot(t, pin_location(d, p), shapes->of(q));
+      ++reach[static_cast<std::size_t>(pin_reach(t, s.at, s.layer))];
+      lower += q >= 0 && !layers.empty() && s.layer < layers[static_cast<std::size_t>(q)];
     }
   }
-  std::printf("tracks: %zu wires on a track, %zu off; %zu short pieces at %zu pins (%zu above M2), %.4g long together, longest %lld (pitch %.4g)\n",
-              on, off, pieces, pinned, high, sum, static_cast<long long>(longest), g.stack().layers[static_cast<std::size_t>(t.jog)].pitch);
+  const auto print = [&](const char* what, const std::map<int, Kind>& m) {
+    std::printf("; %s:", what);
+    if (m.empty()) std::printf(" none");
+    for (const auto& [l, k] : m)
+      std::printf(" %s%s %zu (%.4g long)", g.stack().layers[static_cast<std::size_t>(l)].name.c_str(), l < t.jog ? " (below the routing layers)" : "", k.n, k.length);
+  };
+  std::printf("tracks: %zu wires on a track", on);
+  print("off", off);
+  print("against the layer's direction", against);
+  std::printf(", longest on a routing layer %lld\n", static_cast<long long>(longest));
+  std::printf("reach: %zu pins on a track, %zu over a piece in its layer's direction, %zu only over one against it, %zu not by the LEF's rules; %zu on a lower layer for that\n",
+              reach[0], reach[1], reach[2], reach[3], lower);
 }
 
 /// How pins are joined: by their metal, tracks through the spot, and margin.

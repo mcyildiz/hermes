@@ -128,25 +128,45 @@ struct WireSet {
     w.track = low_track(w.s, p);
     return w;
   }
+  /// Layer of a short piece along `h`: one that runs that way if there is one,
+  /// else one that allows it against its direction, else the bottom one.
+  int piece_layer(const WirePin& pin, bool h) const {
+    if (side.low == side.up) return t->jog;  // wires go both ways there
+    if (const int l = t->right_way_layer(pin.p, pin.base, h); l >= 0) return l;
+    const int l = t->wrong_way_layer(pin.base);
+    return l < 0 ? t->jog : l;
+  }
   /// A pin and the short piece from it to wire i, along `h`.
   void short_piece(const WirePin& pin, int i, bool h) {
     const Point p = pin.p;
-    const Wire& a = (*this)[i];
+    const Wire a = (*this)[i];
     const Dbu from = along(p, h), to = a.at;
     if (from != to) {
-      shorts.push_back({t->jog, h, across(p, h), std::min(from, to), std::max(from, to)});
-      stop(p, pin.base, t->jog);
-      if (a.layer != t->jog) stop(h ? Point{to, p.y} : Point{p.x, to}, t->jog, a.layer);
+      const int l = piece_layer(pin, h);
+      stop(p, pin.base, l);
+      if (l > t->jog) {  // on a track: a wire like the others
+        const int n = add(h, l, across(p, h));
+        attach(n, from);
+        cross(i, n);
+        return;
+      }
+      shorts.push_back({l, h, across(p, h), std::min(from, to), std::max(from, to)});
+      if (a.layer != l) stop(h ? Point{to, p.y} : Point{p.x, to}, l, a.layer);
     } else {
       stop(p, pin.base, a.layer);
     }
     attach(i, across(p, h));
   }
   /// Joins a pin to wire i, of the lowest layer's direction, next to it.
-  /// A pin past the last track gets there over a wire of the other direction.
+  /// A pin past the last track gets there over a wire of the other direction,
+  /// and so does one that would need a piece against its layer's direction.
   void pin_beside(const WirePin& pin, int i) {
     const Side& s = pin.s;
-    if (std::abs(across(pin.p, s.low_h) - (*this)[i].at) <= s.reach) {
+    const Dbu d = std::abs(across(pin.p, s.low_h) - (*this)[i].at);
+    // Along the layer to a wire across it, where only that is in the direction of its layer.
+    const bool around = d > 0 && side.low != side.up && t->right_way_layer(pin.p, pin.base, !s.low_h) < 0 &&
+                        t->right_way_layer(pin.p, pin.base, s.low_h) >= 0;
+    if (d <= s.reach && !around) {
       short_piece(pin, i, !s.low_h);
       return;
     }

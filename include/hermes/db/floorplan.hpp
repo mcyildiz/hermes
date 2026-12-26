@@ -51,6 +51,9 @@ struct RoutingLayer {
   /// type (LEF58_TYPE, LEF58_BACKSIDE), or a DEF routing blockage over the
   /// whole die. Empty: an ordinary wiring layer.
   std::string reserved;
+  /// The LEF allows no wire against the layer's direction, however short
+  /// (LEF58_RIGHTWAYONGRIDONLY, LEF58_RECTONLY).
+  bool right_way_only = false;
 
   /// Shortest default-width wire that can be made: its minimum area over its
   /// width, and no less than its width.

@@ -135,6 +135,8 @@ struct LefLayer {
   double eol_spacing = 0.0;
   double min_area = 0.0;    ///< AREA, um^2 (0 = not given).
   std::string special;      ///< LEF58_TYPE (such as PADMETAL) or BACKSIDE; empty for ordinary metal.
+  /// LEF58_RIGHTWAYONGRIDONLY or LEF58_RECTONLY: no wire against the preferred direction.
+  bool right_way_only = false;
   double offset = -1.0;     ///< OFFSET in the preferred direction (< 0 = not given).
   double res_sq = -1.0;     ///< RESISTANCE RPERSQ, ohm/square (< 0 = not given).
   double cap_area = -1.0;   ///< CAPACITANCE CPERSQDIST, pF/um^2 (< 0 = not given).

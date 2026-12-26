@@ -7,8 +7,9 @@
 // shapes()), so it can be read from any thread while the router works on.
 // Every wire lies on a track of its layer; wires of different nets may lie on
 // each other. Pins with shapes (LEF/DEF) are joined on their own layer, at the
-// point pin_spot() chooses. Pins off the tracks have a short piece, on the bottom routing layer, that does
-// not follow the layer's direction.
+// point pin_spot() chooses. Pins off the tracks have a short piece in the
+// direction of its layer. Only where there is no such way it runs against the
+// direction, on the bottom routing layer or below.
 
 #include <cstdint>
 #include <span>

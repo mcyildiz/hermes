@@ -43,6 +43,7 @@ struct LayerInfo {
   /// `width` before it was made whole. They differ only when it is half of an
   /// assumed pitch: rows of 12 units give a pitch of 1.33 and a width of 0.67.
   double exact_width = 0;
+  bool right_way_only = false;  ///< No wire against `dir` (RoutingLayer::right_way_only).
 };
 
 /// Metal layers bottom to top, and where they came from.

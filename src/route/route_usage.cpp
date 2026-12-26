@@ -111,6 +111,7 @@ static LayerStack base_layer_stack(const Design& d, bool use_route_grid) {
       double pitch = static_cast<double>(l.pitch > 0 ? l.pitch : l.width + l.spacing);
       if (pitch <= 0) pitch = p0;
       st.layers.push_back({l.name, l.dir, pitch, true, !l.reserved.empty(), l.width});
+      st.layers.back().right_way_only = l.right_way_only;
     }
     return st;
   }

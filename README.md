@@ -1003,9 +1003,14 @@ After an edit the old wires stay, with a note to route again; a new placement
 drops them. Every wire lies on a track of its layer (DEF `TRACKS`; without
 them one per pitch, rounded to whole units if the pitch is fractional). Wires of
 different nets may lie on each other: sorting that out is the detailed router's
-job. A pin that is off the tracks gets a short piece, at most about half a pitch,
-to the nearest track, on the bottom routing layer; wires on higher layers come down with
-vias first. Via stacks may miss the track crossings of layers in between.
+job. A pin is joined where a track runs through its shapes if there is such a
+place. Else it gets a short piece, at most about half a pitch, to the nearest
+track, in the direction of its layer: usually on the pin's own one below the
+routing layers. Only if no layer has such a way does the piece run against a
+layer's direction, on the bottom routing layer or below, and never on a layer
+whose LEF forbids that (`LEF58_RIGHTWAYONGRIDONLY`, `LEF58_RECTONLY`). Pins that
+no rule allows to reach are counted in a warning (GRT-0031). Direct pin
+connections keep to the direction only on layers with such a rule. Via stacks may miss the track crossings of layers in between.
 Selecting a
 net whose cells moved since the route adds a thin line from each such pin to the
 nearest wire.

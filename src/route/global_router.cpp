@@ -337,6 +337,12 @@ struct GlobalRouter::State {
     };
     std::vector<Block> blocks;
   } pins;
+  // The same for the nets one update() reroutes (sorted), while it runs.
+  struct FewPins {
+    std::vector<Id> nets;
+    std::vector<std::size_t> begin;
+    std::vector<int> nodes;
+  } few_pins;
   bool routed = false;
   std::vector<std::vector<std::uint32_t>> edges;
   std::vector<std::vector<std::uint8_t>> layers;
@@ -1467,6 +1473,12 @@ void pin_nodes(const GlobalRouter::State& s, const Design& d, Id net, std::vecto
   constexpr std::size_t kB = GlobalRouter::State::PinCache::kBlock;
   const std::size_t n = static_cast<std::size_t>(net);
   if (n / kB >= s.pins.blocks.size()) {
+    const auto& f = s.few_pins;
+    if (const auto it = std::lower_bound(f.nets.begin(), f.nets.end(), net); it != f.nets.end() && *it == net) {
+      const std::size_t k = static_cast<std::size_t>(it - f.nets.begin());
+      out.assign(f.nodes.begin() + static_cast<std::ptrdiff_t>(f.begin[k]), f.nodes.begin() + static_cast<std::ptrdiff_t>(f.begin[k + 1]));
+      return;
+    }
     pin_nodes(d, s.g, net, out);
     s.m1.drop(d, s.g.grid(), net, out);
     return;
@@ -3796,11 +3808,42 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
     for (std::size_t n = 0; n < nn; ++n)
       if (changed[n]) (changed[n] == 1 ? cand : inside).push_back(static_cast<Id>(n));
   } else {
-    std::vector<int> pins;
-    for (Id n : s.dirty.ids())
-      if (const std::uint8_t c = static_cast<std::size_t>(n) < nn ? check(n, pins) : 0) (c == 1 ? cand : inside).push_back(n);
-    std::sort(cand.begin(), cand.end());
+    std::vector<Id> ids(s.dirty.ids().begin(), s.dirty.ids().end());
+    std::sort(ids.begin(), ids.end());
+    constexpr std::size_t kNets = 64;
+    struct Part {
+      std::vector<Id> cand, inside;
+      std::vector<std::size_t> sizes;
+      std::vector<int> nodes;
+    };
+    std::vector<Part> parts((ids.size() + kNets - 1) / kNets);
+    par::parallel_for_each(0, parts.size(), [&](std::size_t k) {
+      Part& q = parts[k];
+      std::vector<int> pins;
+      for (std::size_t i = k * kNets; i < std::min(ids.size(), (k + 1) * kNets); ++i) {
+        pins.clear();
+        const std::uint8_t c = static_cast<std::size_t>(ids[i]) < nn ? check(ids[i], pins) : 0;
+        if (c == 2) q.inside.push_back(ids[i]);
+        if (c != 1) continue;
+        q.cand.push_back(ids[i]);
+        q.sizes.push_back(pins.size());
+        q.nodes.insert(q.nodes.end(), pins.begin(), pins.end());
+      }
+    });
+    auto& f = s.few_pins;
+    f.begin.assign(1, 0);
+    for (const Part& q : parts) {
+      cand.insert(cand.end(), q.cand.begin(), q.cand.end());
+      inside.insert(inside.end(), q.inside.begin(), q.inside.end());
+      for (std::size_t z : q.sizes) f.begin.push_back(f.begin.back() + z);
+      f.nodes.insert(f.nodes.end(), q.nodes.begin(), q.nodes.end());
+    }
+    f.nets = cand;
   }
+  struct DropPins {
+    State& s;
+    ~DropPins() { s.few_pins = {}; }
+  } drop_pins{s};
   const std::size_t checked = all ? nn : s.dirty.size();
   s.dirty.clear();
   s.dirty_all = false;

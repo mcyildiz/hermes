@@ -195,7 +195,7 @@ struct GlobalRouterOptions {
 
   // --- Incremental ------------------------------------------------------------
   int repair_margin = 4;            ///< GCells around rerouted nets searched for overflow to repair.
-  int repair_iterations = 8;
+  int repair_iterations = 8;        ///< At most; a repair ends once there is no more overflow nearby than before the reroute.
   /// Overflow penalty for incremental reroutes and their repair. 0 = where
   /// the last full route's negotiation ended (the other nets have settled
   /// under it; on a congested 250k-net design this gave less overflow and

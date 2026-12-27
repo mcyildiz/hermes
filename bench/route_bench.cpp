@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <numeric>
 #include <random>
 #include <span>
 #include <string>
@@ -216,13 +217,71 @@ void report_pins(const Design& d, const GlobalRouter& r, const io::LefLibrary& l
   }
 }
 
+/// Small changes, `samples` different ones of each size: the time and the
+/// overflow of a single one depend much on where it happens to be.
+void sample_changes(Design& d, GlobalRouter& r, unsigned seed, int samples) {
+  std::mt19937 rng(seed);
+  std::vector<Id> nets, cells;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+    if (!d.net(n).removed && d.net_pins(n).size() >= 2) nets.push_back(n);
+  for (Id c = 0; c < static_cast<Id>(d.num_cells()); ++c)
+    if (d.cell(c).movable() && !d.cell(c).is_macro) cells.push_back(c);
+  d.set_tracking(true);
+  r.attach(d);
+  d.flush();
+  r.update(d);
+  const BinGrid g = r.gcell_grid(d);
+  const double before = r.stats().total_overflow, wl = r.stats().wirelength;
+  std::uniform_int_distribution<Dbu> dx(-2 * g.bin_width(), 2 * g.bin_width()), dy(-2 * g.bin_height(), 2 * g.bin_height());
+  std::printf("\n%d different changes of each size, each rolled back\n%-14s %8s %9s %9s %9s %14s %12s %10s\n", samples, "", "count",
+              "mean ms", "median", "worst", "mean overflow", "worst", "wl delta %");
+  for (const bool move : {false, true})
+    for (const int k : {1, 10, 100, 1000}) {
+      const std::vector<Id>& from = move ? cells : nets;
+      if (from.size() < static_cast<std::size_t>(k)) continue;
+      std::vector<double> ms, of;
+      double more = 0.0;
+      for (int i = 0; i < samples; ++i) {
+        RerouteRequest req;
+        Transaction tx(d);
+        r.begin_trial();
+        for (int j = 0; j < k; ++j) {
+          const Id id = from[std::uniform_int_distribution<std::size_t>(0, from.size() - 1)(rng)];
+          if (!move) {
+            req.nets.push_back(id);
+            continue;
+          }
+          const Rect& die = d.die();
+          const Cell& c = d.cell(id);
+          d.move_cell(id, {std::clamp(c.loc.x + dx(rng), die.xlo, die.xhi - c.width), std::clamp(c.loc.y + dy(rng), die.ylo, die.yhi - c.height)});
+        }
+        d.flush();
+        const auto t0 = Clock::now();
+        if (move) r.update(d);
+        else r.reroute(d, req);
+        ms.push_back(ms_since(t0));
+        const GlobalRouteResult s = r.stats();
+        of.push_back(s.total_overflow - before);
+        more += s.wirelength - wl;
+        tx.rollback();
+        d.flush();
+        r.rollback_trial();
+        r.update(d);
+      }
+      std::sort(ms.begin(), ms.end());
+      const auto mean = [&](const std::vector<double>& v) { return std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size()); };
+      std::printf("%-14s %8d %9.2f %9.2f %9.2f %+14.2f %+12.1f %10.4f\n", move ? "cells moved" : "nets rerouted", k, mean(ms), ms[ms.size() / 2], ms.back(),
+                  mean(of), *std::max_element(of.begin(), of.end()), wl > 0 ? 100.0 * more / samples / wl : 0.0);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
                  "usage: %s <input> [--place] [--save out.hdb] [--gcell-rows R] [--threads 1,4,0] [--seed S]\n"
-                 "       [--inc-penalty P] [--repair-iters N] [--skip-sweep]\n"
+                 "       [--inc-penalty P] [--repair-iters N] [--skip-sweep] [--samples N]\n"
                  "       [--full-only] [--iters N] [--stall N] [--first-layer L]\n"
                  "       [--overlap W] [--steiner]\n",
                  argv[0]);
@@ -231,6 +290,7 @@ int main(int argc, char** argv) {
   log::set_level("", log::Level::Warn);
   std::string input = argv[1], save;
   bool place = false, skip_sweep = false, full_only = false;
+  int samples = 0;
   int iters = -1, stall = -1, first_layer = -1;
   double gcell_rows = 6.0;
   std::vector<int> threads = {1, 4, 0};
@@ -248,6 +308,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--inc-penalty") && i + 1 < argc) inc_penalty = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--repair-iters") && i + 1 < argc) repair_iters = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--skip-sweep")) skip_sweep = true;
+    else if (!std::strcmp(argv[i], "--samples") && i + 1 < argc) samples = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--overlap") && i + 1 < argc) overlap = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--steiner")) steiner = true;
     else if (!std::strcmp(argv[i], "--full-only")) full_only = true;
@@ -342,6 +403,10 @@ int main(int argc, char** argv) {
   }
 
   GlobalRouter& r = best;
+  if (samples > 0) {
+    sample_changes(d, r, seed, samples);
+    return 0;
+  }
   const GlobalRouteResult base = r.stats();
   std::mt19937 rng(seed);
   std::vector<Id> live;

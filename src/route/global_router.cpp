@@ -2122,6 +2122,9 @@ struct Scope {
   /// after an incremental reroute fixes the overflow the reroute caused and
   /// leaves older overflow alone).
   const std::vector<float>* base = nullptr;
+  /// A repair ends after its first iteration that leaves no more overflow
+  /// than this in the window; -1: goes on while there is growth.
+  double enough = -1.0;
 };
 
 struct NegotiateStats {
@@ -2708,6 +2711,10 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
   const std::size_t patience =
       o.stall_iterations <= 0 ? 0 : static_cast<std::size_t>(std::min(o.stall_iterations, std::max(2, sc.iterations / 2)));
   const bool keep_best = sc.base != nullptr && sc.iterations > 0;
+  if (sc.base && scan_overflow(s, sc.window, 0.0, nullptr, sc.base) <= 0.0) {
+    st.final_penalty = pen;  // nothing to repair: the dense spots take longer to find than a few nets to reroute
+    return st;
+  }
   // Per net: how often it was rerouted here, and the next iteration it may be.
   std::vector<std::uint16_t> tries(nn, 0);
   std::vector<int> next(nn, 0);
@@ -2738,6 +2745,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     }
     const auto t0 = Clock::now();
     if (keep_best) check_best(it == 0);
+    if (it > 0 && least <= sc.enough) break;
     if (crowds) settle_crowds(s);
     const double all_of = scan_overflow(s, sc.window, o.history_increment, &marked, sc.base);
     const double of = std::max(0.0, all_of - least_possible);
@@ -3752,8 +3760,9 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
   }
   const bool repair = req.repair && !wb.empty();
   if (repair) keep_overflow(s);  // the repair fixes only growth
+  const double overflow_before = repair || req.report ? scan_overflow(s, win, 0.0, nullptr) : 0.0;
   if (req.report) {
-    res.overflow_before = scan_overflow(s, win, 0.0, nullptr);
+    res.overflow_before = overflow_before;
     wl_before = stats().wirelength;
   }
 
@@ -3798,6 +3807,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
     sc.la = opts_.layer_assignment;
     sc.measure = true;
     sc.base = &s.base;
+    sc.enough = overflow_before;  // growth here may be made up for there: more iterations move many nets for little
     sc.iterations = req.repair_iterations >= 0 ? req.repair_iterations : opts_.repair_iterations;
     const NegotiateStats ns = negotiate(s, design, opts_, sc, ctl, 0.2, 1.0, pen);
     res.iterations = ns.iterations;

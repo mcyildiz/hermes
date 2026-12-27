@@ -128,13 +128,12 @@ struct WireSet {
     w.track = low_track(w.s, p);
     return w;
   }
-  /// Layer of a short piece along `h`: one that runs that way if there is one,
-  /// else one that allows it against its direction, else the bottom one.
+  /// Layer of a short piece along `h`. Without a better one, the lowest
+  /// routing layer that runs that way, beside its tracks.
   int piece_layer(const WirePin& pin, bool h) const {
     if (side.low == side.up) return t->jog;  // wires go both ways there
-    if (const int l = t->right_way_layer(pin.p, pin.base, h); l >= 0) return l;
-    const int l = t->wrong_way_layer(pin.base);
-    return l < 0 ? t->jog : l;
+    const int l = t->right_way_layer(pin.p, pin.base, h);
+    return l >= 0 ? l : h ? t->hl : t->vl;
   }
   /// A pin and the short piece from it to wire i, along `h`.
   void short_piece(const WirePin& pin, int i, bool h) {
@@ -144,7 +143,7 @@ struct WireSet {
     if (from != to) {
       const int l = piece_layer(pin, h);
       stop(p, pin.base, l);
-      if (l > t->jog) {  // on a track: a wire like the others
+      if (l > t->jog && t->axis(h, l).on(across(p, h))) {  // a wire like the others
         const int n = add(h, l, across(p, h));
         attach(n, from);
         cross(i, n);
@@ -157,16 +156,18 @@ struct WireSet {
     }
     attach(i, across(p, h));
   }
+  /// Whether a piece from the pin can only run along the lowest layer.
+  bool only_along(const WirePin& pin) const {
+    return side.low != side.up && t->right_way_layer(pin.p, pin.base, !pin.s.low_h) < 0 &&
+           t->right_way_layer(pin.p, pin.base, pin.s.low_h) >= 0;
+  }
   /// Joins a pin to wire i, of the lowest layer's direction, next to it.
   /// A pin past the last track gets there over a wire of the other direction,
   /// and so does one that would need a piece against its layer's direction.
   void pin_beside(const WirePin& pin, int i) {
     const Side& s = pin.s;
     const Dbu d = std::abs(across(pin.p, s.low_h) - (*this)[i].at);
-    // Along the layer to a wire across it, where only that is in the direction of its layer.
-    const bool around = d > 0 && side.low != side.up && t->right_way_layer(pin.p, pin.base, !s.low_h) < 0 &&
-                        t->right_way_layer(pin.p, pin.base, s.low_h) >= 0;
-    if (d <= s.reach && !around) {
+    if (d <= s.reach && !(d > 0 && only_along(pin))) {
       short_piece(pin, i, !s.low_h);
       return;
     }
@@ -179,7 +180,7 @@ struct WireSet {
   void pin_above(const WirePin& pin, int i) {
     const Side& s = pin.s;
     const Dbu d = std::abs(along(pin.p, s.low_h) - (*this)[i].at);
-    if (d == 0 || (d <= s.up_reach && std::abs(across(pin.p, s.low_h) - pin.track) > s.reach)) {
+    if (d == 0 || (d <= s.up_reach && (std::abs(across(pin.p, s.low_h) - pin.track) > s.reach || (across(pin.p, s.low_h) != pin.track && only_along(pin))))) {
       short_piece(pin, i, s.low_h);
       return;
     }
@@ -401,21 +402,16 @@ void add_low(const LocalRoute& tree, LocalRoute& out) {
   out.wires.insert(out.wires.end(), tree.wires.begin(), tree.wires.end());
   out.vias.insert(out.vias.end(), tree.vias.begin(), tree.vias.end());
 }
-/// Joins the wires below layer `bottom` that touch end to end or lie on each other, and vias
-/// on top of each other. They come from several trees that may share a pin.
-void join_low(LocalRoute& out, int bottom) {
+/// Joins wires that touch end to end or lie on each other, and vias on top of
+/// each other. They come from several trees that may share a pin.
+void join_trees(LocalRoute& out) {
   thread_local std::vector<Piece> p;
   p.clear();
-  std::size_t n = 0;
   for (const WireSegment& w : out.wires) {
-    if (w.layer >= bottom) {
-      out.wires[n++] = w;
-      continue;
-    }
     if (w.a.y == w.b.y) p.push_back({w.layer, true, w.a.y, w.a.x, w.b.x});
     else p.push_back({w.layer, false, w.a.x, w.a.y, w.b.y});
   }
-  out.wires.resize(n);
+  out.wires.clear();
   WireSet::join(p, out.wires);
   auto& v = out.vias;
   std::sort(v.begin(), v.end(), [](const ViaShape& a, const ViaShape& b) {
@@ -596,8 +592,13 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
       const Pin& b = pin[lo + static_cast<std::size_t>(k)];
       Link& q = near[static_cast<std::size_t>(k)];
       const Dbu d = gap(a.p, b.p);
-      if (d < q.d && direct->joins({a.p, a.layer}, {b.p, b.layer})) q = {static_cast<int>(lo) + k, static_cast<int>(lo + i), d};
+      if (d < q.d && direct->joins({a.p, a.layer, a.gx, a.gy}, {b.p, b.layer, b.gx, b.gy})) q = {static_cast<int>(lo) + k, static_cast<int>(lo + i), d};
     }
+  };
+  // As long as another way, only one without vias is better.
+  const auto straight = [&](const Link& q) {
+    const Pin &a = pin[static_cast<std::size_t>(q.pin)], &b = pin[static_cast<std::size_t>(q.to)];
+    return direct->straight({a.p, a.layer}, {b.p, b.layer});
   };
   const auto cost = [&](int k) { return std::min(best[static_cast<std::size_t>(k)].d, near[static_cast<std::size_t>(k)].d); };
   while (!open.empty()) {
@@ -606,7 +607,7 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
       if (cost(open[k]) < cost(open[m])) m = k;
     const auto i = static_cast<std::size_t>(open[m]);
     open.erase(open.begin() + static_cast<std::ptrdiff_t>(m));
-    if (const Link& q = near[i]; q.pin >= 0 && q.d <= best[i].d) {
+    if (const Link& q = near[i]; q.pin >= 0 && (q.d < best[i].d || (q.d == best[i].d && straight(q)))) {
       links.push_back(q);
       offer_direct(i);
       continue;
@@ -643,6 +644,8 @@ void PinRouter::connect_pins(const BinGrid& g, std::span<const GcellRun> runs, s
     if (s.h == lh) {
       if (std::abs(across(p, lh) - s.at) <= end.s.reach) {
         ws.pin_beside(end, s.wire);
+      } else if (direct->on() && ws.t->rule[static_cast<std::size_t>(end.base)].horizontal != lh && direct->reaches({p, end.base}, s.at)) {
+        ws.short_piece(end, s.wire, !lh);
       } else {
         const int n = ws.add(!lh, end.s.up, ws.up_track(end.s, straight ? p : q));
         ws.cross(s.wire, n);
@@ -876,7 +879,7 @@ void PinRouter::draw_links(LocalRoute& out) {
     for (std::size_t i = 0; i < far.size(); ++i)
       for (std::size_t k = 0; k < pin.size(); ++k) {
         const Dbu q = gap(far[i].at, pin[k].p);
-        if (q >= d || !direct->joins(far[i], {pin[k].p, pin[k].layer})) continue;
+        if (q >= d || !direct->joins(far[i], {pin[k].p, pin[k].layer, pin[k].gx, pin[k].gy})) continue;
         d = q, f = i, to = k;
       }
     if (d == std::numeric_limits<Dbu>::max()) break;
@@ -890,7 +893,7 @@ void PinRouter::draw_links(LocalRoute& out) {
     route_local(direct->tracks(group_layer[k]), groups[k], tree);
     add_low(tree, out);
   }
-  join_low(out, direct->bottom());
+  join_trees(out);
 }
 
 }  // namespace
@@ -984,7 +987,7 @@ void route_local(const TrackMap& tracks, const ShortWires& direct, std::span<con
   }
   route_local(tracks, ports, out);
   add_low(low, out);
-  join_low(out, direct.bottom());
+  join_trees(out);
 }
 
 void route_pins(const BinGrid& grid, const TrackMap& tracks, std::span<const GcellRun> runs, std::span<const RoutePin> pins,

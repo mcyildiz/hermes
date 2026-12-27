@@ -122,7 +122,7 @@ void report_tracks(const Design& d, const GlobalRouter& r) {
   print("off", off);
   print("against the layer's direction", against);
   std::printf(", longest on a routing layer %lld\n", static_cast<long long>(longest));
-  std::printf("reach: %zu pins on a track, %zu over a piece in its layer's direction, %zu only over one against it, %zu not by the LEF's rules; %zu on a lower layer for that\n",
+  std::printf("reach: %zu pins on a track, %zu over a piece in its layer's direction, %zu beside the tracks of a routing layer, %zu not by the LEF's rules; %zu on a lower layer for that\n",
               reach[0], reach[1], reach[2], reach[3], lower);
 }
 

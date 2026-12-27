@@ -88,8 +88,7 @@ TrackMap::TrackMap(const Design& d, const LayerStack& stack, std::span<const int
   for (int l = 0; l < stack.num_layers(); ++l) {
     const LayerInfo& li = stack.layers[static_cast<std::size_t>(l)];
     width.push_back(li.width);
-    // A contest's .route file counts tracks on every layer: none there, no wires.
-    rule.push_back({li.dir == LayerDir::Horizontal, li.right_way_only, !li.reserved && (li.routable || stack.source != "route file")});
+    rule.push_back({li.dir == LayerDir::Horizontal, li.right_way_only});
     if (l <= std::max(jog, std::min(hl, vl))) {
       cross_.push_back({vl, hl});
       continue;
@@ -104,6 +103,15 @@ TrackMap::TrackMap(const Design& d, const LayerStack& stack, std::span<const int
     }
     cross_.push_back(horizontal ? Crossing{n, l} : Crossing{l, n});
   }
+}
+
+TrackMap TrackMap::with_lowest(int h_layer, int v_layer) const {
+  TrackMap t = *this;
+  t.hl = h_layer;
+  t.vl = v_layer;
+  t.jog = std::min(h_layer, v_layer);
+  for (int l = 0; l < std::max(h_layer, v_layer); ++l) t.cross_[static_cast<std::size_t>(l)] = {v_layer, h_layer};
+  return t;
 }
 
 int TrackMap::between(int a, int b, bool horizontal) const {

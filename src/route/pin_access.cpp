@@ -26,11 +26,10 @@ Place place(const TrackAxis& a, Dbu half_wire, Dbu at, Dbu lo, Dbu hi) {
 }  // namespace
 
 PinReach pin_reach(const TrackMap& t, Point at, int layer) {
-  const auto [x, y] = t.crossing_layers(layer);
-  if (t.axis(false, x).on(at.x) || t.axis(true, y).on(at.y)) return PinReach::Track;
-  // Toward a track of the lowest routing layer, or along it.
-  if (t.right_way_layer(at, layer, true) >= 0 || t.right_way_layer(at, layer, false) >= 0) return PinReach::RightWay;
-  return t.wrong_way_layer(layer) >= 0 ? PinReach::WrongWay : PinReach::None;
+  if (t.crossed(at, layer)) return PinReach::Track;
+  const TrackMap::Rule& r = t.rule[static_cast<std::size_t>(layer)];
+  if (r.right_way_only && !t.axis(r.horizontal, layer).on(r.horizontal ? at.y : at.x)) return PinReach::None;
+  return layer < t.jog ? PinReach::RightWay : PinReach::OffTrack;
 }
 
 namespace {
@@ -55,7 +54,7 @@ PinSpot choose_spot(const TrackMap& t, Point at, std::span<const PinShapes::Box>
     const PinSpot s{{x.pos, y.pos}, layer, x.track && y.track ? PinSpot::Crossing : x.track || y.track ? PinSpot::OneTrack : PinSpot::Free,
                     x.fits && y.fits};
     const Dbu d = std::abs(s.at.x - at.x) + std::abs(s.at.y - at.y);
-    // A wire fits (or not), no wire against its layer's direction is needed,
+    // A wire fits (or not), one needs no way beside the tracks,
     // then the layer, the tracks, the way. Of two single tracks, that of the
     // lowest routing layer: the other one needs a via more.
     const bool right = anywhere || s.fit != PinSpot::Free || pin_reach(t, s.at, layer) <= PinReach::RightWay;

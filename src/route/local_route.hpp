@@ -6,11 +6,9 @@
 // Wires of different nets may lie on each other: that is for the detailed
 // router. The only exception is a pin that is on no track of the layer it
 // joins: a piece of at most about half a pitch leads to the nearest one. It
-// runs in the direction of its layer if any layer allows that
-// (TrackMap::right_way_layer(): the pin's own, or one with a track through the
-// pin). Only else it runs against it, on TrackMap::jog (the bottom routing
-// layer) or below, never higher, and not where the LEF forbids that
-// (TrackMap::wrong_way_layer()). From there vias go up to the net's wire.
+// runs in the direction of its layer, too (TrackMap::right_way_layer(): the
+// pin's own, or one with a track through the pin). From there vias go up to
+// the net's wire.
 //
 // Pins on higher layers are joined on their own layer: by a wire on it, along
 // the track through the pin, or by a via to a wire of the next layer whose

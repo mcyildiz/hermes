@@ -1230,8 +1230,7 @@ void test_shapes_match_routes() {
       for (std::size_t k = 0; k < std::min(w.size(), sw.size()); ++k) {
         const auto& q = sw[k];
         differ += o + Point{q.x, q.y} != w[k].a || o + Point{q.x1(), q.y1()} != w[k].b || q.layer != w[k].layer || q.length <= 0;
-        // M2 also has the short pieces to pins that are off the tracks; wires on M1 run both ways.
-        wrong_dir += (q.layer > 1 && (sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0)) || (q.layer > 0 && !sh->stack().layers[q.layer].routable);
+        wrong_dir += ((sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0)) || (q.layer > 0 && !sh->stack().layers[q.layer].routable);
         wl[q.layer] += static_cast<double>(q.length);
         ++count[q.layer];
       }
@@ -1260,26 +1259,22 @@ PinSpot spot_of(const Design& d, const TrackMap& t, Id p) {
   return pin_spot(t, pin_location(d, p), d.pin_shapes()->of(d.pin(p).shape));
 }
 
-/// Every wire on a track of its layer, in the layer's direction; else a piece
-/// of at most half a pitch from a pin to a track, below the routing layers or,
-/// for a pin that is reached in no other way, against the direction of the
-/// bottom one. Counts those.
+/// Every wire in its layer's direction and on a track; else a piece of at most
+/// half a pitch from a pin to a track, on the pin's layer. Counts those.
 bool on_tracks(const Design& d, const RouteGraph& g, Id net, const std::vector<WireSegment>& w, std::size_t* short_pieces = nullptr) {
   const TrackMap t(d, g.stack(), g.h_layers(), g.v_layers());
   for (const WireSegment& q : w) {
     const bool h = q.a.y == q.b.y;
     const LayerInfo& l = g.stack().layers[static_cast<std::size_t>(q.layer)];
-    const bool right = (l.dir == LayerDir::Horizontal) == h;
-    // Direct ones below the routing layers run both ways.
-    if ((right || q.layer < t.jog) && t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) continue;
-    if (q.layer > t.jog || (q.layer == t.jog && right)) return false;
+    if ((l.dir == LayerDir::Horizontal) != h) return false;
+    if (t.axis(h, q.layer).on(h ? q.a.y : q.a.x)) continue;
     const auto pins = d.net_pins(net);
     // Two pins may share a track from both sides.
     const Dbu len = q.b.x - q.a.x + q.b.y - q.a.y;
     const auto at_pin = std::count_if(pins.begin(), pins.end(), [&](Id p) {
       const PinSpot s = spot_of(d, t, p);
       const bool on = s.at.x >= q.a.x && s.at.x <= q.b.x && s.at.y >= q.a.y && s.at.y <= q.b.y;
-      return on && (q.layer < t.jog || pin_reach(t, s.at, s.layer) == PinReach::WrongWay);
+      return on && s.layer == q.layer && (q.layer < t.jog || pin_reach(t, s.at, s.layer) == PinReach::OffTrack);
     });
     if (static_cast<double>(len) > static_cast<double>(at_pin) * (l.pitch + 2)) return false;
     if (short_pieces) ++*short_pieces;
@@ -1477,26 +1472,34 @@ void test_short_wires_on_m1() {
   };
   std::vector<WireSegment> w;
   std::vector<ViaShape> v;
-  // In one GCell, and across a border.
-  CHECK(route({{{1000, 500}, 0}, {{3000, 700}, 0}}, "1x", w, v) && v.empty());
-  CHECK(route({{{3000, 500}, 0}, {{5000, 700}, 0}}, "1x", w, v) && v.empty());
+  // On one line, in one GCell and across a border: one wire on M1.
+  CHECK(route({{{1000, 500}, 0}, {{3000, 500}, 0}}, "1x", w, v) && v.empty() && w.size() == 1);
+  CHECK(route({{{3000, 500}, 0}, {{5000, 500}, 0}}, "1x", w, v) && v.empty() && w.size() == 1);
+  // Else the part across is on M2, not on M3: M1 is horizontal.
+  const auto highest = [&] { return std::accumulate(w.begin(), w.end(), 0, [](int l, const WireSegment& q) { return std::max(l, q.layer); }); };
+  for (const auto& [from, to] : {std::pair{Point{1500, 500}, Point{3000, 2900}}, {Point{3000, 500}, Point{5000, 700}}, {Point{3000, 500}, Point{5000, 1900}}}) {
+    route({{from, 0}, {to, 0}}, "1x", w, v);
+    CHECK(highest() == 1 && v.size() == 2);
+  }
+  // Not where M2 would leave the GCell: the graph counts that wire.
+  route({{{3000, 3500}, 0}, {{3000, 5000}, 0}}, "1x", w, v);
+  CHECK(highest() == 1 && v.size() == 2);
   // Too far; the limit as a length, and off.
-  CHECK(!route({{{3000, 500}, 0}, {{7500, 700}, 0}}, "1x", w, v) && v.size() >= 2);
-  CHECK(route({{{3000, 500}, 0}, {{7500, 700}, 0}}, "1.5x", w, v) && v.empty());
-  CHECK(route({{{3000, 500}, 0}, {{11500, 700}, 0}}, "9000dbu", w, v) && v.empty());
-  CHECK(!route({{{3000, 500}, 0}, {{5000, 700}, 0}}, "2000dbu", w, v));
+  CHECK(!route({{{3000, 500}, 0}, {{7500, 500}, 0}}, "1x", w, v) && v.size() >= 2);
+  CHECK(route({{{3000, 500}, 0}, {{7500, 500}, 0}}, "1.5x", w, v) && v.empty());
+  CHECK(route({{{3000, 500}, 0}, {{11500, 500}, 0}}, "9000dbu", w, v) && v.empty());
+  CHECK(!route({{{3000, 500}, 0}, {{5000, 500}, 0}}, "2000dbu", w, v));
   CHECK(!route({{{1000, 500}, 0}, {{1500, 500}, 0}}, "0", w, v));
-  // M1 to M2 has one via, M2 to M2 no wire on M1.
-  CHECK(route({{{3000, 500}, 0}, {{5000, 500}, 1}}, "1x", w, v, true) && v.size() == 1 && v[0].from == 0 && v[0].to == 1);
-  route({{{3000, 500}, 1}, {{5000, 500}, 1}}, "1x", w, v, true);
+  // M1 to M2 has one via, M2 to M2 no wire on M1. Pins on track crossings.
+  CHECK(route({{{3050, 450}, 0}, {{5050, 450}, 1}}, "1x", w, v, true) && v.size() == 1 && v[0].from == 0 && v[0].to == 1);
+  route({{{3050, 450}, 1}, {{5050, 450}, 1}}, "1x", w, v, true);
   CHECK(!w.empty() && std::none_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; }));
   // Two higher pins with one on M1 between them.
-  CHECK(route({{{3000, 500}, 1}, {{3500, 500}, 0}, {{4500, 500}, 2}}, "1x", w, v, true));
-  // The rails between two rows are on M1.
-  CHECK(!route({{{3000, 900}, 0}, {{3000, 1100}, 0}}, "1x", w, v, true));
-  CHECK(route({{{3000, 900}, 0}, {{3000, 1100}, 0}}, "1x", w, v, false));
+  CHECK(route({{{3050, 450}, 1}, {{3550, 450}, 0}, {{4550, 450}, 2}}, "1x", w, v, true));
+  // The rails between two rows are on M1: only the usual way there.
+  CHECK(!route({{{3000, 900}, 0}, {{3500, 1100}, 0}}, "1x", w, v, true));
   // Three pins, one far away: the close two on M1, one route for the third.
-  route({{{3000, 500}, 0}, {{5000, 700}, 0}, {{30000, 700}, 0}}, "1x", w, v);
+  route({{{3000, 500}, 0}, {{5000, 500}, 0}, {{30000, 700}, 0}}, "1x", w, v);
   CHECK(std::any_of(w.begin(), w.end(), [](const WireSegment& q) { return q.layer == 0; }));
 
   // The option's text.
@@ -1518,13 +1521,13 @@ void test_short_wires_on_m1() {
     CHECK(thrown);
   }
 
-  // A whole design: fewer vias and wires in the GCell graph; the check for
-  // dense spots leaves out the nets M1 joins.
+  // A whole design: fewer wires in the GCell graph, and no more vias; the
+  // check for dense spots leaves out the nets M1 joins.
   Design d = make(8000);
   GlobalRouter on(opts()), off(opts_no_m1());
   const GlobalRouteResult a = on.route(d), b = off.route(d);
   CHECK(all_connected(d, on) && all_connected(d, off));
-  CHECK(a.vias < 0.9 * static_cast<double>(b.vias) && a.gcell_wirelength < b.gcell_wirelength && a.wirelength < 1.02 * b.wirelength);
+  CHECK(static_cast<double>(a.vias) < 1.01 * static_cast<double>(b.vias) && a.gcell_wirelength < b.gcell_wirelength && a.wirelength < 1.02 * b.wirelength);
   std::printf("  M1: vias %llu -> %llu, wirelength %.4g -> %.4g, in the graph %.4g -> %.4g\n", (unsigned long long)b.vias, (unsigned long long)a.vias, b.wirelength,
               a.wirelength, b.gcell_wirelength, a.gcell_wirelength);
   CHECK(!off.routes_current(d) || !(GlobalRouter(opts()).routes_current(d)));
@@ -1618,11 +1621,11 @@ void test_routing_layer_range() {
       r.net_shapes(d, n, w, &v);
       if (w.empty() && v.empty()) continue;
       for (const WireSegment& q : w) ++on[static_cast<std::size_t>(q.layer)], bad += q.layer > hi;
-      // Below: no wire on a layer that no pin of the net is on.
+      // Below: no wire on a layer that no pin of the net is on, nor right below.
       for (const WireSegment& q : w)
         if (q.layer < lo) {
           const auto pins = d.net_pins(n);
-          bad += std::none_of(pins.begin(), pins.end(), [&](Id p) { return spot_of(d, tm, p).layer == q.layer; });
+          bad += std::none_of(pins.begin(), pins.end(), [&](Id p) { const int l = spot_of(d, tm, p).layer; return l == q.layer || l + 1 == q.layer; });
         }
       off += !on_tracks(d, g, n, w);
       open += !local_net_ok(d, n, w, v, &tm);
@@ -1632,7 +1635,7 @@ void test_routing_layer_range() {
     std::printf("\n");
     CHECK(bad == 0 && off == 0 && open == 0 && on[static_cast<std::size_t>(lo)] > 0 && (!*top || on[static_cast<std::size_t>(hi)] > 0));
     // Direct connections on every layer with pins below the bottom one.
-    for (int l = 0; l < lo; ++l) CHECK((on[static_cast<std::size_t>(l)] > 0) == (l < 2));
+    for (int l = 0; l < lo; ++l) CHECK((on[static_cast<std::size_t>(l)] > 0) == (l < 3));
     o.top_routing_layer = "M6", o.bottom_routing_layer = "M5";
     GlobalRouter other(r);
     other.set_options(o);
@@ -1776,7 +1779,7 @@ void test_pin_spot() {
   CHECK(is(spot({1010, 1000}, {{-20, -200, 20, 200, 0}}), {1010, 1000}, 0, PinSpot::OneTrack, false));
   // The higher layer wins, also when only the lower one has a crossing...
   CHECK(is(spot({1100, 1000}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1090, 1000}, 2, PinSpot::OneTrack, true));
-  // ...unless a wire against its layer's direction would be needed there...
+  // ...unless a wire beside the tracks would be needed there...
   CHECK(is(spot({1100, 1100}, {{-300, -300, 300, 300, 0}, {-50, -50, 50, 50, 2}}), {1200, 1200}, 0, PinSpot::Crossing, true));
   CHECK(is(spot({1100, 1100}, {{-50, -50, 50, 50, 2}}), {1090, 1090}, 2, PinSpot::Free, true));
   // ...or no wire fits on it.
@@ -1867,23 +1870,25 @@ void test_right_way_pins() {
       o = run(V, only, {{-50, -50, 50, 50, 0}}, {1090, 1090}, other);
       CHECK(o.reach == PinReach::RightWay && against(o, V) == none);
     }
-    // A pin on M2: against the direction there, if that is allowed, or by no rule.
+    // A pin on M2: beside the tracks there, if that is allowed, or by no rule.
     o = run(H, {}, {{-50, -50, 50, 50, 1}}, {1090, 1090}, other);
-    CHECK(o.reach == PinReach::WrongWay && against(o, H)[1] > 0);
+    CHECK(o.reach == PinReach::OffTrack && against(o, H) == none);
     o = run(H, {1}, {{-50, -50, 50, 50, 1}}, {1090, 1090}, other);
-    CHECK(o.reach == PinReach::None);
+    CHECK(o.reach == PinReach::None && against(o, H) == none);
     // Not if it has a lower shape with a way.
     o = run(H, {}, {{-50, -50, 50, 50, 1}, {-50, -50, 50, 50, 0}}, {1090, 1090}, other);
     CHECK(o.spot.layer == 0 && o.reach == PinReach::RightWay && against(o, H) == none);
     // M1 with a rule: only on its tracks.
     o = run(H, {0, 1}, {{-50, -50, 50, 50, 0}}, {1090, 1090}, other);
-    CHECK(o.reach == PinReach::None);
+    CHECK(o.reach == PinReach::None && against(o, H) == none);
   }
-  // Direct connections go both ways, except where the LEF forbids it.
-  Out o = run(H, {}, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1400}, "1x");
-  CHECK(o.v.empty() && against(o, H)[0] > 0);
-  o = run(H, {0}, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1400}, "1x");
-  CHECK(!o.v.empty() && against(o, H) == none);
+  // Direct connections do not either, whatever the LEF allows.
+  Out o;
+  for (const std::initializer_list<int>& only : {std::initializer_list<int>{}, {0}})
+    for (const LayerDir m1 : {H, V}) {
+      o = run(m1, only, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1400}, "1x");
+      CHECK(!o.v.empty() && against(o, m1) == none);
+    }
   o = run(H, {0}, {{-100, -100, 100, 100, 0}}, {1000, 1000}, {2000, 1000}, "1x");
   CHECK(o.v.empty() && o.w.size() == 1 && against(o, H) == none);
 }

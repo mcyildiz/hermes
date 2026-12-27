@@ -783,8 +783,11 @@ Every run ends with a quality report, printed and written to
   By default these are pins on the lowest layer; two pins that are both higher
   are not joined there. The limit is a multiple of the GCell side (`1x`, the
   default) or a length (`1.5um`, `300dbu`); `0` turns it off. The wires lie on
-  that layer's tracks, may run both ways, and take no capacity: a detailed
-  router finds the way for wires this short. In LEF designs both pins must be in
+  that layer's tracks and run in its direction. If the pins are not on one line,
+  the part across is on the next layer up, and only if it stays in one GCell;
+  else the net is routed as usual. A pin may get to a wire of its net on the
+  next layer the same way. Wires below the routing layers take no capacity: a
+  detailed router finds the way for wires this short. In LEF designs both pins must be in
   the same row, because of the power rails between rows. A GCell whose pins all join pins in other GCells
   needs no route. Not used with a contest's `.route` grid.
 * **Pin density**: where more nets must leave a window of 1x1 to 4x4 GCells
@@ -1005,12 +1008,10 @@ them one per pitch, rounded to whole units if the pitch is fractional). Wires of
 different nets may lie on each other: sorting that out is the detailed router's
 job. A pin is joined where a track runs through its shapes if there is such a
 place. Else it gets a short piece, at most about half a pitch, to the nearest
-track, in the direction of its layer: usually on the pin's own one below the
-routing layers. Only if no layer has such a way does the piece run against a
-layer's direction, on the bottom routing layer or below, and never on a layer
-whose LEF forbids that (`LEF58_RIGHTWAYONGRIDONLY`, `LEF58_RECTONLY`). Pins that
-no rule allows to reach are counted in a warning (GRT-0031). Direct pin
-connections keep to the direction only on layers with such a rule. Via stacks may miss the track crossings of layers in between.
+track on its own layer. No wire runs against its layer's direction, whether or
+not the LEF allows it. Where the LEF wants wires on tracks
+(`LEF58_RIGHTWAYONGRIDONLY`, `LEF58_RECTONLY`), such a pin cannot be reached by
+the rules; those are counted in a warning (GRT-0031). Via stacks may miss the track crossings of layers in between.
 Selecting a
 net whose cells moved since the route adds a thin line from each such pin to the
 nearest wire.

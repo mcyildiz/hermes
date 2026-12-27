@@ -695,6 +695,14 @@ void test_congested_reroute_deterministic() {
     CHECK(routes(d, r) == a);
     CHECK(usage_consistent(d, r));
   }
+  // The nets of a congested spot are spread over groups; without that, other routes.
+  GlobalRouterOptions same = opts();
+  same.max_iterations = 8;
+  same.nets_per_spot = 0;
+  GlobalRouter r(same);
+  r.route(d);
+  CHECK(all_connected(d, r) && usage_consistent(d, r));
+  CHECK(routes(d, r) != full);
   par::set_num_threads(0);
 }
 

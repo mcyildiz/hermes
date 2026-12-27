@@ -2340,7 +2340,8 @@ struct SpecNet {
 /// routes are committed one by one in order. A route that would overflow an
 /// edge on which this chunk's earlier commits took tracks was found with
 /// outdated costs: the net keeps its old route for now and leads the next
-/// chunk. The first net of a chunk always commits, so this ends. Chunks do
+/// chunk. The first net of a chunk always commits, so this ends. Chunks have
+/// chunk_nets nets, or as repair->ends says. They do
 /// not depend on the thread count, so neither does the result.
 /// With `repair`, only the connections of a net that overflow are ripped up
 /// (with a margin of -1: its route inside region(k)), and a net that no longer
@@ -2356,6 +2357,7 @@ struct Repair {
   Region fence;                                   // change only edges inside
   std::span<const int> margin;                    // per net: GCells searched around the ripped connections; -1: whole region
   const std::vector<float>* base = nullptr;       // as Scope::base
+  std::span<const std::uint32_t> ends;            // where each chunk ends in the nets (spread_spots()); empty: chunk_nets each
 };
 template <class RegionOf, class Done>
 SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, float pen,
@@ -2390,6 +2392,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   if (s.grown.size() < g.num_edges()) s.grown.assign(g.num_edges(), 0);
   const std::size_t chunk = static_cast<std::size_t>(std::max(1, o.chunk_nets));
   std::vector<SpecNet> work(chunk);
+  std::size_t group = 0;  // in repair->ends
   std::vector<std::pair<std::uint32_t, int>> retry, again;
   std::vector<std::uint32_t> touched, had_edges, had_stacks;
   std::vector<std::uint8_t> had_layers;
@@ -2452,12 +2455,16 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       st.cancelled = true;
       break;
     }
-    std::size_t m = 0;
+    std::size_t m = 0, last = std::min(nets.size(), next + chunk - std::min(chunk, retry.size()));
+    if (repair && !repair->ends.empty()) {
+      last = group < repair->ends.size() ? repair->ends[group++] : nets.size();
+      if (work.size() < retry.size() + last - next) work.resize(retry.size() + last - next);
+    }
     for (; m < retry.size(); ++m) {
       work[m].k = retry[m].first;
       work[m].tries = retry[m].second;
     }
-    for (; m < chunk && next < nets.size(); ++m, ++next) {
+    for (; next < last; ++m, ++next) {
       work[m].k = static_cast<std::uint32_t>(next);
       work[m].tries = 0;
     }
@@ -2634,6 +2641,58 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   return st;
 }
 
+/// Groups the nets to reroute, given in order with the boxes around their
+/// overflowed edges, for run_speculative(). Threads wait for each other at the
+/// end of each group, so large groups are faster; but nets that leave the same
+/// congested spot (tile of side x side GCells) in one group do not see each
+/// other's new routes and must retry. So the nets of each spot are spread
+/// evenly over the groups, and there are as many groups as leave
+/// nets_per_spot nets of a spot in each, on average over the nets, within
+/// chunk_nets to max_chunk_nets nets per group. Depends on the nets only, not
+/// on the thread count. Returns where each group ends in `order`; empty: keep
+/// the nets as they are, in chunks of chunk_nets.
+std::vector<std::uint32_t> spread_spots(const GlobalRouterOptions& o, std::span<const GBox> hot, int side, int tx, int ty,
+                                        std::vector<std::uint32_t>& order) {
+  const std::size_t n = hot.size();
+  if (o.nets_per_spot <= 0.0 || n <= static_cast<std::size_t>(o.chunk_nets)) return {};
+  std::vector<std::uint32_t> count(static_cast<std::size_t>(tx) * static_cast<std::size_t>(ty), 0);
+  const auto tiles = [&](const GBox& b, auto&& f) {
+    for (int y = b.y0 / side; y <= b.y1 / side; ++y)
+      for (int x = b.x0 / side; x <= b.x1 / side; ++x) f(static_cast<std::size_t>(y) * static_cast<std::size_t>(tx) + static_cast<std::size_t>(x));
+  };
+  for (const GBox& b : hot) tiles(b, [&](std::size_t t) { ++count[t]; });
+  // The fullest spot of each net, and how many nets share it.
+  std::vector<std::uint32_t> spot(n), total(count.size(), 0);
+  double shared = 0.0;
+  for (std::size_t k = 0; k < n; ++k) {
+    std::uint32_t most = 0;
+    tiles(hot[k], [&](std::size_t t) {
+      if (count[t] > most) most = count[t], spot[k] = static_cast<std::uint32_t>(t);
+    });
+    shared += most;
+    ++total[spot[k]];
+  }
+  shared /= static_cast<double>(n);
+  const double nets = static_cast<double>(n), fewest = nets / std::max(o.chunk_nets, o.max_chunk_nets);
+  const auto groups = static_cast<std::size_t>(std::ceil(std::clamp(shared / o.nets_per_spot, fewest, nets / o.chunk_nets)));
+  std::vector<std::uint32_t> rank(count.size(), 0), group(n), ends(groups + 1, 0);
+  for (std::size_t k = 0; k < n; ++k) {
+    // Net i of the m in its spot goes to (i + a) / m of the way, with another
+    // 0 < a < 1 for each spot: spots with few nets do not all meet in one group.
+    const std::uint32_t t = spot[k];
+    const double a = 0.001 + 0.998 * static_cast<double>((t * 2654435761u) >> 16) / 65536.0;
+    const double at = (rank[t]++ + a) / total[t];
+    group[k] = static_cast<std::uint32_t>(std::min(groups - 1, static_cast<std::size_t>(at * static_cast<double>(groups))));
+    ++ends[group[k] + 1];
+  }
+  for (std::size_t q = 1; q <= groups; ++q) ends[q] += ends[q - 1];
+  order.resize(n);
+  for (std::size_t k = 0; k < n; ++k) order[ends[group[k]]++] = static_cast<std::uint32_t>(k);
+  ends.pop_back();  // each entry has moved on to where its group ends
+  HLOG_DEBUG_ID(log_rrr, "GRT-0015", "{} nets to reroute, {:.1f} share a congested spot on average: {} groups", n, shared, groups);
+  return ends;
+}
+
 /// Repeats: raise the history of overflowed edges, reroute the nets on them.
 /// A repair (sc.base) ends in its best state, the one with the least overflow
 /// in the window: negotiation goes through worse states on its way, and a
@@ -2706,6 +2765,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       Id net;
       GBox w;
       int margin;
+      GBox hot;  // around its overflowed edges
     };
     if (s.retry_full.size() < nn) s.retry_full.resize(nn, 0);
     // Summed-area table of overflowed edges per 4x4-GCell tile: a net whose
@@ -2767,7 +2827,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
         const bool whole = !o.local_rrr || s.retry_full[n];
         const int margin = (crowded ? o.crowded_rrr_margin : o.rrr_margin) + static_cast<int>(std::min(o.margin_growth * t, 1e6));
         const GBox w = whole ? s.box[n].expanded(o.maze_margin, s.g.nx(), s.g.ny()) : ob.expanded(margin, s.g.nx(), s.g.ny());
-        parts[b].push_back({static_cast<Id>(n), w.intersect(sc.fence.b), whole ? -1 : margin});
+        parts[b].push_back({static_cast<Id>(n), w.intersect(sc.fence.b), whole ? -1 : margin, ob});
       }
     });
     for (std::uint32_t e : marked) s.oflag[e] = 0;
@@ -2775,6 +2835,15 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     std::vector<Cand> cs;
     for (auto& p : parts) cs.insert(cs.end(), p.begin(), p.end());
     std::stable_sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) { return a.w.area() > b.w.area(); });
+    std::vector<GBox> hot(cs.size());
+    for (std::size_t k = 0; k < cs.size(); ++k) hot[k] = cs[k].hot;
+    std::vector<std::uint32_t> order;
+    const std::vector<std::uint32_t> ends = spread_spots(o, hot, kT, tx, ty, order);
+    if (!ends.empty()) {
+      std::vector<Cand> spread(cs.size());
+      for (std::size_t k = 0; k < cs.size(); ++k) spread[k] = cs[order[k]];
+      cs.swap(spread);
+    }
     std::vector<Id> cand(cs.size());
     std::vector<GBox> wins(cs.size());
     std::vector<int> margins(cs.size());
@@ -2783,7 +2852,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       wins[k] = cs[k].w;
       margins[k] = cs[k].margin;
     }
-    const Repair repair{sc.fence, margins, sc.base};
+    const Repair repair{sc.fence, margins, sc.base, ends};
     const SpecStats sp = run_speculative(
         s, d, o, pen, cand, sc.fence.b, &repair, sc.la, sc.measure, ctl,
         [&](std::uint32_t k) { return Region(wins[k], sc.fence.mask, s.g.nx()); },
@@ -3244,33 +3313,55 @@ std::vector<Id> spread_layers(GlobalRouter::State& s, const Design& d, const Glo
       }
     });
     for (std::uint32_t e : marked) s.oflag[e] = 0;
+    // Most of these nets have no better layers: all choose at once. After the
+    // first one that changes, the others choose again, one by one.
+    std::vector<Id> todo;
+    for (const auto& part : nets) todo.insert(todo.end(), part.begin(), part.end());
+    std::vector<std::vector<std::uint8_t>> choice(todo.size());
+    const auto choose = [&](std::size_t i) {
+      thread_local std::vector<int> pins;
+      const Id net = todo[i];
+      const auto n = static_cast<std::size_t>(net);
+      const auto& E = s.edges[n];
+      const auto& now = s.layers[n];
+      choice[i].clear();  // empty: keeps its layers
+      bool bad = false;
+      for (std::size_t k = 0; k < E.size() && !bad; ++k) bad = over(now[k], E[k]);
+      if (!bad) return;
+      pin_nodes(s, d, net, pins);
+      choose_layers(g, scratch(g), o, pins, pin_masks(s, d, net, pins), E, now, false, s.stacks.of(net), choice[i]);
+      // Only for less overflow: a net must not go back and forth between
+      // layers that are equally full, with a scan of all nets each time.
+      std::size_t was = 0, is = 0;
+      for (std::size_t k = 0; k < E.size(); ++k) {
+        was += over(now[k], E[k]);
+        is += static_cast<float>(g.layer_use(choice[i][k], E[k]) + (choice[i][k] != now[k])) > g.layer_cap(choice[i][k], E[k]) + 1e-4f;
+      }
+      if (is >= was) choice[i].clear();
+    };
+    par::parallel_for_each(0, todo.size(), choose);
     std::vector<int> pins;
-    std::vector<std::uint8_t> out;
     std::vector<std::uint32_t> v;
     const std::size_t before = changed.size();
-    for (const auto& part : nets)
-      for (Id net : part) {
-        const auto n = static_cast<std::size_t>(net);
-        const auto& E = s.edges[n];
-        auto& now = s.layers[n];
-        bool bad = false;
-        for (std::size_t k = 0; k < E.size() && !bad; ++k) bad = over(now[k], E[k]);
-        if (!bad) continue;
-        pin_nodes(s, d, net, pins);
-        const auto masks = pin_masks(s, d, net, pins);
-        choose_layers(g, scratch(g), o, pins, masks, E, now, false, s.stacks.of(net), out);
-        if (std::equal(out.begin(), out.end(), now.begin(), now.end())) continue;
-        s.save(net);
-        for (std::size_t k = 0; k < E.size(); ++k) {
-          if (out[k] == now[k]) continue;
-          if (now[k] != kNoLayer) --g.layer_use_vec(now[k])[E[k]];
-          ++g.layer_use_vec(out[k])[E[k]];
-        }
-        now = out;
-        net_stacks(g, scratch(g), pins, masks, E, now, v);
-        set_stacks(s, net, v);
-        changed.push_back(net);
+    for (std::size_t i = 0; i < todo.size(); ++i) {
+      if (changed.size() > before) choose(i);
+      const auto& out = choice[i];
+      if (out.empty()) continue;
+      const Id net = todo[i];
+      const auto& E = s.edges[static_cast<std::size_t>(net)];
+      auto& now = s.layers[static_cast<std::size_t>(net)];
+      s.save(net);
+      for (std::size_t k = 0; k < E.size(); ++k) {
+        if (out[k] == now[k]) continue;
+        if (now[k] != kNoLayer) --g.layer_use_vec(now[k])[E[k]];
+        ++g.layer_use_vec(out[k])[E[k]];
       }
+      now = out;
+      pin_nodes(s, d, net, pins);
+      net_stacks(g, scratch(g), pins, pin_masks(s, d, net, pins), E, now, v);
+      set_stacks(s, net, v);
+      changed.push_back(net);
+    }
     if (changed.size() == before) break;
   }
   std::sort(changed.begin(), changed.end());
@@ -4273,7 +4364,9 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
   o.priv("penalty_growth", &R::penalty_growth, "Penalty factor per iteration", above(0));
   o.priv("max_penalty", &R::max_penalty, "Largest penalty", at_least(0));
   o.priv("incremental_penalty", &R::incremental_penalty, "Penalty for incremental routes; 0 = that of the last full route", at_least(0));
-  o.priv("chunk_nets", &R::chunk_nets, "Nets rerouted at once; changes the result and the run time", at_least(1));
+  o.priv("chunk_nets", &R::chunk_nets, "Nets rerouted at once where many share a congested spot; changes the result and the run time", at_least(1));
+  o.priv("max_chunk_nets", &R::max_chunk_nets, "Most nets rerouted at once where few of them share a congested spot", at_least(1));
+  o.priv("nets_per_spot", &R::nets_per_spot, "Nets from one congested spot rerouted at once, on average; 0 = always chunk_nets nets", at_least(0));
   o.priv("max_retries", &R::max_retries, "Conflicts after which a net's route is taken anyway", at_least(0));
   o.priv("bend_cost", &R::bend_cost, "Pattern routing cost per bend", at_least(0));
   o.priv("big_net_pins", &R::big_net_pins, "Nets with more pins search from one pin only", at_least(0));

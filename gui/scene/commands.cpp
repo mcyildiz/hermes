@@ -359,12 +359,12 @@ CommandRegistry::CommandRegistry() {
        }});
   add({"flow", "[key=value ...]",
        "Run the whole flow as one background job: place, global route, timing, QoR. Options: density iters "
-       "overflow density_regions padding route dr dp legalize refine keep_placed timing routability pin_density screen seed grid clock qor, "
+       "overflow density_regions padding route dr dp dp_congestion legalize refine keep_placed timing routability pin_density screen seed grid clock qor, "
        "or full names (see 'options')",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp", "spots",
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp", "dp_congestion", "spots",
                                 "legalize", "refine", "keep_placed", "timing", "routability", "pin_density", "screen", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "routing_blockages", "stacked_via_tracks"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
@@ -405,14 +405,14 @@ CommandRegistry::CommandRegistry() {
        std::string("Mixed-size placement: global placement with timing and routability feedback (the global router "
                    "is the congestion oracle), then legalization to the nearest legal locations. padding = free sites kept "
                    "between cells (default 1); density_regions=x0,y0,x1,y1,limit[,...] (microns) keeps parts of the die "
-                   "emptier; dp=1 shortens wires after legalization; route=1 also global-routes the result. Options: ") +
-           "density density_regions padding iters overflow legalize refine dp keep_placed timing routability pin_density screen seed clock "
+                   "emptier; dp=1 shortens wires after legalization, with dp_congestion=1 also looking at routing congestion; route=1 also global-routes the result. Options: ") +
+           "density density_regions padding iters overflow legalize refine dp dp_congestion keep_placed timing routability pin_density screen seed clock "
            "route, or full names (see 'options'). region=x0,y0,x1,y1 (microns; or 'region set'): only the std cells wholly "
            "inside move, from where they are; the rest stays, also macros and cells across the border",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp", "spots",
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp", "dp_congestion", "spots",
                                 "keep_placed", "timing", "routability", "pin_density", "screen", "seed", "clock"},
                          {"pl", "gr", "db.model", "sta"}, {"route", "region"}, st, &why))
            return fail(why);
@@ -479,14 +479,14 @@ CommandRegistry::CommandRegistry() {
          return ok("global placement started in the background" + keep_options(c, st));
        }});
 
-  add({"legalize", "[macros=0|1] [cells=0|1] [padding=SITES] [wirelength=0|1] [region=x0,y0,x1,y1]",
+  add({"legalize", "[macros=0|1] [cells=0|1] [padding=SITES] [wirelength=0|1] [dp_congestion=0|1] [region=x0,y0,x1,y1]",
        "Legalize the current placement: macros (then fixed), then std cells to the nearest legal locations, "
-       "with padding free sites between them (default 1). Detailed placement then shortens the wires (wirelength=0: not). With "
+       "with padding free sites between them (default 1). Detailed placement then shortens the wires (wirelength=0: not; dp_congestion=0: without looking at routing congestion). With "
        "region (microns; or 'region set') only std cells wholly inside it move, and the HPWL shown is that of their nets. Keeps global routes; the next global_route is incremental",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"macros", "cells", "padding", "wirelength"}, {}, {"region"}, st, &why)) return fail(why);
+         if (!parse_step(c, a, {"macros", "cells", "padding", "wirelength", "dp_congestion"}, {}, {"region"}, st, &why)) return fail(why);
          LegalizeStepOptions o = legalize_options(st.cfg);
          std::optional<Rect> region;
          if (!step_region(c.session, st, region, &why)) return fail(why);

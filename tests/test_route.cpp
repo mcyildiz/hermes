@@ -868,6 +868,28 @@ void test_fix_dense_spots() {
   }
 }
 
+// The quick look for detailed placement: the pattern stage's usage, and the
+// router's own routes stay.
+void test_pattern_demand() {
+  const Design d = make(4000, 900);
+  GlobalRouter r(opts());
+  const RouteDemand own = r.pattern_demand(d), wide = r.pattern_demand(d, 12.0);
+  CHECK(!r.routed());
+  r.run_stage(d, RouteStage::Pattern);
+  const RouteGraph& g = *r.graph();
+  CHECK(own.grid.nx() == g.nx() && own.grid.ny() == g.ny() && own.h_use.size() == g.num_nodes());
+  for (int y = 0; y < g.ny(); ++y)
+    for (int x = 0; x + 1 < g.nx(); ++x) {
+      const std::uint32_t e = g.h_edge(x, y);
+      const auto k = static_cast<std::size_t>(g.node(x, y));
+      CHECK(own.h_cap[k] - own.h_use[k] <= g.cap(e) - static_cast<float>(g.use(e)) + 1e-3f);
+    }
+  CHECK(wide.grid.nx() < g.nx());
+  const double before = r.stats().wirelength;
+  r.pattern_demand(d, 12.0);
+  CHECK(r.routed() && r.stats().wirelength == before);
+}
+
 // Without routes, nets that climb take tracks of the layers they pass, and
 // their vias need room.
 void test_dense_spots_vias() {
@@ -981,6 +1003,7 @@ void test_density_screen() {
     po.keep_placed = false;
     po.pin_density = false;
     po.fix_dense_spots = false;
+    po.detailed_placement = false;  // This is about global placement.
     po.screen = on;
     MixedSizePlacer placer(po);
     res = placer.run(d, nullptr, &r);
@@ -2581,6 +2604,7 @@ int main(int argc, char** argv) {
       {"dense_spots_vias", test_dense_spots_vias},
       {"dense_spots_near", test_dense_spots_near},
       {"fix_dense_spots", test_fix_dense_spots},
+      {"pattern_demand", test_pattern_demand},
       {"pin_density_feedback", test_pin_density_feedback},
       {"density_screen", test_density_screen},
       {"density_screen_open_areas", test_density_screen_open_areas},

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "cell_gaps.hpp"
+#include "congestion_cost.hpp"
 #include "hermes/db/geometry.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/legalizer.hpp"
@@ -55,9 +56,6 @@ struct CellNet {
   double weight = 1.0;
   Interval x, y;    ///< Of the other pins.
   Interval ox, oy;  ///< Of the cell's pins on it.
-  double length(Point at) const {
-    return weight * static_cast<double>(extent(x, at.x + ox.lo, at.x + ox.hi) + extent(y, at.y + oy.lo, at.y + oy.hi));
-  }
 };
 
 /// Where a cell is in the rows.
@@ -127,7 +125,10 @@ class DetailedPlacer {
   void run(DetailedPlacementResult& r, double wires) {
     for (int p = 0; p < o_.passes; ++p) {
       gain_ = 0.0;
+      if (o_.congestion && p == 0) crowd_ = CongestionCost(o_.congestion(d_), o_.congestion_weight, o_.congestion_start);
+      full_ = crowd_.any();
       relocate(r);
+      full_ = false;  // The rest only moves cells within a few sites.
       reorder(r);
       shift(r);
       ++r.passes;
@@ -432,10 +433,48 @@ class DetailedPlacer {
     return std::clamp(x, lo, hi);
   }
 
-  static double length(const std::vector<CellNet>& nets, Point at) {
+  /// What a net with this pin box costs: its length, more where GCells are full.
+  double cost(const Interval& x, const Interval& y) const {
+    const double w = static_cast<double>(x.hi - x.lo + y.hi - y.lo);
+    return full_ ? w + crowd_.surcharge(x.lo, x.hi, y.lo, y.hi) : w;
+  }
+  double length(const CellNet& n, Point at) const {
+    Interval x = n.x, y = n.y;
+    x.add(at.x + n.ox.lo, at.x + n.ox.hi);
+    y.add(at.y + n.oy.lo, at.y + n.oy.hi);
+    return n.weight * cost(x, y);
+  }
+  double length(const std::vector<CellNet>& nets, Point at) const {
     double w = 0.0;
-    for (const CellNet& n : nets) w += n.length(at);
+    for (const CellNet& n : nets) w += length(n, at);
     return w;
+  }
+  /// Before (-1) and after (+1) cells move: the wires of their nets in the
+  /// demand map.
+  void count_wires(std::initializer_list<Id> one, const std::vector<Id>& more, double sign) {
+    if (!full_) return;
+    nets_.clear();
+    const auto nets = [&](Id c) {
+      for (Id p : d_.cell_pins(c))
+        if (const Id n = pins_[idx(p)].net; n != kInvalidId) nets_.push_back(n);
+    };
+    for (Id c : one)
+      if (c != kInvalidId) nets(c);
+    for (Id c : more) nets(c);
+    std::sort(nets_.begin(), nets_.end());
+    nets_.erase(std::unique(nets_.begin(), nets_.end()), nets_.end());
+    for (Id n : nets_) {
+      const auto net = d_.net_pins(n);
+      if (net.size() < 2 || net.size() > kMaxNetPins) continue;
+      Interval x, y;
+      for (Id q : net) {
+        const Pin& o = pins_[idx(q)];
+        const Point at = o.cell == kInvalidId ? o.offset : cell(o.cell).loc + o.offset;
+        x.add(at.x, at.x);
+        y.add(at.y, at.y);
+      }
+      crowd_.add(crowd_.box(x.lo, x.hi, y.lo, y.hi), sign);
+    }
   }
 
   /// Gain of `a` (nets `na`) going to `pa` while `b` goes to `pb`. `half` is
@@ -447,11 +486,11 @@ class DetailedPlacer {
     for (const CellNet& n : nb) {
       const auto it = std::find_if(na.begin(), na.end(), [&](const CellNet& m) { return m.net == n.net; });
       if (it == na.end()) {
-        gain += n.length(b0) - n.length(pb);
+        gain += length(n, b0) - length(n, pb);
         continue;
       }
       // Both are on it: take out what `a` alone would gain, count the whole net.
-      gain -= it->length(a0) - it->length(pa);
+      gain -= length(*it, a0) - length(*it, pa);
       Interval x0, y0, x1, y1;
       for (Id q : d_.net_pins(n.net)) {
         const Pin& o = pins_[idx(q)];
@@ -462,7 +501,7 @@ class DetailedPlacer {
         x1.add(is.x, is.x);
         y1.add(is.y, is.y);
       }
-      gain += n.weight * static_cast<double>((x0.hi - x0.lo + y0.hi - y0.lo) - (x1.hi - x1.lo + y1.hi - y1.lo));
+      gain += n.weight * (cost(x0, y0) - cost(x1, y1));
     }
     return gain;
   }
@@ -529,9 +568,42 @@ class DetailedPlacer {
     const Point p = cell(c).loc;
     const auto mx = best_x(t.a, t.ends);
     const auto my = best_y(t.a, t.ends);
-    if (p.x >= mx.first && p.x <= mx.second && p.y >= my.first && p.y <= my.second) return best;
+    const bool there = p.x >= mx.first && p.x <= mx.second && p.y >= my.first && p.y <= my.second;
+    if (there && !full_) return best;
     const Point want{std::clamp(p.x, mx.first, mx.second), std::clamp(p.y, my.first, my.second)};
     const double now = length(t.a, p);
+    if (!there) near(c, want, mx, now, t, best);
+    if (Point out; full_ && detour(t.a, want, out)) near(c, out, {out.x, out.x}, now, t, best);
+    return best;
+  }
+
+  /// A place up to two GCells from `at` where the nets cost less, if any.
+  bool detour(const std::vector<CellNet>& nets, Point at, Point& out) const {
+    double plain = 0.0;
+    for (const CellNet& n : nets) {
+      Interval x = n.x, y = n.y;
+      x.add(at.x + n.ox.lo, at.x + n.ox.hi);
+      y.add(at.y + n.oy.lo, at.y + n.oy.hi);
+      plain += n.weight * static_cast<double>(x.hi - x.lo + y.hi - y.lo);
+    }
+    const double here = length(nets, at);
+    if (here <= plain) return false;
+    double least = here;
+    const Dbu w = crowd_.width(), h = crowd_.height();
+    for (int dy = -2; dy <= 2; ++dy)
+      for (int dx = -2; dx <= 2; ++dx) {
+        const Point q{at.x + dx * w, at.y + dy * h};
+        if ((dx == 0 && dy == 0) || !bounds_.contains(q)) continue;
+        if (const double l = length(nets, q); l < least) {
+          least = l;
+          out = q;
+        }
+      }
+    return least < here;
+  }
+
+  /// Best move of `c` to a place near `want`, if better than `best`.
+  void near(Id c, Point want, std::pair<Dbu, Dbu> mx, double now, Scratch& t, Move& best) {
     const Slot from = find(c);
     // The rows nearest to the wanted y, and in each the entries nearest to the wanted x.
     constexpr int kRows = 5, kEntries = 6;
@@ -572,7 +644,6 @@ class DetailedPlacer {
         if (m.gain > best.gain) best = m;
       }
     }
-    return best;
   }
 
   /// Puts `c` between entries k - 1 and k of `s`, near `want`; up to kPush
@@ -646,7 +717,7 @@ class DetailedPlacer {
           x1.add(is.x, is.x);
           y1.add(is.y, is.y);
         }
-        gain += weight(n) * static_cast<double>((x0.hi - x0.lo + y0.hi - y0.lo) - (x1.hi - x1.lo + y1.hi - y1.lo));
+        gain += weight(n) * (cost(x0, y0) - cost(x1, y1));
       }
     return gain;
   }
@@ -660,10 +731,11 @@ class DetailedPlacer {
     if (m.other != kInvalidId) {
       const Slot b = find(m.other);
       Move n;
-      if (!swap_places(a, b, best_x(t.a, t.ends), n)) return false;
+      if (!swap_places(a, b, full_ ? std::pair{m.at.x, m.at.x} : best_x(t.a, t.ends), n)) return false;
       const double gain = swap_gain(t.a, m.cell, n.at, now - length(t.a, n.at), m.other, n.other_at, t.b);
       if (gain <= 0.0) return false;
       const Point q = cell(m.other).loc;
+      count_wires({m.cell, m.other}, {}, -1);
       put(m.cell, n.at);
       put(m.other, n.other_at);
       std::swap(a.seg->cells[a.k], b.seg->cells[b.k]);
@@ -671,8 +743,10 @@ class DetailedPlacer {
         std::swap(a.seg->cells[a.k], b.seg->cells[b.k]);
         put(m.cell, p);
         put(m.other, q);
+        count_wires({m.cell, m.other}, {}, +1);
         return false;
       }
+      count_wires({m.cell, m.other}, {}, +1);
       gain_ += gain;
       ++r.swaps;
       return true;
@@ -691,6 +765,7 @@ class DetailedPlacer {
     }
     const double gain = gain_of(t);
     if (gain <= 0.0) return false;
+    count_wires({}, t.moved, -1);
     a.seg->cells.erase(a.seg->cells.begin() + static_cast<std::ptrdiff_t>(a.k));
     const std::size_t to = &s == a.seg && k > a.k ? k - 1 : k;
     s.cells.insert(s.cells.begin() + static_cast<std::ptrdiff_t>(to), m.cell);
@@ -703,8 +778,10 @@ class DetailedPlacer {
       for (std::size_t i = 0; i < t.moved.size(); ++i) put(t.moved[i], t.to[i]);
       s.cells.erase(s.cells.begin() + static_cast<std::ptrdiff_t>(to));
       a.seg->cells.insert(a.seg->cells.begin() + static_cast<std::ptrdiff_t>(a.k), m.cell);
+      count_wires({}, t.moved, +1);
       return false;
     }
+    count_wires({}, t.moved, +1);
     gain_ += gain;
     ++r.moves;
     return true;
@@ -811,6 +888,7 @@ class DetailedPlacer {
       });
       for (const T& f : found)
         if (f.gain > 0.0) do_one(f);
+      if (full_) crowd_.refresh();
     }
   }
 
@@ -990,6 +1068,9 @@ class DetailedPlacer {
   std::vector<Id> loose_;          ///< Cells to insert; ascending.
   int nx_ = 1, ny_ = 1;
   std::vector<double> used_, most_;  ///< Cell area per bin, and its limit.
+  CongestionCost crowd_;
+  bool full_ = false;  ///< Some GCells are nearly full: crowd_ counts.
+  std::vector<Id> nets_;
   std::vector<Move> moves_;
   std::vector<Order> orders_;
   Scratch scratch_;

@@ -128,6 +128,8 @@ class Session {
 
   // --- Jobs (UI thread) --------------------------------------------------------
   bool busy() const;
+  /// A job was started and poll() has not taken its result yet; it may have ended already.
+  bool job_pending() const { return job_.valid(); }
   const JobHandle& job() const { return job_; }
   std::string job_kind() const { return job_kind_; }
   JobProgress job_progress() const;
@@ -185,7 +187,7 @@ class Session {
  private:
   struct Loaded;
   void install(std::unique_ptr<Loaded> l);
-  bool check_free(std::string* why) const;
+  bool check_free(std::string* why);
 
   Config config_;
   std::unique_ptr<Design> design_;

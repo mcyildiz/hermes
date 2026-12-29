@@ -1124,7 +1124,7 @@ void ScriptRunner::step(CommandContext& ctx, const CommandRegistry& reg, const E
     }
     for (auto it = r.insert_lines.rbegin(); it != r.insert_lines.rend(); ++it) lines_.push_front(*it);
     if (r.wait_until) wait_ = std::move(r.wait_until);
-    if (!was_busy && ctx.session.busy()) {  // The command started a job: watch how it ends.
+    if (!was_busy && ctx.session.job_pending()) {  // The command started a job (which may have ended already): watch how it ends.
       watch_job_ = true;
       job_serial_ = serial;
     }

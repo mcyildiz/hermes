@@ -60,12 +60,17 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.user("legalize_macros", &PlacementOptions::legalize_macros, "legalize: move macros to legal places").shorts({"macros"});
   o.user("legalize_cells", &PlacementOptions::legalize_cells, "legalize: move std cells to legal places").shorts({"cells"});
   o.user("detailed_placement", &P::detailed_placement, "Shorten wires after legalization by swapping, moving and reordering cells (place, flow and legalize)").shorts({"dp", "wirelength"});
+  o.user("fix_dense_spots", &P::fix_dense_spots, "After legalization, take cells out of places that more nets must leave than there are tracks").shorts({"spots"});
   o.debug("log_interval", &P::log_interval, "Iterations between progress messages (log channel place.gp)", at_least(0));
   o.debug("bins_x", &P::bins_x, "Density bins across; 0 = automatic", at_least(0));
   o.debug("bins_y", &P::bins_y, "Density bins up; 0 = automatic", at_least(0));
   o.debug("refine_iterations", &P::refine_iterations, "Most iterations of the pass after macro legalization; 0 = off", at_least(0)).shorts({"refine"});
   o.debug("detailed_passes", &P::detailed_passes, "Most rounds of detailed placement", at_least(0));
   o.debug("detailed_max_growth", &P::detailed_max_growth, "Most cell area detailed placement may add to a small area, as a share of it", at_least(0));
+  o.debug("dense_spot_rounds", &P::dense_spot_rounds, "Most rounds of fix_dense_spots", at_least(0));
+  o.debug("incremental_margin_rows", &P::incremental_margin_rows, "incremental_place: how far from a changed cell others may move, in rows; more where there is no room", at_least(1));
+  o.priv("dense_spot_usable", &P::dense_spot_usable, "Share of the tracks fix_dense_spots counts on", above(0));
+  o.priv("incremental_insert_share", &P::incremental_insert_share, "incremental_place: with more changed cell area than this share, all cells around are legalized together", at_least(0));
   o.priv("detailed_min_gain", &P::detailed_min_gain, "Detailed placement ends after a round that shortens the wires by less than this share", at_least(0));
   o.priv("initial_density_penalty", &P::initial_density_penalty, "First density penalty, relative to the wirelength gradient", above(0));
   o.priv("max_backtracks", &P::max_backtracks, "Step size tries per Nesterov step", at_least(0));

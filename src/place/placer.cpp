@@ -16,6 +16,7 @@
 #include "hermes/place/analytic.hpp"
 #include "hermes/place/region_placer.hpp"
 #include "hermes/place/detailed_placement.hpp"
+#include "hermes/place/incremental_placer.hpp"
 #include "hermes/track/run_tracker.hpp"
 #include "density_screen.hpp"
 #include "row_area.hpp"
@@ -1025,6 +1026,26 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     detailed_place(design);
     design.flush();
   }
+  const bool fix = opts_.legalize && opts_.fix_dense_spots;
+  if (router && (pin_density || screen || fix)) {
+    clock.stage("pin density check");
+    res.dense = find_dense_spots(design, *router);
+    if (fix && !res.dense.spots.empty() && !(ctl && ctl->cancelled())) {
+      report(0.98, "dense spots");
+      clock.stage("dense spots");
+      DenseSpotFixOptions fo;
+      fo.placer = opts_;
+      fo.rounds = opts_.dense_spot_rounds;
+      fo.usable = opts_.dense_spot_usable;
+      fo.max_size = opts_.pin_density_window + opts_.pin_density_window / 4;
+      DenseSpotFixResult f = hermes::fix_dense_spots(design, *router, fo, &res.dense, ctl);
+      HLOG_INFO(log_rd, "dense spots: {} cells moved out of {} areas with too few tracks, overflow of at least {:.0f} -> {:.0f}", f.moved, f.spots,
+                f.overflow_before, f.overflow_after);
+      res.dense = std::move(f.left);
+      res.dense_cells_moved = f.moved;
+    }
+    report_dense_spots(res);
+  }
 
   clock.stage("final evaluation");
   res.hpwl = total_hpwl(design);
@@ -1039,10 +1060,6 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     router->estimate_congestion(design, *map);
     res.overflow = map->total_overflow();
     res.max_utilization = map->max_utilization();
-    if (pin_density || screen) {
-      clock.stage("pin density check");
-      report_dense_spots(design, *router, res);
-    }
   }
   res.stages = clock.finish();
   return res;
@@ -1163,12 +1180,15 @@ bool MixedSizePlacer::update_pin_density(const Design& design, const GlobalRoute
   return changed;
 }
 
-void MixedSizePlacer::report_dense_spots(const Design& design, const GlobalRouter& router, PlacementResult& res) const {
+DenseSpots MixedSizePlacer::find_dense_spots(const Design& design, const GlobalRouter& router) const {
   const int most = opts_.pin_density_window;
   // The coarse windows rarely fit an area exactly: some with a few nets less than tracks lead to one with more.
   const DenseSpots near = router.dense_spots(design, {.max_size = most, .coarse = true, .usable = 0.85});
-  if (near.spots.empty()) return;
-  res.dense = router.dense_spots(design, {.max_size = most + most / 4, .near = near.spots});
+  if (near.spots.empty()) return {};
+  return router.dense_spots(design, {.max_size = most + most / 4, .near = near.spots});
+}
+
+void MixedSizePlacer::report_dense_spots(const PlacementResult& res) const {
   if (res.dense.spots.empty()) return;
   // The windows overlap: list the worst of each place.
   constexpr std::size_t kListed = 5;

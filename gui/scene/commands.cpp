@@ -364,7 +364,7 @@ CommandRegistry::CommandRegistry() {
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp",
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp", "spots",
                                 "legalize", "refine", "keep_placed", "timing", "routability", "pin_density", "screen", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "stacked_via_tracks"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
@@ -412,7 +412,7 @@ CommandRegistry::CommandRegistry() {
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp",
+         if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "legalize", "refine", "dp", "spots",
                                 "keep_placed", "timing", "routability", "pin_density", "screen", "seed", "clock"},
                          {"pl", "gr", "db.model", "sta"}, {"route", "region"}, st, &why))
            return fail(why);
@@ -502,6 +502,71 @@ CommandRegistry::CommandRegistry() {
                  true, &why))
            return fail(why);
          return ok("legalization started in the background" + in_region(region, s));
+       }});
+
+  add({"incremental_place", "[cells=NAME[,NAME...]] [wirelength=0|1] [region=x0,y0,x1,y1]",
+       "Legal places for the listed cells and for every std cell that is not legal now (moved, resized, new, or under a macro), near where they are. "
+       "Only cells near them move, too (wirelength=0: only as far as needed); with region (microns; or 'region set') nothing outside it. Keeps global "
+       "routes; the next global_route is incremental",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         StepArgs st;
+         std::string why;
+         if (!parse_step(c, a, {"wirelength", "padding"}, {}, {"region", "cells"}, st, &why)) return fail(why);
+         const double s = dbu_per_um(c.session);
+         IncrementalPlaceOptions o = incremental_place_options(st.cfg, s);
+         std::optional<Rect> region;
+         if (!step_region(c.session, st, region, &why)) return fail(why);
+         if (region) o.fence = *region;
+         std::vector<Id> cells;
+         if (st.has("cells")) {
+           auto snap = c.session.snapshot();
+           if (!snap) return fail("no design loaded");
+           std::stringstream ss(st.own["cells"]);
+           for (std::string n; std::getline(ss, n, ',');) {
+             cells.push_back(snap->find_cell(n));
+             if (cells.back() == kInvalidId) return fail("no cell named '" + n + "'");
+           }
+         }
+         if (!c.session.start_task(
+                 "incremental placement",
+                 [o, s, cells](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   ctl.begin_stage("incremental placement", 0.0, 1.0);
+                   const IncrementalPlaceResult r = incremental_place_design(d, eng, cells, o, &ctl).place;
+                   out.summary = std::format("incremental placement: {} changed cells in {} places, {} cells moved, HPWL of the nets there {} -> {}", r.changed,
+                                             r.windows, r.moved, um_text(r.hpwl_before, s), um_text(r.hpwl_after, s));
+                   if (r.failed > 0) out.summary += std::format(", {} WITHOUT a legal place", r.failed);
+                   if (r.outside > 0) out.summary += std::format(", {} outside the region left as they are", r.outside);
+                   out.summary += std::format(", {:.4f} s", r.seconds);
+                 },
+                 true, &why))
+           return fail(why);
+         return ok("incremental placement started in the background" + in_region(region, s));
+       }});
+
+  add({"fix_dense_spots", "[region=x0,y0,x1,y1]",
+       "Take cells out of places that more nets must leave than there are tracks, such as pockets between macros. place and flow do this after "
+       "legalization (spots=0: not). With region (microns; or 'region set') only places wholly inside it, and nothing outside it moves",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         StepArgs st;
+         std::string why;
+         if (!parse_step(c, a, {"padding"}, {}, {"region"}, st, &why)) return fail(why);
+         const double s = dbu_per_um(c.session);
+         DenseSpotFixOptions o = dense_spot_options(st.cfg, s);
+         std::optional<Rect> region;
+         if (!step_region(c.session, st, region, &why)) return fail(why);
+         if (region) o.fence = *region;
+         if (!c.session.start_task(
+                 "dense spots",
+                 [o, s](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   ctl.begin_stage("dense spots", 0.0, 1.0);
+                   const DenseSpotStepResult r = fix_dense_spots_design(d, eng, o, &ctl);
+                   out.summary = std::format("dense spots: {} cells moved out of {} places in {} rounds, overflow of at least {:.0f} -> {:.0f}, HPWL {} -> {} ({:+.3f}%), {:.3f} s",
+                                             r.fix.moved, r.fix.spots, r.fix.rounds, r.fix.overflow_before, r.fix.overflow_after, um_text(r.hpwl_before, s),
+                                             um_text(r.hpwl_after, s), 100.0 * (r.hpwl_after / std::max(1.0, r.hpwl_before) - 1.0), r.seconds);
+                 },
+                 true, &why))
+           return fail(why);
+         return ok("fixing dense spots in the background" + in_region(region, s));
        }});
 
   add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R gcell_tracks=N:LAYER local_net_tracks=0|1 rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K stacked_via_tracks=0|1 direct_pin_connection_length=1x|1.5um|300dbu|0 bottom_routing_layer=M2 top_routing_layer=M9]",

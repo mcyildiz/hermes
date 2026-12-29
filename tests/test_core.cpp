@@ -966,6 +966,98 @@ void test_detailed_placement() {
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) CHECK((i >= 100 && i < 200) || few.cell(i).loc == before[i]);
 }
 
+// Changed cells get legal places near where they are; what is far away, or
+// outside the fence, stays.
+void test_incremental_placement() {
+  Design d = random_design(600, 20, 100, 6000, 8, 3);
+  std::vector<Row> rows;
+  for (int k = 0; k < 60; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, 600, Orient::N, kInvalidId});
+  d.set_rows(std::move(rows));
+  std::mt19937 rng(8);
+  std::uniform_int_distribution<Dbu> at(0, 5900), by(-300, 300);
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (!d.cell(i).fixed) {
+      d.move_cell(i, {at(rng), at(rng)});
+      d.set_placed(i, true);
+    }
+  CHECK(legalize_cells(d).failed == 0);
+  detailed_placement(d);
+  d.flush();
+  CHECK(illegal_cells(d).empty());
+  std::vector<Id> cells;
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (d.cell(i).movable() && !d.cell(i).is_macro) cells.push_back(i);
+  const auto disturb = [&](Design& e, std::size_t n, bool unplace) {
+    std::mt19937 r(5);
+    for (std::size_t k = 0; k < n; ++k) {
+      const Id i = cells[k * cells.size() / n];
+      const Point p = e.cell(i).loc;
+      if (unplace) e.set_placed(i, false);
+      else e.move_cell(i, {std::clamp<Dbu>(p.x + by(r), 0, 5900), std::clamp<Dbu>(p.y + by(r), 0, 5900)});
+    }
+  };
+  // One cell onto another.
+  {
+    Design e = d;
+    e.set_tracking(true);
+    IncrementalPlacer ip;
+    ip.attach(e);
+    CHECK(ip.update(e, {}).changed == 0);
+    const Id a = cells[10], b = cells[400];
+    e.move_cell(a, e.cell(b).loc);
+    const auto before = locations(e);
+    // The one that was moved goes elsewhere, whatever its id.
+    const IncrementalPlaceResult r = ip.update(e, {});
+    CHECK(r.changed == 1 && r.windows == 1 && r.failed == 0 && r.moved > 0);
+    CHECK(legal(e, 100));
+    for (Id i = 0; i < static_cast<Id>(e.num_cells()); ++i)
+      if (e.cell(i).loc != before[i]) CHECK(std::abs(e.cell(i).loc.x - e.cell(b).loc.x) + std::abs(e.cell(i).loc.y - e.cell(b).loc.y) < 2500);
+    CHECK(ip.update(e, {}).changed == 0);
+  }
+  for (const bool unplace : {false, true})
+    for (const std::size_t n : {std::size_t{20}, cells.size() / 10, cells.size() / 2}) {
+      Design e = d;
+      disturb(e, n, unplace);
+      Design one = e;
+      CHECK(!illegal_cells(e).empty());
+      const IncrementalPlaceResult r = IncrementalPlacer().update(e, {});
+      CHECK(r.changed > 0 && r.failed == 0);
+      CHECK(legal(e, 100) && illegal_cells(e).empty());
+      CHECK(total_hpwl(e) < 1.1 * total_hpwl(d));
+      par::ThreadLimit limit(1);
+      IncrementalPlacer().update(one, {});
+      CHECK(locations(one) == locations(e));
+    }
+  // Only in the fence.
+  {
+    Design e = d;
+    disturb(e, 100, false);
+    const auto before = locations(e);
+    IncrementalPlaceOptions o;
+    o.fence = {1500, 1500, 4500, 4500};
+    const std::size_t bad = illegal_cells(e).size();
+    const IncrementalPlaceResult r = IncrementalPlacer().update(e, o);
+    CHECK(r.outside > 0 && r.changed > 0 && r.outside + r.changed == bad && r.failed == 0);
+    const auto within = [&](const Rect& b) { return b.xlo >= 1500 && b.ylo >= 1500 && b.xhi <= 4500 && b.yhi <= 4500; };
+    for (Id i = 0; i < static_cast<Id>(e.num_cells()); ++i)
+      if (e.cell(i).loc != before[i]) CHECK(within(e.cell(i).bbox()));
+    for (Id i : illegal_cells(e)) CHECK(!within(e.cell(i).bbox()));
+  }
+  // The cells under something fixed make room.
+  {
+    Design e = d;
+    Id block = kInvalidId;
+    for (Id i : cells)
+      if (e.cell(i).loc.x > 2000 && e.cell(i).loc.y > 2000 && e.cell(i).loc.x < 4000 && e.cell(i).loc.y < 4000) block = i;
+    e.resize_cell(block, 600, 500);
+    e.set_fixed(block, true);
+    const Id list[] = {block};
+    const Point p = e.cell(block).loc;
+    const IncrementalPlaceResult r = IncrementalPlacer().place(e, list, {});
+    CHECK(r.changed > 0 && r.failed == 0 && e.cell(block).loc == p && legal(e, 100));
+  }
+}
+
 // A density region keeps its part of the die emptier; without one nothing
 // changes.
 void test_gp_density_region() {
@@ -1554,6 +1646,7 @@ int main() {
       {"legalize_padding_no_room", test_legalize_padding_no_room},
       {"legalize_cell_edges", test_legalize_cell_edges},
       {"detailed_placement", test_detailed_placement},
+      {"incremental_placement", test_incremental_placement},
       {"gp_density_region", test_gp_density_region},
       {"gp_soft_blockages", test_gp_soft_blockages},
       {"hard_blockages", test_hard_blockages},

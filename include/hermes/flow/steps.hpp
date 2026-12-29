@@ -28,6 +28,7 @@
 #include "hermes/place/placer.hpp"
 #include "hermes/place/region_placer.hpp"
 #include "hermes/place/detailed_placement.hpp"
+#include "hermes/place/incremental_placer.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
 
@@ -43,6 +44,9 @@ struct FlowEngines {
   /// global_route_design() is a full route; small changes (legalize in a
   /// region, a moved cell) keep them and the next route is incremental.
   GlobalRouter router;
+  /// Makes changed cells legal again. It may be attached to the design, which
+  /// must then outlive this.
+  IncrementalPlacer incremental;
   // Timing (placeholder wire-delay STA until a Liberty engine exists).
   double clock_period_ps = 1000.0;
   double wire_delay_ps_per_dbu = 0.001;
@@ -107,6 +111,30 @@ struct LegalizeStepResult {
 /// Legalizes the current placement (macros, then std cells). Keeps the
 /// router's routes: the next global route updates them incrementally.
 LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& opts = {});
+
+struct IncrementalPlaceStepResult {
+  IncrementalPlaceResult place;
+  double seconds = 0.0;
+  RuntimeReport runtime;
+};
+
+/// Finds legal places near where they are for `cells`, and for every std cell
+/// that is not legal, and moves only cells near them (IncrementalPlacer).
+/// Keeps the router's routes: the next global route updates them.
+IncrementalPlaceStepResult incremental_place_design(Design& design, FlowEngines& eng, std::span<const Id> cells,
+                                                    const IncrementalPlaceOptions& opts = {}, RunControl* ctl = nullptr);
+
+struct DenseSpotStepResult {
+  DenseSpotFixResult fix;
+  double hpwl_before = 0.0;
+  double hpwl_after = 0.0;
+  double seconds = 0.0;
+  RuntimeReport runtime;
+};
+
+/// Takes cells out of spots that cannot be routed (fix_dense_spots()).
+/// Keeps the router's routes.
+DenseSpotStepResult fix_dense_spots_design(Design& design, FlowEngines& eng, const DenseSpotFixOptions& opts = {}, RunControl* ctl = nullptr);
 
 // --- Routing -------------------------------------------------------------------
 

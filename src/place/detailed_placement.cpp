@@ -110,6 +110,20 @@ class DetailedPlacer {
 
   const std::vector<Id>& movable() const { return movable_; }
 
+  void insert(DetailedPlacementResult& r) {
+    std::vector<Id> todo = loose_;
+    // The largest first: they are hardest to fit.
+    std::stable_sort(todo.begin(), todo.end(), [&](Id a, Id b) { return area(a) > area(b); });
+    for (Id c : todo) {
+      if (insert_one(c)) {
+        ++r.inserted;
+        movable_.insert(std::lower_bound(movable_.begin(), movable_.end(), c), c);
+      } else {
+        r.left.push_back(c);
+      }
+    }
+  }
+
   void run(DetailedPlacementResult& r, double wires) {
     for (int p = 0; p < o_.passes; ++p) {
       gain_ = 0.0;
@@ -188,7 +202,11 @@ class DetailedPlacer {
       for (Id c : o_.cells)
         if (c >= 0 && idx(c) < cells_.size()) listed[idx(c)] = 1;
     }
+    loose_.assign(o_.insert.begin(), o_.insert.end());
+    std::sort(loose_.begin(), loose_.end());
+    loose_.erase(std::unique(loose_.begin(), loose_.end()), loose_.end());
     const auto take = [&](Id i, bool ours) {
+      if (!loose_.empty() && std::binary_search(loose_.begin(), loose_.end(), i)) return;
       const Cell& c = cells_[idx(i)];
       if (c.removed || c.width <= 0 || c.height <= 0) return;
       const Rect b = c.bbox();
@@ -476,9 +494,13 @@ class DetailedPlacer {
     return static_cast<std::size_t>(y) * static_cast<std::size_t>(nx_) + static_cast<std::size_t>(x);
   }
   double area(Id c) const { return static_cast<double>(cell(c).width) * static_cast<double>(cell(c).height); }
+  /// Into or out of a closed area.
+  bool crosses(Point from, Point to) const {
+    return std::any_of(o_.closed.begin(), o_.closed.end(), [&](const Rect& r) { return r.contains(from) != r.contains(to); });
+  }
   bool room_for(Id c, Point at) const {
     const std::size_t from = bin(cell(c).loc), to = bin(at);
-    return from == to || used_[to] + area(c) <= most_[to];
+    return from == to || (used_[to] + area(c) <= most_[to] && !crosses(cell(c).loc, at));
   }
 
   // --- Moves -----------------------------------------------------------------------
@@ -488,6 +510,7 @@ class DetailedPlacer {
     const Id c = a.seg->cells[a.k], e = b.seg->cells[b.k];
     if (a.seg == b.seg && (a.k > b.k ? a.k - b.k : b.k - a.k) < 2) return false;  // neighbors: reorder()
     if (cell(c).height > b.seg->h || cell(e).height > a.seg->h) return false;
+    if (!o_.closed.empty() && (crosses(cell(c).loc, cell(e).loc) || crosses(cell(e).loc, cell(c).loc))) return false;
     const Dbu lo = lowest(*b.seg, b.k, c), hi = highest(*b.seg, b.k + 1, c);
     if (lo > hi) return false;
     const Dbu lo2 = lowest(*a.seg, a.k, e), hi2 = highest(*a.seg, a.k + 1, e);
@@ -556,7 +579,7 @@ class DetailedPlacer {
   /// neighbors on either side move away as far as they must. False without room.
   bool insertion(const Segment& s, std::size_t k, Slot from, Id c, Dbu want, std::pair<Dbu, Dbu> mid, Insertion& in) const {
     constexpr std::size_t kPush = 4;
-    const bool same = from.seg == &s;
+    const bool same = from.seg == &s;  // from.seg: null for a cell that is in no row yet
     const auto gap = [&](Id a, Id b) { return std::max(s.pad, edge_(a, b)); };
     // How far left the ones before it can go, and how far right the ones after it.
     std::size_t l = k, h = k;  // entries [l, h) may move
@@ -684,6 +707,74 @@ class DetailedPlacer {
     }
     gain_ += gain;
     ++r.moves;
+    return true;
+  }
+  bool insert_one(Id c) {
+    const Point p = cell(c).loc;
+    double best = std::numeric_limits<double>::infinity();
+    Segment* to = nullptr;
+    std::size_t entry = 0;
+    Scratch& t = scratch_;
+    Insertion found;
+    const auto n = static_cast<std::ptrdiff_t>(rows_.size());
+    auto up = static_cast<std::ptrdiff_t>(std::lower_bound(rows_.begin(), rows_.end(), p.y, [](const RowSegments& r, Dbu y) { return r.y < y; }) - rows_.begin());
+    std::ptrdiff_t down = up - 1;
+    const std::pair<Dbu, Dbu> mid{p.x, p.x};
+    while (up < n || down >= 0) {
+      const bool lower = up >= n || (down >= 0 && p.y - rows_[static_cast<std::size_t>(down)].y <= rows_[static_cast<std::size_t>(up)].y - p.y);
+      RowSegments& row = rows_[static_cast<std::size_t>(lower ? down-- : up++)];
+      const double dy = std::fabs(static_cast<double>(row.y - p.y));
+      if (dy >= best) break;
+      const auto try_at = [&](Segment& s, std::size_t k) {
+        if (!insertion(s, k, {}, c, p.x, mid, t.in)) return;
+        const Rect b{t.in.at.x, s.y, t.in.at.x + cell(c).width, s.y + cell(c).height};
+        if (std::any_of(o_.closed.begin(), o_.closed.end(), [&](const Rect& r) { return r.overlaps(b); })) return;
+        double cost = dy + std::fabs(static_cast<double>(t.in.at.x - p.x));
+        for (std::size_t i = 0; i < t.in.push.size(); ++i) cost += std::fabs(static_cast<double>(t.in.push[i] - cell(s.cells[t.in.first + i]).loc.x));
+        if (cost >= best) return;
+        best = cost;
+        to = &s;
+        entry = k;
+        std::swap(found, t.in);
+      };
+      const auto try_segment = [&](Segment& s) {
+        if (cell(c).height > s.h || s.hi - s.lo < cell(c).width) return;
+        const std::size_t mid_k = entry_at(s, p.x);
+        for (std::size_t k = mid_k; k <= s.cells.size(); ++k) {
+          if (k > mid_k && dy + static_cast<double>(cell(s.cells[k - 1]).loc.x - p.x) >= best) break;
+          try_at(s, k);
+        }
+        for (std::size_t k = mid_k; k-- > 0;) {
+          if (dy + static_cast<double>(p.x - cell(s.cells[k]).loc.x - cell(s.cells[k]).width - cell(c).width) >= best) break;
+          try_at(s, k);
+        }
+      };
+      const auto first = std::upper_bound(row.segs.begin(), row.segs.end(), p.x, [](Dbu x, const Segment& s) { return x < s.lo; });
+      for (auto s = first; s != row.segs.end() && dy + static_cast<double>(s->lo - p.x) < best; ++s) try_segment(*s);
+      for (auto s = first; s != row.segs.begin();) {
+        --s;
+        if (dy + static_cast<double>(p.x - s->hi) >= best) break;
+        try_segment(*s);
+      }
+    }
+    if (!to) return false;
+    std::vector<Dbu> old;
+    for (std::size_t i = 0; i < found.push.size(); ++i) {
+      const Id e = to->cells[found.first + i];
+      old.push_back(cell(e).loc.x);
+      put(e, {found.push[i], to->y});
+    }
+    d_.move_cell(c, found.at);
+    to->cells.insert(to->cells.begin() + static_cast<std::ptrdiff_t>(entry), c);
+    if (edge_.any() && !fits_around(*to, entry)) {
+      to->cells.erase(to->cells.begin() + static_cast<std::ptrdiff_t>(entry));
+      for (std::size_t i = 0; i < old.size(); ++i) put(to->cells[found.first + i], {old[i], to->y});
+      d_.move_cell(c, p);
+      return false;
+    }
+    const std::size_t b = bin(found.at);
+    used_[b] += area(c);
+    most_[b] = std::max(most_[b], used_[b]);
     return true;
   }
   bool fits(Slot a) const {
@@ -895,7 +986,8 @@ class DetailedPlacer {
   Rect bounds_;
   bool fenced_ = false;
   std::vector<RowSegments> rows_;  ///< By y.
-  std::vector<Id> movable_;        ///< The cells in the rows.
+  std::vector<Id> movable_;        ///< The cells in the rows; ascending.
+  std::vector<Id> loose_;          ///< Cells to insert; ascending.
   int nx_ = 1, ny_ = 1;
   std::vector<double> used_, most_;  ///< Cell area per bin, and its limit.
   std::vector<Move> moves_;
@@ -929,8 +1021,8 @@ DetailedPlacementResult detailed_placement(Design& design, const DetailedPlaceme
   if (rh <= 0) return res;
   design.own_cells();  // Spans taken from here on see the moves.
   DetailedPlacer placer(design, opts, rh);
-  if (placer.movable().empty()) return res;
-  placer.run(res, res.hpwl_before);
+  placer.insert(res);
+  if (!placer.movable().empty()) placer.run(res, res.hpwl_before);
   res.hpwl_after = wires(design, nets, opts.cells);
   return res;
 }

@@ -39,6 +39,8 @@ struct FlowSteps {
 /// The flow, legalization and QoR settings that a set of options asks for.
 FlowOptions flow_options(const Config& cfg, double dbu_per_micron);
 LegalizeStepOptions legalize_options(const Config& cfg);
+IncrementalPlaceOptions incremental_place_options(const Config& cfg, double dbu_per_micron);
+DenseSpotFixOptions dense_spot_options(const Config& cfg, double dbu_per_micron);
 QorOptions qor_options(const Config& cfg);
 
 struct FlowReport {

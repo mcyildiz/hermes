@@ -115,6 +115,7 @@ bool Session::check_free(std::string* why) const {
 void Session::install(std::unique_ptr<Loaded> l) {
   // The previous design's snapshots stay valid for whoever holds them.
   pub_.reset();
+  engines_.reset();  // follows the design
   design_ = std::move(l->design);
   pub_ = std::move(l->pub);
   tech_ = std::move(l->tech);
@@ -134,6 +135,7 @@ void Session::install(std::unique_ptr<Loaded> l) {
   engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
   engines_->clock_period_ps = config_.of<TimingOptions>().clock_period_ps;
   engines_->wire_delay_ps_per_dbu = config_.of<TimingOptions>().wire_delay_ps_per_dbu;
+  engines_->incremental.attach(*design_);
   undo_.clear();
   ++generation_;
 }

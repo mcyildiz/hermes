@@ -160,6 +160,42 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
   return r;
 }
 
+IncrementalPlaceStepResult incremental_place_design(Design& design, FlowEngines& eng, std::span<const Id> cells,
+                                                    const IncrementalPlaceOptions& opts, RunControl* ctl) {
+  par::StageClock clock("listed cells");
+  IncrementalPlaceStepResult r;
+  IncrementalPlaceResult listed;
+  if (!cells.empty()) listed = eng.incremental.place(design, cells, opts, ctl);
+  clock.stage("cells that are not legal");
+  r.place = eng.incremental.update(design, opts, ctl);
+  r.place.changed += listed.changed;
+  r.place.windows += listed.windows;
+  r.place.legalized_windows += listed.legalized_windows;
+  r.place.global_windows += listed.global_windows;
+  r.place.candidates += listed.candidates;
+  r.place.moved += listed.moved;
+  r.place.hpwl_before += listed.hpwl_before;
+  r.place.hpwl_after += listed.hpwl_after;
+  r.seconds = r.place.seconds += listed.seconds;
+  r.runtime = make_runtime_report("incremental placement", "instance", r.place.changed, clock.finish(), r.place.cancelled, /*uses_backend=*/false);
+  log_runtime(r.runtime);
+  return r;
+}
+
+DenseSpotStepResult fix_dense_spots_design(Design& design, FlowEngines& eng, const DenseSpotFixOptions& opts, RunControl* ctl) {
+  const auto t0 = std::chrono::steady_clock::now();
+  par::StageClock clock("dense spots");
+  DenseSpotStepResult r;
+  design.flush();
+  r.hpwl_before = total_hpwl(design);
+  r.fix = fix_dense_spots(design, eng.router, opts, nullptr, ctl);
+  r.hpwl_after = total_hpwl(design);
+  r.seconds = seconds_since(t0);
+  r.runtime = make_runtime_report("dense spots", "instance", r.fix.moved, clock.finish(), false, /*uses_backend=*/false);
+  log_runtime(r.runtime);
+  return r;
+}
+
 RouteStepResult global_route_design(const Design& design, FlowEngines& eng, RouteMode mode, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;

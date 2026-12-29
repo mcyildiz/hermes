@@ -20,6 +20,8 @@
 #include "hermes/log/log.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/place/incremental_placer.hpp"
+#include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
@@ -778,6 +780,37 @@ void test_dense_spots() {
   CHECK(GlobalRouter(one).dense_spots(d).spots.empty());
 }
 
+// Cells leave the spots until the rest can be routed, for legal places.
+void test_fix_dense_spots() {
+  Design d = make(8000, 900);
+  GlobalRouter r(opts_no_m1());
+  pile_up(d, 3, d.die().width() / 12);
+  CHECK(legalize_cells(d).failed == 0);
+  d.flush();
+  const DenseSpots before = r.dense_spots(d);
+  CHECK(!before.spots.empty());
+  DenseSpotFixOptions o;
+  o.max_size = 4;
+  Design one = d, fenced = d;
+  const DenseSpotFixResult f = fix_dense_spots(d, r, o);
+  std::printf("  %zu spots, overflow %.0f -> %.0f, %zu cells moved in %d rounds\n", f.spots, f.overflow_before, f.overflow_after, f.moved, f.rounds);
+  CHECK(f.moved > 0 && f.overflow_after < 0.2 * f.overflow_before);
+  CHECK(r.dense_spots(d).overflow < 0.2 * before.overflow);
+  std::string why;
+  CHECK(check_legal(d, legalizer_row_height(d), &why));
+  {
+    par::ThreadLimit limit(1);
+    fix_dense_spots(one, r, o);
+  }
+  o.fence = {d.die().xlo, d.die().ylo, d.die().center().x, d.die().yhi};
+  const Design was = fenced;
+  fix_dense_spots(fenced, r, o);
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) {
+    CHECK(one.cell(i).loc == d.cell(i).loc);
+    if (fenced.cell(i).loc != was.cell(i).loc) CHECK(was.cell(i).bbox().xhi <= o.fence.xhi && fenced.cell(i).bbox().xhi <= o.fence.xhi);
+  }
+}
+
 // Without routes, nets that climb take tracks of the layers they pass, and
 // their vias need room.
 void test_dense_spots_vias() {
@@ -849,6 +882,7 @@ void test_pin_density_feedback() {
     po.keep_placed = false;
     po.screen = false;
     po.detailed_placement = false;  // This is about global placement.
+    po.fix_dense_spots = false;
     po.pin_density = on;
     po.pin_density_usable = 0.85;
     MixedSizePlacer placer(po);
@@ -889,6 +923,7 @@ void test_density_screen() {
     po.timing_interval = 0;
     po.keep_placed = false;
     po.pin_density = false;
+    po.fix_dense_spots = false;
     po.screen = on;
     MixedSizePlacer placer(po);
     res = placer.run(d, nullptr, &r);
@@ -912,6 +947,7 @@ void test_density_screen_open_areas() {
     po.timing_interval = 0;
     po.keep_placed = false;
     po.pin_density = false;
+    po.fix_dense_spots = false;
     po.screen = on;
     MixedSizePlacer placer(po);
     const double hpwl = placer.run(d, nullptr, &r).hpwl;
@@ -2486,6 +2522,7 @@ int main(int argc, char** argv) {
       {"dense_spots", test_dense_spots},
       {"dense_spots_vias", test_dense_spots_vias},
       {"dense_spots_near", test_dense_spots_near},
+      {"fix_dense_spots", test_fix_dense_spots},
       {"pin_density_feedback", test_pin_density_feedback},
       {"density_screen", test_density_screen},
       {"density_screen_open_areas", test_density_screen_open_areas},

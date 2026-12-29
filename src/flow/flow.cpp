@@ -116,6 +116,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("inflation_threshold", p.inflation_threshold).kv("max_inflation", p.max_inflation);
   j.kv("routability_start_overflow", p.routability_start_overflow).kv("legalize", p.legalize);
   j.kv("detailed_passes", p.detailed_passes).kv("detailed_max_growth", p.detailed_max_growth).kv("detailed_min_gain", p.detailed_min_gain);
+  j.kv("fix_dense_spots", p.fix_dense_spots).kv("dense_spot_rounds", p.dense_spot_rounds).kv("dense_spot_usable", p.dense_spot_usable);
   j.kv("detailed_placement", p.detailed_placement).kv("keep_placed", p.keep_placed);
   j.kv("padding_sites", p.padding_sites).kv("hard_blockages", p.hard_blockages);
   j.kv("pin_density", p.pin_density).kv("pin_density_start_overflow", p.pin_density_start_overflow);
@@ -183,6 +184,23 @@ LegalizeStepOptions legalize_options(const Config& cfg) {
   o.hard_blockages = pl.hard_blockages;
   o.detailed_placement = pl.detailed_placement;
   o.detailed = pl.detailed();
+  return o;
+}
+
+IncrementalPlaceOptions incremental_place_options(const Config& cfg, double dbu_per_micron) {
+  IncrementalPlaceOptions o;
+  o.placer = cfg.of<PlacementOptions>().placer(dbu_per_micron);
+  o.margin_rows = o.placer.incremental_margin_rows;
+  o.insert_share = o.placer.incremental_insert_share;
+  return o;
+}
+
+DenseSpotFixOptions dense_spot_options(const Config& cfg, double dbu_per_micron) {
+  DenseSpotFixOptions o;
+  o.placer = cfg.of<PlacementOptions>().placer(dbu_per_micron);
+  o.rounds = o.placer.dense_spot_rounds;
+  o.usable = o.placer.dense_spot_usable;
+  o.max_size = o.placer.pin_density_window + o.placer.pin_density_window / 4;
   return o;
 }
 

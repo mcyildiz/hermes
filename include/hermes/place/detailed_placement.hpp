@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "hermes/db/design.hpp"
 
@@ -11,6 +12,12 @@ struct DetailedPlacementOptions {
   /// Cells that may move. Empty = every movable std cell (inside `fence` if
   /// one is given). Nothing else moves.
   std::span<const Id> cells;
+  /// Cells without a legal place yet (moved, resized, new). Each is first put
+  /// into the rows at the legal place that moves it, and up to eight neighbors
+  /// that make room, least from where it is now. Then it counts as one of `cells`.
+  std::span<const Id> insert;
+  /// Cells do not move into or out of these areas, and none is inserted there.
+  std::span<const Rect> closed;
   /// With `cells` and `fence`: the other cells in and beside the fence
   /// (region::Scope::obstacles), so that nothing else of the design is read.
   std::optional<std::span<const Id>> obstacles;
@@ -32,6 +39,8 @@ struct DetailedPlacementOptions {
 };
 
 struct DetailedPlacementResult {
+  int inserted = 0;
+  std::vector<Id> left;         ///< Of `insert`: no room, or taller than a row. They are where they were.
   int swaps = 0;                ///< Pairs of cells that changed places.
   int moves = 0;                ///< Cells moved into free space elsewhere.
   int reorders = 0;             ///< Groups of neighbors put in another order.

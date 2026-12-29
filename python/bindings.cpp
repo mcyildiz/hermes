@@ -1175,6 +1175,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("legalize", &PlacerOptions::legalize)
       .def_readwrite("hard_blockages", &PlacerOptions::hard_blockages, "Keep movable cells off the hard placement blockages of the DEF.")
       .def_readwrite("detailed_placement", &PlacerOptions::detailed_placement)
+      .def_readwrite("fix_dense_spots", &PlacerOptions::fix_dense_spots)
       .def_readwrite("keep_placed", &PlacerOptions::keep_placed,
                      "Start cells marked placed (e.g. DEF PLACED) from their current location.");
 

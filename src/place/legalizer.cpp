@@ -101,6 +101,7 @@ MacroLegalizeResult legalize_macros(Design& design, const MacroLegalizerOptions&
     if (c.fixed) placed.push_back(c.bbox());
     else if (c.is_macro) movable.push_back(i);
   }
+  if (opts.hard_blockages) placed.insert(placed.end(), design.hard_blockages().begin(), design.hard_blockages().end());
   // Largest first: big macros are hardest to fit; small ones fill the gaps.
   std::stable_sort(movable.begin(), movable.end(), [&](Id a, Id b) {
     return cells[a].width * cells[a].height > cells[b].width * cells[b].height;
@@ -324,6 +325,14 @@ class RowLegalizer {
         if (b.overlaps(near)) add_obstacle(b, i);
       }
     }
+    if (opts.hard_blockages)
+      for (Rect b : d.hard_blockages()) {
+        // An obstacle without a cell needs no gap. Where cell edge spacing
+        // reaches across it, it is widened to that spacing.
+        if (b.width() <= 0) continue;
+        b.xhi = std::max(b.xhi, b.xlo + edge_.max());
+        if (b.overlaps(near)) add_obstacle(b, kInvalidId);
+      }
     for (int ri = 0; ri < num_rows(); ++ri) rebuild(ri);
   }
 
@@ -983,7 +992,7 @@ namespace {
 /// and against the rest of `order`.
 template <class Ours>
 bool check_cells(const Design& design, Dbu row_height, const Rect& area, const char* outside, std::vector<Id> order,
-                 Ours&& ours, std::string* why) {
+                 Ours&& ours, std::string* why, bool hard_blockages) {
   const auto cells = design.cells();
   auto fail = [&](std::string msg) {
     if (why) *why = std::move(msg);
@@ -1023,6 +1032,13 @@ bool check_cells(const Design& design, Dbu row_height, const Rect& area, const c
       }
     }
   }
+  if (const auto blockages = design.hard_blockages(); hard_blockages && !blockages.empty()) {
+    ObstacleGrid grid(area, blockages.size());
+    for (const Rect& b : blockages) grid.add(b);
+    Dbu left = 0, right = 0;
+    for (Id id : order)
+      if (ours(id) && grid.clash(cells[id].bbox(), left, right)) return fail("cell " + name(id) + " on a hard placement blockage");
+  }
   std::sort(order.begin(), order.end(),
             [&](Id a, Id b) { return cells[a].loc.x < cells[b].loc.x; });
   for (std::size_t i = 0; i < order.size(); ++i) {
@@ -1056,22 +1072,22 @@ bool check_cells(const Design& design, Dbu row_height, const Rect& area, const c
 
 }  // namespace
 
-bool check_legal(const Design& design, Dbu row_height, std::string* why) {
+bool check_legal(const Design& design, Dbu row_height, std::string* why, bool hard_blockages) {
   const auto cells = design.cells();
   std::vector<Id> order;
   for (Id id = 0; id < static_cast<Id>(cells.size()); ++id) {
     if (!cells[id].removed) order.push_back(id);
   }
   // Fixed cells are input: pads may sit outside the die, and they may overlap.
-  return check_cells(design, row_height, design.die(), "die", std::move(order), [&](Id id) { return !cells[id].fixed; }, why);
+  return check_cells(design, row_height, design.die(), "die", std::move(order), [&](Id id) { return !cells[id].fixed; }, why, hard_blockages);
 }
 
 bool check_legal(const Design& design, Dbu row_height, std::span<const Id> cells, std::span<const Id> around,
-                 const Rect& area, std::string* why) {
+                 const Rect& area, std::string* why, bool hard_blockages) {
   std::vector<Id> order(cells.begin(), cells.end());
   order.insert(order.end(), around.begin(), around.end());
   return check_cells(design, row_height, area, "the region", std::move(order),
-                     [&](Id id) { return std::binary_search(cells.begin(), cells.end(), id); }, why);
+                     [&](Id id) { return std::binary_search(cells.begin(), cells.end(), id); }, why, hard_blockages);
 }
 
 Dbu legalizer_reach(const Design& design, int padding_sites) {

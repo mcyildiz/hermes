@@ -40,9 +40,10 @@ struct QorOptions {
   int worst_spots = 10;          ///< Hot spots listed in the report.
   bool maps = true;              ///< Keep full-resolution maps (QorReport::maps).
   /// For the congestion estimate without routes: RouteUsageOptions::pg_reserve,
-  /// pg_mar_factor and stacked_via_tracks.
+  /// pg_mar_factor, routing_blockages and stacked_via_tracks.
   std::vector<double> pg_reserve;
   double pg_mar_factor = 2.0;
+  bool routing_blockages = true;
   bool stacked_via_tracks = true;
 };
 

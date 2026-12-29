@@ -42,7 +42,9 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `region [set x0,y0,x1,y1 \| clear]` | Work in one part of the design (microns): `place`, `global_place`, `legalize` and `global_route` stay inside it until it is cleared. In the GUI: R, then drag a box. `region=...` on a step counts for that step only, `region=all` is the whole design |
 | `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
-| `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
+| `legalize [macros=0] [cells=0] [padding=1] [wirelength=0] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations), then shorten the wires (detailed placement; `wirelength=0`: not); with `region` (microns) only cells inside it move |
+| `incremental_place [cells=NAME,...] [wirelength=0] [region=x0,y0,x1,y1]` | Legal places near where they are for the listed cells and for every std cell that is not legal now (moved, resized, new, under a macro); only cells near them move |
+| `fix_dense_spots [region=x0,y0,x1,y1]` | Take cells out of places that more nets must leave than there are tracks; `place` and `flow` do this after legalization (`spots=0`: not) |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [clock=PS]` | STA on the current placement: WNS / TNS |
@@ -271,13 +273,15 @@ print(report.placement.hpwl, report.global_route.total_overflow)
   need plus 2 points.
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
+* **Hard placement blockages** (DEF `BLOCKAGES`, `- PLACEMENT ... RECT`): no
+  placement step puts a movable cell or macro there, and the legality check
+  reports cells on one. `pl.user.hard_blockages = false` ignores them.
 * **Soft placement blockages** (DEF `BLOCKAGES`, `- PLACEMENT + SOFT ... RECT`):
   global placement of the whole design keeps them free; legalization and region
   placement may use them. If the cells do not fit beside them they are ignored
   (PLC-0009), and one that belongs to a component counts only while that
   component is fixed. `.hdb` keeps them, the DEF writer does not write them.
-  Hard and `PARTIAL` placement blockages and other kinds hermes does not use
-  are listed in a warning (DEF-0017).
+  `PARTIAL` placement blockages and other kinds hermes does not use are listed in a warning (DEF-0017).
 * **Density screen** (`screen=`, on by default; needs `routability` above 0):
   areas that are hard to leave, mostly between macros, get a lower density
   limit from early in global placement: those where macros, obstructions and
@@ -303,8 +307,52 @@ print(report.placement.hpwl, report.global_route.total_overflow)
   `check_legal`. LEFT/RIGHT edges only; `OPTIONAL`, `SOFT` and
   `EXCEPTNONFILLERINBETWEEN` entries are treated as plain rules.
 
-Legalization moves cells the shortest distance and ignores wirelength.
-`dp=1` (`place`) or `wirelength=1` (`legalize`) shortens wires afterwards.
+Legalization moves cells the shortest distance and ignores wirelength. Detailed
+placement (`detailed_placement()`) then shortens the wires and keeps the result
+legal: cells trade places or move into free space near the middle of their
+nets, groups of three neighbors get their best order, and cells slide in their
+gaps. It keeps padding, cell edge spacing and hard blockages, and does not fill
+areas that global placement kept emptier (`pl.debug.detailed_max_growth`).
+`pl.user.detailed_placement = false` takes it out of the flow, as do `dp=0`
+(`place`) and `wirelength=0` (`legalize`). adaptec2: HPWL -1.05%, routed wire
+-1.3%, routed overflow 10820 -> 9614, 1.3 s on 5 threads.
+
+Places that more nets must leave than there are tracks, mostly small pockets
+between macros, cannot be routed whatever the router does. `fix_dense_spots()`
+takes the cells out of them that take the most nets with them and puts each in
+a legal place outside, near the rest of its nets, until 95% of the tracks are
+enough. adaptec2: 146 cells of one pocket, HPWL +0.02%, 0.5 s.
+`pl.user.fix_dense_spots = false` (`spots=0`) takes it out of the flow.
+
+### Incremental placement
+
+`IncrementalPlacer` makes a placement legal and good again after a change, from
+one cell to half the design:
+
+* `place(design, cells, options)` finds places for the given cells: moved,
+  resized or new ones. One without a location starts in the middle of its nets.
+  For a macro or fixed cell, the std cells under it move.
+* `update(design, options)` does that for every std cell that is not legal. After
+  `attach(design)`, with `Design::set_tracking(true)`, it looks only at what
+  changed since the last call, and of two cells in conflict the changed one moves.
+
+Only cells within `pl.debug.incremental_margin_rows` (6) rows of a changed cell
+may move, twice as far and so on where there is no room, and never one outside
+`IncrementalPlaceOptions::fence`. Changed cells go into the rows one by one,
+pushing up to four neighbors aside, and detailed placement shortens the wires
+around them. Where they are more than a quarter of the cell area, all cells
+there are legalized together, and if that much is new, global placement of the
+cells there comes first. The console command is `incremental_place`; no step of
+the flow uses it.
+
+On placements that were legal and finished before (5 threads or fewer):
+
+| Change | adaptec2 (254k cells) | ispd19_test7 (360k cells) |
+|---|---|---|
+| 1 cell moved 20 rows | 0.2 ms, 12 other cells moved | 3 ms, 8 other cells |
+| 100 cells moved 20 rows | 0.05 s, HPWL +0.03% | 0.6 s, +0.00% |
+| 1% of the cells moved 5 rows | 0.8 s, -0.06% | 1.2 s, +0.00% |
+| Half of the cells moved 5 rows | 2.0 s, +0.8% | 4.6 s, +3.6% |
 
 ## Design database
 
@@ -744,11 +792,17 @@ Every run ends with a quality report, printed and written to
   (default 2) is there because a gap that just fits the shortest legal wire is
   hard to hit. Without EOL or AREA in the LEF, the default spacing and one wire
   width are used, with a warning. The shapes stay as read (GUI layer `PG`, off
-  by default; `.hdb` keeps them, the DEF writer does not write them). DEF
-  routing blockages are only read for layers they cover whole. Designs without PG shapes (Bookshelf) can keep a
+  by default; `.hdb` keeps them, the DEF writer does not write them). Designs without PG shapes (Bookshelf) can keep a
   share of the tracks free: `db.model.user.pg_reserve = 20`, or one percentage per
   layer from the bottom, `[0, 0, 10, 10, 20, 20]`. The factor is
   `db.model.user.pg_mar_factor`; `global_route` takes both by their short names.
+* **Routing blockages** (DEF `BLOCKAGES`, `- LAYER ...`, rectangles and
+  polygons) take tracks like obstructions, with the layer's minimum spacing or
+  their own `SPACING` or `DESIGNRULEWIDTH`. Over the whole die they close the
+  layer. One that belongs to a component counts only while that is fixed; those
+  for `FILLS` and `SLOTS` are not for wires. `.hdb` keeps them, the DEF writer
+  does not write them, and the GUI does not draw them.
+  `db.model.user.routing_blockages = false` ignores those over a part of the die.
 * **Obstructions** (LEF MACRO OBS, and the power/ground pins of the cells) take
   tracks in the same way, shape by shape and layer by layer, each with its
   spacing: the layer's minimum spacing for OBS (`USEMINSPACING OBS OFF`,
@@ -1300,7 +1354,7 @@ start to finish. The real algorithms go into these stubs (marked `TODO(hermes)`)
 | Congestion estimate | RUDY + macro blockage | Pattern-route / probabilistic |
 | Macro legalization | Clamp + fix | Overlap removal, grid snapping, orientation |
 | Cell legalization | Nearest legal location with padding and cell edge spacing | TOP/BOTTOM cell edge rules |
-| Detailed placement | Shifts and neighbor swaps in a row (off by default) | Timing-aware swaps, ISM |
+| Detailed placement | Swaps, moves into free space, reordering, shifts | Independent-set matching |
 | Global routing | Star + L-shape | RSMT + maze, rip-up-and-reroute, layer assignment |
 | Detailed routing | – | Track assignment, pin access, DRC repair |
 | I/O | LEF/DEF (incl. routing layers), Bookshelf, native .hdb (directory input, manifest) | Verilog, Liberty, SDC readers |

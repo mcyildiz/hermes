@@ -453,10 +453,16 @@ void test_soft_blockages() {
   save_design(d, path);
   check(load_design(path));
   std::filesystem::remove(path);
-  // Not used, each with a warning: hard, partial, or of a component that can move.
-  for (const char* b : {"- PLACEMENT RECT ( 0 0 ) ( 1 1 ) ;\n", "- PLACEMENT + PARTIAL 40 RECT ( 0 0 ) ( 1 1 ) ;\n",
-                        "- PLACEMENT + SOFT + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n", "- LAYER metal1 + COMPONENT r RECT ( 0 0 ) ( 1 1 ) ;\n"}) {
-    CHECK(read(b).soft_blockages().empty());
+  const Design h = read("- PLACEMENT RECT ( 0 0 ) ( 4 3 ) ;\n- PLACEMENT + PUSHDOWN + COMPONENT r RECT ( 10 10 ) ( 20 20 ) ;\n");
+  CHECK(rep.num_warnings == 0 && h.soft_blockages().empty());
+  save_design(h, path);
+  const Design again = load_design(path);
+  for (const Design* x : {&h, &again}) CHECK(x->hard_blockages().size() == 2 && x->hard_blockages()[0].xhi == 4 && x->hard_blockages()[1].ylo == 10);
+  std::filesystem::remove(path);
+  // Not used, each with a warning: partial, or of a component that can move.
+  for (const char* b : {"- PLACEMENT + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n", "- PLACEMENT + PARTIAL 40 RECT ( 0 0 ) ( 1 1 ) ;\n",
+                        "- PLACEMENT + SOFT + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n", "- LAYER metal1 + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n"}) {
+    CHECK(read(b).soft_blockages().empty() && read(b).hard_blockages().empty());
     CHECK(rep.num_warnings == 1);
   }
 }
@@ -491,18 +497,41 @@ void test_reserved_layers() {
       "- LAYER m2 RECT ( 0 0 ) ( 5000 10000 ) ;\n- LAYER m3 + SPACING 100 POLYGON ( 0 0 ) ( 0 500 ) ( 500 500 ) ;\n"
       "- LAYER m4 + EXCEPTPGNET RECT ( 1 1 ) ( 2 2 ) RECT ( -10 0 ) ( 10000 10010 ) ;\n- LAYER m9 RECT ( 0 0 ) ( 1 1 ) ;\n"
       "END BLOCKAGES\nEND DESIGN\n", lib, &rep);
-  CHECK(rep.num_warnings == 2);  // m2 and m3; FILLS and m9
+  CHECK(rep.num_warnings == 1);  // FILLS and m9
   const auto check = [](const Design& x) {
     const auto L = x.routing_layers();
     CHECK(L.size() == 6 && L[0].reserved.empty() && L[1].reserved.empty() && L[2].reserved.empty());
     for (std::size_t l = 0; l < L.size(); ++l) CHECK(L[l].right_way_only == (l == 1 || l == 2));
     CHECK(L[3].reserved == "DEF blockage over the whole die" && L[4].reserved == "LEF type PADMETAL" && L[5].reserved == "LEF type BACKSIDE");
+    // Those over a part are kept; a polygon that is not rectangular as its box.
+    const auto b = x.routing_blockages();
+    CHECK(b.size() == 2);
+    if (b.size() == 2) CHECK(b[0] == (RoutingBlockage{{0, 0, 5000, 10000}, 1}) && b[1] == (RoutingBlockage{{0, 0, 500, 500}, 2, 0, 100}));
   };
   check(d);
   const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_reserved.hdb").string();
   save_design(d, path);
   check(load_design(path));
   std::filesystem::remove(path);
+}
+
+// Routing blockages of components count while these are fixed, all shapes with
+// the rules they ask for.
+void test_routing_blockages() {
+  const LefLibrary lib = sample_lib();
+  DefReadReport rep;
+  const Design d = read_def_string("VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+      "COMPONENTS 2 ;\n- r RAM + FIXED ( 10000 20000 ) N ;\n- q RAM + PLACED ( 50000 20000 ) N ;\nEND COMPONENTS\n"
+      "BLOCKAGES 5 ;\n- LAYER metal2 + COMPONENT r RECT ( 30 40 ) ( 10 20 ) ;\n- LAYER metal2 + PUSHDOWN + COMPONENT q RECT ( 1 1 ) ( 2 2 ) ;\n"
+      "- LAYER metal2 + EXCEPTPGNET + DESIGNRULEWIDTH 300 RECT ( 1 1 ) ( 2 2 ) RECT ( 3 3 ) ( 4 4 ) ;\n"
+      "- LAYER metal1 RECT ( 5 5 ) ( 6 6 ) ;\n- LAYER metal2 POLYGON ( 0 0 ) ( 100 * ) ( * 100 ) ( 50 * ) ( * 200 ) ( 0 * ) ;\nEND BLOCKAGES\nEND DESIGN\n", lib, &rep);
+  CHECK(rep.num_warnings == 1);  // q can move; metal1 has no wires anyway (MIMCAP)
+  const auto b = d.routing_blockages();
+  CHECK(b.size() == 5);
+  if (b.size() != 5) return;
+  CHECK(b[0] == (RoutingBlockage{{10, 20, 30, 40}, 1}));
+  CHECK(b[1] == (RoutingBlockage{{1, 1, 2, 2}, 1, 300}) && b[2] == (RoutingBlockage{{3, 3, 4, 4}, 1, 300}));
+  CHECK(b[3] == (RoutingBlockage{{0, 0, 100, 100}, 1}) && b[4] == (RoutingBlockage{{0, 100, 50, 200}, 1}));
 }
 
 void test_pg_network() {
@@ -726,6 +755,7 @@ int main() {
       {"cell_edge_rules", test_cell_edge_rules},
       {"pad_ring_is_fixed", test_pad_ring_is_fixed},
       {"reserved_layers", test_reserved_layers},
+      {"routing_blockages", test_routing_blockages},
       {"soft_blockages", test_soft_blockages},
       {"via_default", test_via_default},
       {"pg_network", test_pg_network},

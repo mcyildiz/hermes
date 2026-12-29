@@ -673,6 +673,23 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
     w.vec(std::vector<Rect>(d.soft_blockages().begin(), d.soft_blockages().end()));
     s.push_back(out_blob("place.soft_blockages", std::move(w.b)));
   }
+  if (!d.routing_blockages().empty()) {
+    std::vector<Rect> boxes;
+    std::vector<std::int64_t> rules;  // layer, rule width, spacing
+    for (const RoutingBlockage& b : d.routing_blockages()) {
+      boxes.push_back(b.box);
+      rules.insert(rules.end(), {b.layer, b.rule_width, b.spacing});
+    }
+    BlobWriter w;
+    w.vec(boxes);
+    w.vec(rules);
+    s.push_back(out_blob("route.blockages", std::move(w.b)));
+  }
+  if (!d.hard_blockages().empty()) {
+    BlobWriter w;
+    w.vec(std::vector<Rect>(d.hard_blockages().begin(), d.hard_blockages().end()));
+    s.push_back(out_blob("place.hard_blockages", std::move(w.b)));
+  }
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
   if (const PgNetwork* pg = d.pg().get()) {
@@ -1379,6 +1396,25 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
       std::vector<Rect> rects;
       r.vec(rects);
       d.set_soft_blockages(std::move(rects));
+    }
+    if (layout.count("route.blockages")) {
+      const auto b = read_whole("route.blockages");
+      BlobReader r{b.data(), b.size()};
+      std::vector<Rect> boxes;
+      std::vector<std::int64_t> rules;
+      r.vec(boxes);
+      r.vec(rules);
+      if (rules.size() != 3 * boxes.size()) throw ParseError("design file: bad route.blockages section");
+      std::vector<RoutingBlockage> all;
+      for (std::size_t i = 0; i < boxes.size(); ++i) all.push_back({boxes[i], static_cast<std::int32_t>(rules[3 * i]), rules[3 * i + 1], rules[3 * i + 2]});
+      d.set_routing_blockages(std::move(all));
+    }
+    if (layout.count("place.hard_blockages")) {
+      const auto b = read_whole("place.hard_blockages");
+      BlobReader r{b.data(), b.size()};
+      std::vector<Rect> rects;
+      r.vec(rects);
+      d.set_hard_blockages(std::move(rects));
     }
     if (layout.count("cell.edge_rules")) {
       const auto b = read_whole("cell.edge_rules");

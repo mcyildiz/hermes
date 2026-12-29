@@ -114,7 +114,9 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
                     std::clamp(c.loc.y, die.ylo, std::max(die.ylo, die.yhi - c.height))};
       if (p != c.loc) design.move_cell(ci, p);
     }
-    r.macros = legalize_macros(design);
+    MacroLegalizerOptions mo;
+    mo.hard_blockages = opts.hard_blockages;
+    r.macros = legalize_macros(design, mo);
     for (Id ci = 0; ci < static_cast<Id>(design.num_cells()); ++ci) {
       const Cell& c = design.cell(ci);
       if (c.is_macro && !c.removed) design.set_fixed(ci, true);
@@ -131,26 +133,65 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
       co.fence = scope.area;
     }
     co.padding_sites = opts.padding_sites;
+    co.hard_blockages = opts.hard_blockages;
     r.cells = legalize_cells(design, co);
     design.flush();
   }
-  if (opts.improve_wirelength && !(region && scope.cells.empty())) {
-    clock.stage("wirelength improvement");
-    WirelengthOptions wo;
-    wo.cells = scope.cells;
-    wo.fence = opts.fence;
-    wo.padding_sites = opts.padding_sites;
-    r.wirelength = improve_wirelength(design, wo);
+  if (opts.detailed_placement && !(region && scope.cells.empty())) {
+    clock.stage("detailed placement");
+    DetailedPlacementOptions dp = opts.detailed;
+    if (region) {
+      dp.cells = scope.cells;
+      dp.obstacles = scope.obstacles;
+      dp.fence = scope.area;
+    }
+    r.detailed = detailed_placement(design, dp);
     design.flush();
   }
   clock.stage("legality check");
   r.hpwl_after = wires();
   const Dbu rh = legalizer_row_height(design);
-  r.legal = region ? check_legal(design, rh, scope.cells, scope.obstacles, scope.area, &r.violation)
-                   : check_legal(design, rh, &r.violation);
+  r.legal = region ? check_legal(design, rh, scope.cells, scope.obstacles, scope.area, &r.violation, opts.hard_blockages)
+                   : check_legal(design, rh, &r.violation, opts.hard_blockages);
   r.seconds = seconds_since(t0);
   r.runtime = make_runtime_report("legalization", "instance", static_cast<std::size_t>(r.cells.legalized + r.macros.moved),
                                   clock.finish(), false, /*uses_backend=*/false);
+  log_runtime(r.runtime);
+  return r;
+}
+
+IncrementalPlaceStepResult incremental_place_design(Design& design, FlowEngines& eng, std::span<const Id> cells,
+                                                    const IncrementalPlaceOptions& opts, RunControl* ctl) {
+  par::StageClock clock("listed cells");
+  IncrementalPlaceStepResult r;
+  IncrementalPlaceResult listed;
+  if (!cells.empty()) listed = eng.incremental.place(design, cells, opts, ctl);
+  clock.stage("cells that are not legal");
+  r.place = eng.incremental.update(design, opts, ctl);
+  r.place.changed += listed.changed;
+  r.place.windows += listed.windows;
+  r.place.legalized_windows += listed.legalized_windows;
+  r.place.global_windows += listed.global_windows;
+  r.place.candidates += listed.candidates;
+  r.place.moved += listed.moved;
+  r.place.hpwl_before += listed.hpwl_before;
+  r.place.hpwl_after += listed.hpwl_after;
+  r.seconds = r.place.seconds += listed.seconds;
+  r.runtime = make_runtime_report("incremental placement", "instance", r.place.changed, clock.finish(), r.place.cancelled, /*uses_backend=*/false);
+  log_runtime(r.runtime);
+  return r;
+}
+
+DenseSpotStepResult fix_dense_spots_design(Design& design, FlowEngines& eng, const DenseSpotFixOptions& opts, RunControl* ctl) {
+  const auto t0 = std::chrono::steady_clock::now();
+  par::StageClock clock("dense spots");
+  DenseSpotStepResult r;
+  design.flush();
+  r.hpwl_before = total_hpwl(design);
+  r.fix = fix_dense_spots(design, eng.router, opts, nullptr, ctl);
+  r.hpwl_after = total_hpwl(design);
+  r.seconds = seconds_since(t0);
+  r.runtime = make_runtime_report("dense spots", "instance", r.fix.moved, clock.finish(), false, /*uses_backend=*/false);
   log_runtime(r.runtime);
   return r;
 }
@@ -243,6 +284,7 @@ QorReport qor_design(const Design& design, const FlowEngines& eng, QorOptions op
   const BinGrid g = eng.router.gcell_grid(design);
   opts.pg_reserve = eng.router.options().pg_reserve;
   opts.pg_mar_factor = eng.router.options().pg_mar_factor;
+  opts.routing_blockages = eng.router.options().routing_blockages;
   opts.stacked_via_tracks = eng.router.options().stacked_via_tracks;
   return compute_qor(design, opts, nullptr, g.nx(), g.ny());
 }

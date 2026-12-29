@@ -5,6 +5,7 @@
 #include "hermes/db/design.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/par/stage_clock.hpp"
+#include "hermes/place/detailed_placement.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/route/global_router.hpp"
 #include "hermes/timing/sta.hpp"
@@ -32,6 +33,9 @@ struct PlacerOptions {
   /// the room legalization needs. If the padded cells exceed what the target
   /// density can hold, global placement counts only the share that fits.
   int padding_sites = 1;
+  /// Keep movable cells off the input's hard placement blockages
+  /// (Design::hard_blockages()) in every placement step.
+  bool hard_blockages = true;
 
   // Analytic global placement: Nesterov's method on
   //   sum_nets w * WA(gamma) + lambda * electrostatic energy
@@ -101,9 +105,22 @@ struct PlacerOptions {
   double refine_min_overlap = 0.002;
   /// Starting density penalty = this * the global placer's final penalty.
   double refine_lambda_scale = 1.0;
-  /// Shorten wires after legalization (improve_wirelength()). Off by default:
-  /// it moves cells away from where global placement put them.
-  bool detailed_placement = false;
+  /// Shorten wires after legalization (hermes::detailed_placement()): swaps,
+  /// moves and reorders cells. Off = the legalized global placement as it is.
+  bool detailed_placement = true;
+  int detailed_passes = 3;             ///< DetailedPlacementOptions::passes.
+  double detailed_min_gain = 0.002;    ///< DetailedPlacementOptions::min_gain.
+  double detailed_max_growth = 0.02;   ///< DetailedPlacementOptions::max_growth.
+  /// Options of detailed placement for the whole design, without net weights.
+  DetailedPlacementOptions detailed() const;
+  /// Then take cells out of places that more nets must leave than there are
+  /// tracks, such as pockets between macros (hermes::fix_dense_spots()).
+  bool fix_dense_spots = true;
+  int dense_spot_rounds = 4;           ///< DenseSpotFixOptions::rounds.
+  double dense_spot_usable = 0.95;     ///< DenseSpotFixOptions::usable.
+  /// Incremental placement (IncrementalPlaceOptions).
+  int incremental_margin_rows = 6;
+  double incremental_insert_share = 0.25;
   /// Start cells with Cell::placed (DEF PLACED/FIXED, a placed .pl, a saved
   /// result) at their current location instead of the center of the rows.
   bool keep_placed = true;
@@ -117,8 +134,9 @@ struct PlacementResult {
   double overflow = 0.0;             ///< Routing (congestion map) overflow.
   int pin_density_rounds = 0;        ///< Checks that enlarged cells in dense spots.
   /// Areas of the result that more nets must leave than there are tracks, and
-  /// the overflow every routing has there (at least). Only with pin_density or screen.
+  /// the overflow every routing has there (at least). Only with pin_density, screen or fix_dense_spots.
   DenseSpots dense;
+  std::size_t dense_cells_moved = 0; ///< Cells taken out of such areas after legalization.
   double max_utilization = 0.0;
   double density_overflow = 0.0;     ///< Global-placement density overflow at exit.
   bool diverged = false;             ///< Global placement ran away (warning PLC-0007): HPWL is far too long.
@@ -180,6 +198,7 @@ class MixedSizePlacer {
   /// Statistics from the last run's legalization steps.
   const MacroLegalizeResult& macro_legalize_result() const { return macro_result_; }
   const CellLegalizeResult& cell_legalize_result() const { return cell_result_; }
+  const DetailedPlacementResult& detailed_placement_result() const { return detailed_result_; }
 
  private:
   void initial_placement(Design& design);
@@ -189,8 +208,9 @@ class MixedSizePlacer {
                           CongestionMap& map);
   /// Enlarges the cells in dense spots. Returns true if any changed.
   bool update_pin_density(const Design& design, const GlobalRouter& router);
-  /// Fills PlacementResult::dense and warns about what is left.
-  void report_dense_spots(const Design& design, const GlobalRouter& router, PlacementResult& res) const;
+  DenseSpots find_dense_spots(const Design& design, const GlobalRouter& router) const;
+  /// Warns about PlacementResult::dense.
+  void report_dense_spots(const PlacementResult& res) const;
   void legalize_macros(Design& design);
   /// Mixed-size refinement after macro legalization; returns iterations run.
   int refine_after_macros(Design& design, const std::vector<double>& fillers, double lambda,
@@ -203,6 +223,7 @@ class MixedSizePlacer {
   PlacerState state_;
   MacroLegalizeResult macro_result_;
   CellLegalizeResult cell_result_;
+  DetailedPlacementResult detailed_result_;
 };
 
 }  // namespace hermes

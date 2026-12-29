@@ -893,10 +893,11 @@ void test_legalize_cell_edges() {
     CHECK(legalize_cells(d, o).failed == 0);
     CHECK(broken() == 0);
     CHECK(legal(d, 100));
-    WirelengthOptions w;
+    DetailedPlacementOptions w;
     w.padding_sites = pad;
-    improve_wirelength(d, w);
-    CHECK(broken() == 0);
+    const DetailedPlacementResult r = detailed_placement(d, w);
+    CHECK(r.hpwl_after <= r.hpwl_before);
+    CHECK(broken() == 0 && legal(d, 100));
   }
   // The checker sees a violation.
   Design v;
@@ -913,7 +914,13 @@ void test_legalize_cell_edges() {
   CHECK(check_legal(v, 100));
 }
 
-void test_improve_wirelength() {
+std::vector<Point> locations(const Design& d) {
+  std::vector<Point> v;
+  for (const Cell& c : d.cells()) v.push_back(c.loc);
+  return v;
+}
+
+void test_detailed_placement() {
   Design d = random_design(600, 20, 100, 6000, 8, 3);
   std::vector<Row> rows;
   for (int k = 0; k < 60; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, 600, Orient::N, kInvalidId});
@@ -926,10 +933,10 @@ void test_improve_wirelength() {
   std::vector<Point> before;
   for (const Cell& c : d.cells()) before.push_back(c.loc);
   // In a region only what is fully inside it moves, and stays inside.
-  WirelengthOptions w;
+  DetailedPlacementOptions w;
   w.fence = {1000, 1000, 4000, 4000};
   Design part = d;
-  WirelengthResult r = improve_wirelength(part, w);
+  DetailedPlacementResult r = detailed_placement(part, w);
   CHECK(r.hpwl_after < r.hpwl_before && legal(part, 100));
   auto within = [&](const Rect& b) { return b.xlo >= 1000 && b.ylo >= 1000 && b.xhi <= 4000 && b.yhi <= 4000; };
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) {
@@ -937,11 +944,118 @@ void test_improve_wirelength() {
     if (c.loc != before[i])
       CHECK(within(c.bbox()) && within(d.cell(i).bbox()));
   }
-  r = improve_wirelength(d);
-  CHECK(r.shifts > 0 && r.swaps > 0);
-  CHECK(r.hpwl_after < 0.97 * r.hpwl_before);
+  const Design legalized = d;
+  r = detailed_placement(d);
+  CHECK(r.shifts > 0 && r.swaps > 0 && r.moves > 0 && r.reorders > 0);
+  CHECK(r.hpwl_after < 0.9 * r.hpwl_before && r.hpwl_after == total_hpwl(d));
   CHECK(legal(d, 100));
-  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) CHECK(d.cell(i).loc.y == before[i].y);
+  // The same on one thread; and with a cell list, only those cells move.
+  Design one = legalized, few = legalized;
+  {
+    par::ThreadLimit limit(1);
+    detailed_placement(one);
+  }
+  CHECK(locations(one) == locations(d));
+  std::vector<Id> list;
+  for (Id i = 100; i < 200; ++i) list.push_back(i);
+  w = {};
+  w.cells = list;
+  r = detailed_placement(few, w);
+  CHECK(r.hpwl_after < r.hpwl_before && legal(few, 100));
+  CHECK(std::fabs((total_hpwl(few) - total_hpwl(legalized)) - (r.hpwl_after - r.hpwl_before)) < 1.0);
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) CHECK((i >= 100 && i < 200) || few.cell(i).loc == before[i]);
+}
+
+// Changed cells get legal places near where they are; what is far away, or
+// outside the fence, stays.
+void test_incremental_placement() {
+  Design d = random_design(600, 20, 100, 6000, 8, 3);
+  std::vector<Row> rows;
+  for (int k = 0; k < 60; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, 600, Orient::N, kInvalidId});
+  d.set_rows(std::move(rows));
+  std::mt19937 rng(8);
+  std::uniform_int_distribution<Dbu> at(0, 5900), by(-300, 300);
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (!d.cell(i).fixed) {
+      d.move_cell(i, {at(rng), at(rng)});
+      d.set_placed(i, true);
+    }
+  CHECK(legalize_cells(d).failed == 0);
+  detailed_placement(d);
+  d.flush();
+  CHECK(illegal_cells(d).empty());
+  std::vector<Id> cells;
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (d.cell(i).movable() && !d.cell(i).is_macro) cells.push_back(i);
+  const auto disturb = [&](Design& e, std::size_t n, bool unplace) {
+    std::mt19937 r(5);
+    for (std::size_t k = 0; k < n; ++k) {
+      const Id i = cells[k * cells.size() / n];
+      const Point p = e.cell(i).loc;
+      if (unplace) e.set_placed(i, false);
+      else e.move_cell(i, {std::clamp<Dbu>(p.x + by(r), 0, 5900), std::clamp<Dbu>(p.y + by(r), 0, 5900)});
+    }
+  };
+  // One cell onto another.
+  {
+    Design e = d;
+    e.set_tracking(true);
+    IncrementalPlacer ip;
+    ip.attach(e);
+    CHECK(ip.update(e, {}).changed == 0);
+    const Id a = cells[10], b = cells[400];
+    e.move_cell(a, e.cell(b).loc);
+    const auto before = locations(e);
+    // The one that was moved goes elsewhere, whatever its id.
+    const IncrementalPlaceResult r = ip.update(e, {});
+    CHECK(r.changed == 1 && r.windows == 1 && r.failed == 0 && r.moved > 0);
+    CHECK(legal(e, 100));
+    for (Id i = 0; i < static_cast<Id>(e.num_cells()); ++i)
+      if (e.cell(i).loc != before[i]) CHECK(std::abs(e.cell(i).loc.x - e.cell(b).loc.x) + std::abs(e.cell(i).loc.y - e.cell(b).loc.y) < 2500);
+    CHECK(ip.update(e, {}).changed == 0);
+  }
+  for (const bool unplace : {false, true})
+    for (const std::size_t n : {std::size_t{20}, cells.size() / 10, cells.size() / 2}) {
+      Design e = d;
+      disturb(e, n, unplace);
+      Design one = e;
+      CHECK(!illegal_cells(e).empty());
+      const IncrementalPlaceResult r = IncrementalPlacer().update(e, {});
+      CHECK(r.changed > 0 && r.failed == 0);
+      CHECK(legal(e, 100) && illegal_cells(e).empty());
+      CHECK(total_hpwl(e) < 1.1 * total_hpwl(d));
+      par::ThreadLimit limit(1);
+      IncrementalPlacer().update(one, {});
+      CHECK(locations(one) == locations(e));
+    }
+  // Only in the fence.
+  {
+    Design e = d;
+    disturb(e, 100, false);
+    const auto before = locations(e);
+    IncrementalPlaceOptions o;
+    o.fence = {1500, 1500, 4500, 4500};
+    const std::size_t bad = illegal_cells(e).size();
+    const IncrementalPlaceResult r = IncrementalPlacer().update(e, o);
+    CHECK(r.outside > 0 && r.changed > 0 && r.outside + r.changed == bad && r.failed == 0);
+    const auto within = [&](const Rect& b) { return b.xlo >= 1500 && b.ylo >= 1500 && b.xhi <= 4500 && b.yhi <= 4500; };
+    for (Id i = 0; i < static_cast<Id>(e.num_cells()); ++i)
+      if (e.cell(i).loc != before[i]) CHECK(within(e.cell(i).bbox()));
+    for (Id i : illegal_cells(e)) CHECK(!within(e.cell(i).bbox()));
+  }
+  // The cells under something fixed make room.
+  {
+    Design e = d;
+    Id block = kInvalidId;
+    for (Id i : cells)
+      if (e.cell(i).loc.x > 2000 && e.cell(i).loc.y > 2000 && e.cell(i).loc.x < 4000 && e.cell(i).loc.y < 4000) block = i;
+    e.resize_cell(block, 600, 500);
+    e.set_fixed(block, true);
+    const Id list[] = {block};
+    const Point p = e.cell(block).loc;
+    const IncrementalPlaceResult r = IncrementalPlacer().place(e, list, {});
+    CHECK(r.changed > 0 && r.failed == 0 && e.cell(block).loc == p && legal(e, 100));
+  }
 }
 
 // A density region keeps its part of the die emptier; without one nothing
@@ -988,6 +1102,60 @@ void test_gp_soft_blockages() {
   CHECK(area_in({most}, most) == area_in({}, most));  // no room beside it: ignored
 }
 
+// Hard blockages: no step puts a movable cell or macro on one, with and
+// without rows, unless they are switched off.
+void test_hard_blockages() {
+  const std::vector<Rect> blocked{{1005, 1050, 1995, 2010}, {3000, 0, 3300, 4000}, {500, 3000, 503, 3400}};
+  const auto on_blockage = [&](const Design& d) {
+    int n = 0;
+    for (const Cell& c : d.cells())
+      n += !c.fixed && std::any_of(blocked.begin(), blocked.end(), [&](const Rect& b) { return b.overlaps(c.bbox()); });
+    return n;
+  };
+  for (bool rows : {true, false})
+    for (bool use : {true, false}) {
+      Design d = random_design(4000, 20, 100, 4000, 40, 5);
+      if (rows) {
+        std::vector<Row> r;
+        for (int k = 0; k < 40; ++k) r.push_back({{0, 100 * k}, 10, 100, 10, 400, Orient::N, kInvalidId});
+        d.set_rows(std::move(r));
+      }
+      const Id m = d.add_cell("macro", 400, 400, true);
+      d.connect(m, 0, "A");
+      d.set_hard_blockages(blocked);
+      PlacerOptions o;
+      o.target_density = 0.8;
+      o.legalize = true;
+      o.detailed_placement = true;
+      o.hard_blockages = use;
+      const PlacementResult r = MixedSizePlacer(o).run(d, nullptr, nullptr);
+      CHECK(r.density_overflow < o.stop_overflow);
+      d.set_fixed(m, false);
+      CHECK(check_legal(d, 100, nullptr, use));
+      CHECK((on_blockage(d) == 0) == use && check_legal(d, 100) == use);
+      if (!use) continue;
+      // The same in a region, from cells that start on a blockage.
+      const Design whole = d;
+      FlowEngines eng;
+      const Rect a{900, 900, 2600, 2600};
+      const RegionPlaceResult p = place_region_design(d, eng, o, a, nullptr).place;
+      CHECK(p.restored.empty() && p.cells > 100 && legal(d, 100) && on_blockage(d) == 0);
+    }
+  // A macro goes to the nearest place beside a blockage.
+  Design d;
+  d.set_die({0, 0, 1000, 1000});
+  d.set_row_height(10);
+  const Id a = d.add_cell("a", 100, 100, true);
+  d.move_cell(a, {410, 400});
+  d.set_hard_blockages({{400, 300, 800, 700}});
+  MacroLegalizerOptions mo;
+  mo.hard_blockages = false;
+  legalize_macros(d, mo);
+  CHECK(d.cell(a).loc == (Point{410, 400}));
+  legalize_macros(d);
+  CHECK(d.cell(a).loc == (Point{300, 400}));
+}
+
 /// A legal placement to work in: rows and sites, pads, a fixed and a movable macro.
 Design placed_design() {
   Design d = random_design(4000, 20, 100, 4000, 40, 5);
@@ -1010,11 +1178,6 @@ Design placed_design() {
 
 bool inside(const Rect& b, const Rect& a) { return b.xlo >= a.xlo && b.ylo >= a.ylo && b.xhi <= a.xhi && b.yhi <= a.yhi; }
 
-std::vector<Point> locations(const Design& d) {
-  std::vector<Point> v;
-  for (const Cell& c : d.cells()) v.push_back(c.loc);
-  return v;
-}
 
 void test_region_scope() {
   Design d = placed_design();
@@ -1147,14 +1310,26 @@ void test_legalize_region() {
   legalize_cells(all, lo);
   LegalizeStepOptions o;
   o.fence = a;
-  const LegalizeStepResult r = legalize_design(d, o);
+  o.detailed_placement = false;
+  LegalizeStepResult r = legalize_design(d, o);
   CHECK(r.legal && r.cells.failed == 0 && legal(d, 100));
+  CHECK(locations(d) == locations(all));
+  // Detailed placement stays inside, too, and also needs no other cells.
+  DetailedPlacementOptions dp;
+  dp.cells = s.cells;
+  dp.fence = a;
+  detailed_placement(all, dp);
+  o.cells = false;
+  o.detailed_placement = true;
+  r = legalize_design(d, o);
+  CHECK(r.legal && legal(d, 100) && r.hpwl_after < r.hpwl_before);
   CHECK(locations(d) == locations(all));
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
     if (s.index_of(i) < 0) CHECK(d.cell(i).loc == before[i]);
   // Nothing in the region: nothing moves (an empty list must not mean all).
   o.fence = {1450, 2250, 1750, 2550};  // inside the fixed macro
   const auto now = locations(d);
+  o.cells = true;
   CHECK(legalize_design(d, o).cells.legalized == 0 && locations(d) == now);
 }
 
@@ -1470,9 +1645,11 @@ int main() {
       {"legalize_nearest", test_legalize_nearest},
       {"legalize_padding_no_room", test_legalize_padding_no_room},
       {"legalize_cell_edges", test_legalize_cell_edges},
-      {"improve_wirelength", test_improve_wirelength},
+      {"detailed_placement", test_detailed_placement},
+      {"incremental_placement", test_incremental_placement},
       {"gp_density_region", test_gp_density_region},
       {"gp_soft_blockages", test_gp_soft_blockages},
+      {"hard_blockages", test_hard_blockages},
       {"region_scope", test_region_scope},
       {"place_region", test_place_region},
       {"legalize_region", test_legalize_region},

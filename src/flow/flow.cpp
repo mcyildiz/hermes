@@ -115,8 +115,10 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("timing_exponent", p.timing_exponent).kv("routability_interval", p.routability_interval);
   j.kv("inflation_threshold", p.inflation_threshold).kv("max_inflation", p.max_inflation);
   j.kv("routability_start_overflow", p.routability_start_overflow).kv("legalize", p.legalize);
+  j.kv("detailed_passes", p.detailed_passes).kv("detailed_max_growth", p.detailed_max_growth).kv("detailed_min_gain", p.detailed_min_gain);
+  j.kv("fix_dense_spots", p.fix_dense_spots).kv("dense_spot_rounds", p.dense_spot_rounds).kv("dense_spot_usable", p.dense_spot_usable);
   j.kv("detailed_placement", p.detailed_placement).kv("keep_placed", p.keep_placed);
-  j.kv("padding_sites", p.padding_sites);
+  j.kv("padding_sites", p.padding_sites).kv("hard_blockages", p.hard_blockages);
   j.kv("pin_density", p.pin_density).kv("pin_density_start_overflow", p.pin_density_start_overflow);
   j.kv("pin_density_interval", p.pin_density_interval).kv("pin_density_rounds", p.pin_density_rounds);
   j.kv("pin_density_window", p.pin_density_window).kv("pin_density_usable", p.pin_density_usable);
@@ -141,7 +143,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.key("pg_reserve").begin_array();
   for (double r : o.router.pg_reserve) j.value(r);
   j.end_array();
-  j.kv("pg_mar_factor", o.router.pg_mar_factor);
+  j.kv("pg_mar_factor", o.router.pg_mar_factor).kv("routing_blockages", o.router.routing_blockages);
   j.kv("stacked_via_tracks", o.router.stacked_via_tracks);
   j.kv("direct_pin_connection_gcells", o.router.direct_pin_connection_gcells).kv("direct_pin_connection_length", o.router.direct_pin_connection_length).kv("direct_pin_connection_in_dbu", o.router.direct_pin_connection_in_dbu);
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);
@@ -179,7 +181,26 @@ LegalizeStepOptions legalize_options(const Config& cfg) {
   o.macros = pl.legalize_macros;
   o.cells = pl.legalize_cells;
   o.padding_sites = pl.padding_sites;
-  o.improve_wirelength = pl.detailed_placement;
+  o.hard_blockages = pl.hard_blockages;
+  o.detailed_placement = pl.detailed_placement;
+  o.detailed = pl.detailed();
+  return o;
+}
+
+IncrementalPlaceOptions incremental_place_options(const Config& cfg, double dbu_per_micron) {
+  IncrementalPlaceOptions o;
+  o.placer = cfg.of<PlacementOptions>().placer(dbu_per_micron);
+  o.margin_rows = o.placer.incremental_margin_rows;
+  o.insert_share = o.placer.incremental_insert_share;
+  return o;
+}
+
+DenseSpotFixOptions dense_spot_options(const Config& cfg, double dbu_per_micron) {
+  DenseSpotFixOptions o;
+  o.placer = cfg.of<PlacementOptions>().placer(dbu_per_micron);
+  o.rounds = o.placer.dense_spot_rounds;
+  o.usable = o.placer.dense_spot_usable;
+  o.max_size = o.placer.pin_density_window + o.placer.pin_density_window / 4;
   return o;
 }
 

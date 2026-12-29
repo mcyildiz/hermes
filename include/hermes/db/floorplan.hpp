@@ -182,6 +182,15 @@ struct PgNetwork {
   }
 };
 
+/// A part of a routing layer where no signal wire may go (DEF BLOCKAGES LAYER).
+struct RoutingBlockage {
+  Rect box;
+  std::int32_t layer = 0;  ///< Index in Design::routing_layers().
+  Dbu rule_width = 0;      ///< As MasterShapes::Shape::rule_width.
+  Dbu spacing = -1;        ///< As MasterShapes::Shape::spacing.
+  bool operator==(const RoutingBlockage&) const = default;
+};
+
 /// Metal inside the library cells that wires must keep clear of: LEF MACRO
 /// OBS and the shapes of power/ground pins, by master. Input data, shared by
 /// the copies of a design like PgNetwork. Shapes are those of orientation N,

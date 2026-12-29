@@ -17,6 +17,8 @@ struct MacroLegalizerOptions {
   Dbu halo = 0;
   /// Snap macro y to the standard-cell row grid so row segments stay whole.
   bool snap_to_rows = true;
+  /// Keep off the design's hard placement blockages (Design::hard_blockages()).
+  bool hard_blockages = true;
 };
 
 struct MacroLegalizeResult {
@@ -80,6 +82,8 @@ struct CellLegalizerOptions {
   /// Cell weight = 1 + width_weight * width / row height (0 = all
   /// cells weigh the same; wider cells then move as easily as small ones).
   double width_weight = 0.0;
+  /// Keep off the design's hard placement blockages (Design::hard_blockages()).
+  bool hard_blockages = true;
 };
 
 /// Moves the movable standard cells to the nearest legal locations, around
@@ -117,12 +121,13 @@ Dbu padding_width(const Design& design, int sites);
 /// cells overlap, and (when `row_height > 0`) every movable std cell sits on a
 /// row: on a floorplan row span and its site grid when the design has rows,
 /// else on the grid die.ylo + k * row_height; and row neighbors keep the cell
-/// edge spacing. On failure `why` (if given) names the first violation.
-bool check_legal(const Design& design, Dbu row_height, std::string* why = nullptr);
+/// edge spacing. With `hard_blockages`, no movable cell may overlap one of
+/// the design's either. On failure `why` (if given) names the first violation.
+bool check_legal(const Design& design, Dbu row_height, std::string* why = nullptr, bool hard_blockages = true);
 /// The same for `cells` (ascending ids) only: each legal, inside `area`, and
 /// clear of the others and of `around` (region::Scope::obstacles).
 bool check_legal(const Design& design, Dbu row_height, std::span<const Id> cells, std::span<const Id> around,
-                 const Rect& area, std::string* why = nullptr);
+                 const Rect& area, std::string* why = nullptr, bool hard_blockages = true);
 
 /// How far beside a region a cell can still need a gap to one inside it
 /// (padding, cell edge spacing): region::ScopeOptions::reach.

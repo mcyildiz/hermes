@@ -1173,7 +1173,9 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("pin_density", &PlacerOptions::pin_density,
                      "Spread cells where more nets must leave an area than there are tracks.")
       .def_readwrite("legalize", &PlacerOptions::legalize)
+      .def_readwrite("hard_blockages", &PlacerOptions::hard_blockages, "Keep movable cells off the hard placement blockages of the DEF.")
       .def_readwrite("detailed_placement", &PlacerOptions::detailed_placement)
+      .def_readwrite("fix_dense_spots", &PlacerOptions::fix_dense_spots)
       .def_readwrite("keep_placed", &PlacerOptions::keep_placed,
                      "Start cells marked placed (e.g. DEF PLACED) from their current location.");
 
@@ -1194,6 +1196,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("pg_mar_factor", &GlobalRouterOptions::pg_mar_factor,
                      "A gap between PG shapes along a track is usable from 2 x end-of-line spacing + this many times "
                      "the shortest legal wire (minimum area / width).")
+      .def_readwrite("routing_blockages", &GlobalRouterOptions::routing_blockages)
       .def_readwrite("stacked_via_tracks", &GlobalRouterOptions::stacked_via_tracks,
                      "Vias take tracks on layers they pass through without a wire of their net.")
       .def_readwrite("direct_pin_connection_gcells", &GlobalRouterOptions::direct_pin_connection_gcells,

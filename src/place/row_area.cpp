@@ -1,12 +1,15 @@
 #include "row_area.hpp"
 
+#include "cell_gaps.hpp"
+
 #include <utility>
 
 namespace hermes {
 
 namespace {
 
-RowArea clipped_rows(const Design& design, const Rect& clip, bool whole_height) {
+RowArea clipped_rows(const Design& design, const Rect& clip, bool whole_height, bool hard_blockages) {
+  const std::vector<Rect> blockages = hard_blockages ? sorted_blockages(design, clip) : std::vector<Rect>{};
   std::vector<Rect> rows;
   std::vector<Dbu> ys;
   for (const Row& r : design.rows()) {
@@ -14,9 +17,23 @@ RowArea clipped_rows(const Design& design, const Rect& clip, bool whole_height) 
     if (whole_height && (b.ylo < clip.ylo || b.yhi > clip.yhi)) continue;
     const Rect c{std::max(b.xlo, clip.xlo), std::max(b.ylo, clip.ylo), std::min(b.xhi, clip.xhi), std::min(b.yhi, clip.yhi)};
     if (c.xlo >= c.xhi || c.ylo >= c.yhi) continue;
-    rows.push_back(c);
-    ys.push_back(c.ylo);
-    ys.push_back(c.yhi);
+    beside(c, blockages, [&](const Rect& p) {
+      rows.push_back(p);
+      ys.push_back(p.ylo);
+      ys.push_back(p.yhi);
+    });
+  }
+  if (design.rows().empty() && !blockages.empty()) {
+    // No rows: bands between the blockages' edges take their place.
+    std::vector<Dbu> edges{clip.ylo, clip.yhi};
+    for (const Rect& b : blockages)
+      for (const Dbu y : {b.ylo, b.yhi})
+        if (y > clip.ylo && y < clip.yhi) edges.push_back(y);
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    for (std::size_t k = 0; k + 1 < edges.size(); ++k)
+      beside({clip.xlo, edges[k], clip.xhi, edges[k + 1]}, blockages, [&](const Rect& p) { rows.push_back(p); });
+    ys = std::move(edges);
   }
   if (rows.empty()) return {clip, {}};
 
@@ -58,15 +75,19 @@ RowArea clipped_rows(const Design& design, const Rect& clip, bool whole_height) 
 
 }  // namespace
 
-RowArea row_area(const Design& design) {
-  RowArea a = clipped_rows(design, design.die(), false);
+RowArea row_area(const Design& design, bool hard_blockages) {
+  RowArea a = clipped_rows(design, design.die(), false, hard_blockages);
   if (a.rects.empty()) a.rects = {a.core};
   return a;
 }
 
-RowArea row_area(const Design& design, const Rect& area) {
-  if (design.rows().empty()) return {area, {area}};
-  return clipped_rows(design, area, true);
+RowArea row_area(const Design& design, const Rect& area, bool hard_blockages) {
+  if (design.rows().empty() && !(hard_blockages && !design.hard_blockages().empty())) return {area, {area}};
+  RowArea a = clipped_rows(design, area, true, hard_blockages);
+  if (a.rects.empty() && design.rows().empty() &&
+      std::none_of(design.hard_blockages().begin(), design.hard_blockages().end(), [&](const Rect& b) { return b.overlaps(area); }))
+    a.rects = {area};
+  return a;
 }
 
 }  // namespace hermes

@@ -15,7 +15,8 @@
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/analytic.hpp"
 #include "hermes/place/region_placer.hpp"
-#include "hermes/place/wirelength.hpp"
+#include "hermes/place/detailed_placement.hpp"
+#include "hermes/place/incremental_placer.hpp"
 #include "hermes/track/run_tracker.hpp"
 #include "density_screen.hpp"
 #include "row_area.hpp"
@@ -45,7 +46,7 @@ class NesterovPlacer {
                  const std::vector<double>& net_weight, compute::Backend& be,
                  const std::vector<double>* filler_init = nullptr, const region::Scope* scope = nullptr)
       : d_(design), opts_(opts), net_weight_(net_weight), be_(be), filler_init_(filler_init), scope_(scope),
-        rows_(scope ? row_area(design, scope->area) : row_area(design)) {
+        rows_(scope ? row_area(design, scope->area, opts.hard_blockages) : row_area(design, opts.hard_blockages)) {
     build_objects();
     build_grid();
     build_fillers();
@@ -788,6 +789,7 @@ HERMES_LOG_CHANNEL(log_gp, "place.gp");
 HERMES_LOG_CHANNEL(log_rd, "place.routability");
 HERMES_LOG_CHANNEL(log_td, "place.timing");
 HERMES_LOG_CHANNEL(log_lg, "place.legalize");
+HERMES_LOG_CHANNEL(log_dp, "place.detailed");
 }  // namespace
 
 namespace {
@@ -1020,9 +1022,29 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   }
   if (opts_.legalize && opts_.detailed_placement) {
     report(0.97, "detailed placement");
-    clock.stage("wirelength improvement");
+    clock.stage("detailed placement");
     detailed_place(design);
     design.flush();
+  }
+  const bool fix = opts_.legalize && opts_.fix_dense_spots;
+  if (router && (pin_density || screen || fix)) {
+    clock.stage("pin density check");
+    res.dense = find_dense_spots(design, *router);
+    if (fix && !res.dense.spots.empty() && !(ctl && ctl->cancelled())) {
+      report(0.98, "dense spots");
+      clock.stage("dense spots");
+      DenseSpotFixOptions fo;
+      fo.placer = opts_;
+      fo.rounds = opts_.dense_spot_rounds;
+      fo.usable = opts_.dense_spot_usable;
+      fo.max_size = opts_.pin_density_window + opts_.pin_density_window / 4;
+      DenseSpotFixResult f = hermes::fix_dense_spots(design, *router, fo, &res.dense, ctl);
+      HLOG_INFO(log_rd, "dense spots: {} cells moved out of {} areas with too few tracks, overflow of at least {:.0f} -> {:.0f}", f.moved, f.spots,
+                f.overflow_before, f.overflow_after);
+      res.dense = std::move(f.left);
+      res.dense_cells_moved = f.moved;
+    }
+    report_dense_spots(res);
   }
 
   clock.stage("final evaluation");
@@ -1038,10 +1060,6 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
     router->estimate_congestion(design, *map);
     res.overflow = map->total_overflow();
     res.max_utilization = map->max_utilization();
-    if (pin_density || screen) {
-      clock.stage("pin density check");
-      report_dense_spots(design, *router, res);
-    }
   }
   res.stages = clock.finish();
   return res;
@@ -1052,7 +1070,7 @@ void MixedSizePlacer::initial_placement(Design& design) {
   // small jitter and spreads them from there. Placed ones (input locations,
   // e.g. DEF PLACED) stay where they are when keep_placed is set.
   // TODO(hermes): quadratic (B2B) initial placement.
-  const Point c = row_area(design).core.center();
+  const Point c = row_area(design, opts_.hard_blockages).core.center();
   for (Id ci = 0; ci < static_cast<Id>(design.num_cells()); ++ci) {
     const Cell& cell = design.cells()[ci];
     if (!cell.movable()) continue;
@@ -1162,12 +1180,15 @@ bool MixedSizePlacer::update_pin_density(const Design& design, const GlobalRoute
   return changed;
 }
 
-void MixedSizePlacer::report_dense_spots(const Design& design, const GlobalRouter& router, PlacementResult& res) const {
+DenseSpots MixedSizePlacer::find_dense_spots(const Design& design, const GlobalRouter& router) const {
   const int most = opts_.pin_density_window;
   // The coarse windows rarely fit an area exactly: some with a few nets less than tracks lead to one with more.
   const DenseSpots near = router.dense_spots(design, {.max_size = most, .coarse = true, .usable = 0.85});
-  if (near.spots.empty()) return;
-  res.dense = router.dense_spots(design, {.max_size = most + most / 4, .near = near.spots});
+  if (near.spots.empty()) return {};
+  return router.dense_spots(design, {.max_size = most + most / 4, .near = near.spots});
+}
+
+void MixedSizePlacer::report_dense_spots(const PlacementResult& res) const {
   if (res.dense.spots.empty()) return;
   // The windows overlap: list the worst of each place.
   constexpr std::size_t kListed = 5;
@@ -1191,7 +1212,9 @@ void MixedSizePlacer::legalize_macros(Design& design) {
     const Cell& cell = design.cells()[ci];
     if (cell.is_macro && cell.movable()) clamp_to_die(design, ci);
   }
-  macro_result_ = hermes::legalize_macros(design);
+  MacroLegalizerOptions mo;
+  mo.hard_blockages = opts_.hard_blockages;
+  macro_result_ = hermes::legalize_macros(design, mo);
   HLOG_VERBOSE(log_lg, "macro legalization: {} moved, displacement {:.6g}",
                macro_result_.moved, macro_result_.total_displacement);
   if (macro_result_.unresolved > 0) {
@@ -1305,6 +1328,7 @@ void MixedSizePlacer::legalize_cells(Design& design) {
   // Nearest legal locations around the (now fixed) macros.
   CellLegalizerOptions lo;
   lo.padding_sites = opts_.padding_sites;
+  lo.hard_blockages = opts_.hard_blockages;
   cell_result_ = hermes::legalize_cells(design, lo);
   HLOG_VERBOSE(log_lg, "cell legalization: {} legalized ({} multi-row), displacement {:.6g}",
                cell_result_.legalized, cell_result_.multi_row, cell_result_.total_displacement);
@@ -1318,13 +1342,24 @@ void MixedSizePlacer::legalize_cells(Design& design) {
   }
 }
 
+DetailedPlacementOptions PlacerOptions::detailed() const {
+  DetailedPlacementOptions o;
+  o.padding_sites = padding_sites;
+  o.hard_blockages = hard_blockages;
+  o.max_density = target_density;
+  o.max_growth = detailed_max_growth;
+  o.passes = detailed_passes;
+  o.min_gain = detailed_min_gain;
+  return o;
+}
+
 void MixedSizePlacer::detailed_place(Design& design) {
-  // TODO(hermes): timing-aware swaps, independent-set matching.
-  WirelengthOptions wo;
-  wo.padding_sites = opts_.padding_sites;
-  const WirelengthResult r = improve_wirelength(design, wo);
-  HLOG_VERBOSE(log_lg, "wirelength improvement: {} shifts, {} swaps, HPWL {:.6g} -> {:.6g}", r.shifts, r.swaps,
-               r.hpwl_before, r.hpwl_after);
+  DetailedPlacementOptions o = opts_.detailed();
+  o.net_weight = state_.net_weight;
+  detailed_result_ = detailed_placement(design, o);
+  const DetailedPlacementResult& r = detailed_result_;
+  HLOG_INFO(log_dp, "detailed placement: HPWL {:.6g} -> {:.6g} ({:+.2f}%), {} swaps, {} moves, {} reorders, {} shifts in {} rounds", r.hpwl_before,
+            r.hpwl_after, 100.0 * (r.hpwl_after / std::max(1.0, r.hpwl_before) - 1.0), r.swaps, r.moves, r.reorders, r.shifts, r.passes);
 }
 
 void MixedSizePlacer::clamp_to_die(Design& design, Id ci) const {
@@ -1412,6 +1447,7 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
     lo.obstacles = scope.obstacles;
     lo.fence = scope.area;
     lo.padding_sites = po.padding_sites;
+    lo.hard_blockages = po.hard_blockages;
     r.legalize = legalize_cells(design, lo);
     std::string why;
     if (r.legalize.failed > 0) {
@@ -1419,15 +1455,15 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
       return finish();
     }
     if (po.detailed_placement) {
-      clock.stage("wirelength improvement");
-      WirelengthOptions wo;
-      wo.cells = scope.cells;
-      wo.fence = scope.area;
-      wo.padding_sites = po.padding_sites;
-      improve_wirelength(design, wo);  // TODO(hermes): still looks at the whole design.
+      clock.stage("detailed placement");
+      DetailedPlacementOptions dp = po.detailed();
+      dp.cells = scope.cells;
+      dp.obstacles = scope.obstacles;
+      dp.fence = scope.area;
+      detailed_placement(design, dp);
     }
     clock.stage("legality check");
-    if (!check_legal(design, legalizer_row_height(design), scope.cells, scope.obstacles, scope.area, &why)) {
+    if (!check_legal(design, legalizer_row_height(design), scope.cells, scope.obstacles, scope.area, &why, po.hard_blockages)) {
       put_back(why);
       return finish();
     }

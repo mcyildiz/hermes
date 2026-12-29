@@ -1958,6 +1958,7 @@ RouteUsageOptions usage_options(const GlobalRouterOptions& o, const BinGrid& g) 
   u.macro_blocked_layers = o.macro_blocked_layers;
   u.pg_reserve = o.pg_reserve;
   u.pg_mar_factor = o.pg_mar_factor;
+  u.routing_blockages = o.routing_blockages;
   u.stacked_via_tracks = o.stacked_via_tracks;
   return u;
 }
@@ -3643,7 +3644,7 @@ bool GlobalRouter::routes_current(const Design& design) const {
   const GlobalRouterOptions& m = s.made_with;
   if (m.bottom_routing_layer != opts_.bottom_routing_layer || m.top_routing_layer != opts_.top_routing_layer ||
       m.macro_blocked_layers != opts_.macro_blocked_layers ||
-      m.local_net_tracks != opts_.local_net_tracks || m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor ||
+      m.local_net_tracks != opts_.local_net_tracks || m.pg_reserve != opts_.pg_reserve || m.pg_mar_factor != opts_.pg_mar_factor || m.routing_blockages != opts_.routing_blockages ||
       m.stacked_via_tracks != opts_.stacked_via_tracks || m.direct_pin_connection_gcells != opts_.direct_pin_connection_gcells || m.direct_pin_connection_length != opts_.direct_pin_connection_length ||
       m.direct_pin_connection_in_dbu != opts_.direct_pin_connection_in_dbu)
     return false;
@@ -4390,6 +4391,7 @@ const OptionArea<GlobalRouterOptions> kModelOptions("db.model", "Design modeling
   o.user("pg_mar_factor", &R::pg_mar_factor,
          "Gap between PG shapes used only from 2 x end-of-line spacing + this x the shortest legal wire", at_least(0))
       .shorts({"pg_mar_factor"});
+  o.user("routing_blockages", &R::routing_blockages, "No wires on the routing blockages of the DEF (BLOCKAGES LAYER)").shorts({"routing_blockages"});
   o.user("stacked_via_tracks", &R::stacked_via_tracks, "Vias use up tracks on the layers they pass through").shorts({"stacked_via_tracks"});
   o.custom(OptionLevel::User, "pg_reserve", "list",
            [](R& r, const OptionValue& v) {

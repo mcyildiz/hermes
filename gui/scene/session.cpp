@@ -43,6 +43,7 @@ std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOpti
   o.macro_blocked_layers = router.macro_blocked_layers;
   o.pg_reserve = router.pg_reserve;
   o.pg_mar_factor = router.pg_mar_factor;
+  o.routing_blockages = router.routing_blockages;
   o.stacked_via_tracks = router.stacked_via_tracks;
   LayerStack st = layer_stack_for(d, o);
   // Same GCell grid as the global router.
@@ -115,6 +116,7 @@ bool Session::check_free(std::string* why) const {
 void Session::install(std::unique_ptr<Loaded> l) {
   // The previous design's snapshots stay valid for whoever holds them.
   pub_.reset();
+  engines_.reset();  // follows the design
   design_ = std::move(l->design);
   pub_ = std::move(l->pub);
   tech_ = std::move(l->tech);
@@ -134,6 +136,7 @@ void Session::install(std::unique_ptr<Loaded> l) {
   engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
   engines_->clock_period_ps = config_.of<TimingOptions>().clock_period_ps;
   engines_->wire_delay_ps_per_dbu = config_.of<TimingOptions>().wire_delay_ps_per_dbu;
+  engines_->incremental.attach(*design_);
   undo_.clear();
   ++generation_;
 }

@@ -4,6 +4,7 @@
 // wirelength.cpp). Internal to src/place.
 
 #include <algorithm>
+#include <vector>
 
 #include "hermes/db/design.hpp"
 
@@ -19,6 +20,28 @@ inline Dbu row_floor(Dbu y, Dbu y0, Dbu rh) {
 inline Dbu row_ceil(Dbu y, Dbu y0, Dbu rh) {
   const Dbu f = row_floor(y, y0, rh);
   return f == y ? f : f + rh;
+}
+
+/// The hard blockages that overlap `area`, by xlo.
+inline std::vector<Rect> sorted_blockages(const Design& design, const Rect& area) {
+  std::vector<Rect> out;
+  for (const Rect& b : design.hard_blockages())
+    if (b.overlaps(area)) out.push_back(b);
+  std::sort(out.begin(), out.end(), [](const Rect& a, const Rect& b) { return a.xlo < b.xlo; });
+  return out;
+}
+/// Calls f(part) for the parts of row piece `r` beside the blockages
+/// (sorted_blockages()).
+template <class F>
+void beside(const Rect& r, const std::vector<Rect>& blockages, F&& f) {
+  Dbu x = r.xlo;
+  for (const Rect& b : blockages) {
+    if (b.xlo >= r.xhi) break;
+    if (b.xhi <= x || b.ylo >= r.yhi || b.yhi <= r.ylo) continue;
+    if (b.xlo > x) f(Rect{x, r.ylo, b.xlo, r.yhi});
+    x = b.xhi;
+  }
+  if (x < r.xhi) f(Rect{x, r.ylo, r.xhi, r.yhi});
 }
 
 /// Gap that must stay free between two neighbors in a row, without padding.

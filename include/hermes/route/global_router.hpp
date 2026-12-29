@@ -83,6 +83,7 @@
 #include "hermes/par/stage_clock.hpp"
 #include "hermes/place/congestion.hpp"
 #include "hermes/route/pin_density.hpp"
+#include "hermes/route/route_demand.hpp"
 #include "hermes/route/route_graph.hpp"
 #include "hermes/route/route_shapes.hpp"
 #include "hermes/route/route_usage.hpp"
@@ -301,6 +302,11 @@ class GlobalRouter {
   /// Fast routability estimate used inside placement (RUDY, converted to
   /// tracks when the map is in tracks).
   void estimate_congestion(const Design& design, CongestionMap& map) const;
+  /// A quick look at where the wires will go: the L and Z routes of the pattern
+  /// stage on a grid of its own, of square GCells `gcell_rows` rows high (0, or
+  /// a grid in the design: the router's own). No rip-up and reroute, no
+  /// detours, no layers, no timing. The routes of this router are not touched.
+  RouteDemand pattern_demand(const Design& design, double gcell_rows = 0.0) const;
   /// Spots where more nets must leave than there are tracks, with the cells
   /// where they are now, on the router's GCells and empty layers. Needs no
   /// routes and does not look at them. See pin_density.hpp.

@@ -1023,7 +1023,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   if (opts_.legalize && opts_.detailed_placement) {
     report(0.97, "detailed placement");
     clock.stage("detailed placement");
-    detailed_place(design);
+    detailed_place(design, router);
     design.flush();
   }
   const bool fix = opts_.legalize && opts_.fix_dense_spots;
@@ -1350,12 +1350,16 @@ DetailedPlacementOptions PlacerOptions::detailed() const {
   o.max_growth = detailed_max_growth;
   o.passes = detailed_passes;
   o.min_gain = detailed_min_gain;
+  o.congestion_weight = detailed_congestion_weight;
+  o.congestion_start = detailed_congestion_start;
   return o;
 }
 
-void MixedSizePlacer::detailed_place(Design& design) {
+void MixedSizePlacer::detailed_place(Design& design, const GlobalRouter* router) {
   DetailedPlacementOptions o = opts_.detailed();
   o.net_weight = state_.net_weight;
+  if (router && opts_.detailed_congestion)
+    o.congestion = [&](const Design& d) { return router->pattern_demand(d, opts_.detailed_congestion_rows); };
   detailed_result_ = detailed_placement(design, o);
   const DetailedPlacementResult& r = detailed_result_;
   HLOG_INFO(log_dp, "detailed placement: HPWL {:.6g} -> {:.6g} ({:+.2f}%), {} swaps, {} moves, {} reorders, {} shifts in {} rounds", r.hpwl_before,

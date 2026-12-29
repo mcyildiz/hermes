@@ -49,6 +49,10 @@ from ._hermes import (  # noqa: F401
     set_compute_backend,
     set_num_threads,
     time_design,
+    OptOptions,
+    OptResult,
+    opt_operations,
+    optimize_design,
     timing_engines,
     track,
 )

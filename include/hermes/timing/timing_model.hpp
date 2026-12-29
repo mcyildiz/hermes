@@ -107,6 +107,10 @@ class TimingModel {
   /// another slew does to the delay of the cell behind it, not further.
   /// `master`: with the checks of this one of alternatives() at the sink.
   virtual float slack(Id sink, const Signal& s, Id master = kInvalidId) const = 0;
+  /// What this signal does to other paths: the slowest edge at an input of a
+  /// gate gives the slew behind it, also for paths through another input. ps
+  /// of slack below `target` they lose, about; 0 if nothing.
+  virtual float harm(Id sink, const Signal& s, double target) const = 0;
 };
 
 }  // namespace hermes

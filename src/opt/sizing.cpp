@@ -45,7 +45,8 @@ struct Surroundings {
   }
 
   /// Slacks around the cell if it were `master`. False: it cannot drive its load.
-  bool with(const OptContext& c, Id cell, Id master, bool registers, Slacks& out) {
+  /// `as_is`: it is that already, whatever its load.
+  bool with(const OptContext& c, Id cell, Id master, bool registers, Slacks& out, bool as_is = false) {
     const TimingModel& m = *c.model;
     (void)cell;
     thread_local TimingModel::Wires w;
@@ -62,16 +63,16 @@ struct Surroundings {
       for (std::size_t i = 1; i < n.net.pins.size(); ++i)
         if (n.own[i]) n.net.at[i].cap = m.pin_cap(n.net.pins[i], master);
       m.wires(n.net.at, n.cls, w);
-      if (n.out && std::max(w.load.total(0), w.load.total(1)) > m.max_load(master)) return false;
+      if (!as_is && n.out && std::max(w.load.total(0), w.load.total(1)) > m.max_load(master)) return false;
       if (!(n.out ? m.drive(n.net.pins[0], master, changed, w.load, drv) : m.drive(n.net.pins[0], kInvalidId, {}, w.load, drv))) continue;
       for (std::size_t i = 1; i < n.net.pins.size(); ++i) {
         m.at_sink(drv, &w.tau[(i - 1) * 2], at);
         const Id p = n.net.pins[i];
         if (!n.own[i]) {
-          out.add(m.slack(p, at), c.options.target_slack);
+          out.add(m, p, at, c.options.target_slack);
           continue;
         }
-        if (registers) out.add(m.slack(p, at, master), c.options.target_slack);  // its own checks
+        if (registers) out.add(m, p, at, c.options.target_slack, master);  // its own checks
         if (n.out) continue;
         kept[used] = at;
         changed.push_back({p, &kept[used++]});
@@ -124,7 +125,7 @@ class Sizing : public OptOperation {
       if (!c.usable(m) || (!up_ && grow >= 0) || !d.can_swap_master(cell, m)) continue;
       if (!ready) {
         if (!s.read(c, cell)) return false;
-        s.with(c, cell, now, registers, was);  // whatever its load is
+        s.with(c, cell, now, registers, was, true);
         if (up_ && was.negative >= 0) return false;
         ready = true;
       }

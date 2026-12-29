@@ -154,11 +154,14 @@ class ReleaseLayers : public OptOperation {
 
   bool evaluate(const OptContext& c, Id id, OptChange& best) const override {
     thread_local NetPins net;
-    if (!net.read(c, id) || net.sinks() == 0) return false;
+    if (!net.read(c, id)) return false;
     TimingModel::Wires w;
     Signal drv;
     Slacks was, is;
-    if (!as_it_is(c, net, wires_of(c, id), w, drv, was) || !as_it_is(c, net, c.model->wire_class(), w, drv, is) || !affordable(c.options, was, is)) return false;
+    // A net that no constraint is on, or that goes nowhere, needs no layers.
+    if (net.sinks() > 0 && as_it_is(c, net, wires_of(c, id), w, drv, was) && was.worst < std::numeric_limits<float>::infinity() &&
+        (!as_it_is(c, net, c.model->wire_class(), w, drv, is) || !affordable(c.options, was, is)))
+      return false;
     // The tracks it gives back.
     best.score = 1.0;
     for (const auto& p : net.at) best.score = std::max(best.score, static_cast<double>(std::abs(p.at.x - net.at[0].at.x) + std::abs(p.at.y - net.at[0].at.y)) * c.um);

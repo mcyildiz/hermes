@@ -246,6 +246,8 @@ std::uint64_t place_key(const Design& d, Id net) {
   }
   const Net& n = d.nets()[static_cast<std::size_t>(net)];
   const auto range = static_cast<std::uint64_t>(n.min_layer + 1) << 8 | static_cast<std::uint64_t>(n.max_layer + 1);
+  // The last pin's position is mostly in the low bits: up with it.
+  h = (h ^ (h >> 32)) * 0x9E3779B97F4A7C15ULL;
   return (h & ~kRangeBits) | range;
 }
 

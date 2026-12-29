@@ -69,7 +69,7 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
   if (opts.run_routing) {
     t0 = std::chrono::steady_clock::now();
     if (ctl) ctl->begin_stage("global route", 0.85, 0.95);
-    const RouteStepResult gr = global_route_design(design, eng, RouteMode::Full, ctl);
+    const RouteStepResult gr = global_route_design(design, eng, rep.optimization.ran ? RouteMode::Auto : RouteMode::Full, ctl);  // else other wires than timing was optimized for
     rep.global_route = gr.stats;
     rep.runtime.push_back(gr.runtime);
     rep.stage_seconds.emplace_back("global route", seconds_since(t0));

@@ -88,12 +88,12 @@ bool improved(const TimingSummary& a, const TimingSummary& b) {
 /// Not worse, but for noise.
 bool as_good(const TimingSummary& a, const TimingSummary& b, double target) {
   const double floor = std::min(b.worst_slack, target);
-  return a.tns >= b.tns - 0.01 && a.worst_slack >= floor - 0.01;
+  return a.tns >= b.tns - 0.01 - 1e-4 * std::abs(b.tns) && a.worst_slack >= floor - 0.01;
 }
 
 class Runner {
  public:
-  Runner(Design& d, const OptOptions& o, const OptHooks& h, RunControl* ctl) : hooks_(h), c_{d, o} { c_.ctl = ctl; }
+  Runner(Design& d, const OptOptions& o, const OptHooks& h, RunControl* ctl) : hooks_(h), c_{.design = d, .options = o} { c_.ctl = ctl; }
 
   OptResult run() {
     OptResult r;
@@ -340,6 +340,7 @@ class Runner {
     };
     std::unordered_map<Id, Known> known;
     const auto near_change = [&](Id t) { nothing.erase(t), known.erase(t); };
+    constexpr int kTries = 16;
     for (int round = 0; round < o.rounds && !cancelled(); ++round) {
       // Try everything.
       const auto t1 = Clock::now();
@@ -395,48 +396,54 @@ class Runner {
       if (batch.empty()) break;
       ++s.batches;
 
-      // Apply them, look at the timing, and take back what did no good.
-      bool kept = false;
+      // Apply them and look at the timing. If that is no better, take them back
+      // and try the two halves, those first that did well where they are; a bad
+      // change is soon alone.
       const TimingSummary start = now;
-      for (int attempt = 0; attempt < 5 && !batch.empty() && !cancelled(); ++attempt) {
+      std::vector<OptChange> done;
+      std::vector<std::vector<OptChange>> todo;
+      todo.push_back(std::move(batch));
+      for (int tries = 0; !todo.empty() && !cancelled(); ++tries) {
+        std::vector<OptChange> part = std::move(todo.back());
+        todo.pop_back();
+        if (tries >= kTries) {  // the rest has had its chance
+          for (const OptChange& x : part) blocked.insert(x.target);
+          s.undone += part.size();
+          continue;
+        }
         std::vector<Sinks> before;
-        for (const OptChange& x : batch) before.push_back(sinks(x));
+        for (const OptChange& x : part) before.push_back(sinks(x));
+        const TimingSummary was = now;
         Transaction undo(d);
-        for (const OptChange& x : batch) op.apply(c_, x);
+        for (const OptChange& x : part) op.apply(c_, x);
         if (o.place == "batch" && hooks_.place) hooks_.place();
         update();
         now = c_.sta->summary();
-        if (op.for_timing() ? improved(now, start) : as_good(now, start, o.target_slack)) {
+        if (op.for_timing() ? improved(now, was) : as_good(now, was, o.target_slack)) {
           undo.commit();
-          kept = true;
-          break;
+          std::move(part.begin(), part.end(), std::back_inserter(done));
+          continue;
         }
-        // Which ones did not do what they should have?
+        HLOG_DEBUG_ID(log_opt, "OPT-0001", "{}: {} changes undone: worst slack {:.3f} -> {:.3f} ps, TNS {:.2f} -> {:.2f} ps", name, part.size(), was.worst_slack,
+                      now.worst_slack, was.tns, now.tns);
         std::vector<std::pair<double, std::size_t>> gains;
-        for (std::size_t i = 0; i < batch.size(); ++i) gains.push_back({gain(before[i]), i});
+        for (std::size_t i = 0; i < part.size(); ++i) gains.push_back({gain(before[i]), i});
         undo.rollback();
         update();
         now = c_.sta->summary();
-        std::vector<OptChange> again;
-        std::sort(gains.begin(), gains.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-        const std::size_t most = batch.size() / 2;
-        std::vector<std::uint8_t> keep(batch.size(), 0);
-        for (std::size_t k = 0; k < gains.size(); ++k)
-          if (k < most && (op.for_timing() ? gains[k].first > 0 : gains[k].first > -1e-3)) keep[gains[k].second] = 1;
-        for (std::size_t i = 0; i < batch.size(); ++i) {
-          if (keep[i]) {
-            again.push_back(std::move(batch[i]));
-          } else {
-            blocked.insert(batch[i].target);
-            ++s.undone;
-          }
+        if (part.size() == 1) {
+          blocked.insert(part[0].target);
+          ++s.undone;
+          continue;
         }
-        batch = std::move(again);
+        std::sort(gains.begin(), gains.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        std::vector<OptChange> good, bad;
+        for (std::size_t k = 0; k < gains.size(); ++k) (2 * k < gains.size() ? good : bad).push_back(std::move(part[gains[k].second]));
+        todo.push_back(std::move(bad));
+        todo.push_back(std::move(good));
       }
-      if (!kept) {
-        for (const OptChange& x : batch) blocked.insert(x.target);
-        continue;
-      }
+      batch = std::move(done);
+      if (batch.empty()) continue;
       s.changes += batch.size();
       for (const OptChange& x : batch) {
         c_.area_left -= x.area;

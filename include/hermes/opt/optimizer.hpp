@@ -48,11 +48,12 @@ namespace hermes {
 struct OptOptions {
   /// Operations, "place" (legal places for changed cells), "route" (new routes
   /// for changed nets) and "timing" (a line in the log), in this order.
-  std::vector<std::string> steps{"assign_layers", "size_up", "buffer", "size_up", "remove_buffers", "size_down", "place", "size_up", "place"};
+  std::vector<std::string> steps{"remove_buffers", "size_down", "assign_layers", "size_up", "buffer", "size_up", "remove_buffers",
+                                 "size_down",      "place",     "route",         "size_up", "buffer", "place",   "route"};
   /// When to place and route besides that: "never", "step" (after each operation) or "batch" (after each batch of changes).
   std::string place = "never", route = "never";
   std::vector<std::string> dont_use;     ///< Library cells not to pick; '*' and '?' allowed.
-  double target_slack = 0.0;             ///< ps. Slack below this is worked on.
+  double target_slack = 3.0;             ///< ps. Slack below this is worked on; a little more than 0, as routing changes timing.
   double keep_slack = 10.0;              ///< ps. size_down, remove_buffers and release_layers leave this much.
   double spend_slack = 0.25;             ///< ... and take at most this share of the slack in one change.
   double area_price = 2.0;               ///< Slack (ps, summed over the nets around) that 1 um^2 must bring.

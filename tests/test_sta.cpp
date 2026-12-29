@@ -637,7 +637,10 @@ void test_flow_with_files() {
   eng.timing.routed_wires = true;
   n.d.move_cell(3, {0, 0});
   n.d.flush();
-  CHECK(time_design(n.d, eng).model.find("estimated") != std::string::npos);  // the routes are old
+  // Only the moved cell's nets are estimated until they are routed again.
+  const TimingStepResult c = time_design(n.d, eng);
+  CHECK(c.model.find("routed") != std::string::npos);
+  CHECK(!eng.router.route_is_current(n.d, n.d.pin(n.d.cell_pins(3)[0]).net) && eng.router.route_is_current(n.d, n.d.pin(n.d.cell_pins(4)[0]).net));
   eng.timing.engine = "none";
   CHECK(!time_design(n.d, eng).ran && eng.sta(n.d) == nullptr);
   fs::remove_all(dir);

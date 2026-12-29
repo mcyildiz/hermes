@@ -61,7 +61,7 @@ StaEngine* FlowEngines::sta(const Design& design) {
   }
   if (!sta_) return nullptr;
   // 0: estimated wires. Else the same for nets whose pins or layers changed since they were routed.
-  const std::uint64_t want = timing.routed_wires && router.complete() && routed_version != 0 ? route_serial_ + 1 : 0;
+  const std::uint64_t want = timing.routed_wires && router.complete() ? route_serial_ + 1 : 0;
   if (want != wires_serial_) {
     sta_->set_wires(want ? wires_.get() : nullptr);
     wires_serial_ = want;
@@ -303,10 +303,19 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
   OptHooks h;
   h.timing = [&] { return eng.sta(design); };
   h.place = [&] {
-    const IncrementalPlaceResult r = incremental_place_design(design, eng, {}, place, ctl).place;
+    // Without the runtime reports of the steps: this can be after each batch.
+    const IncrementalPlaceResult r = eng.incremental.update(design, place, ctl);
     if (r.failed > 0) HLOG_WARN(log_step, "{} cells without a legal place", r.failed);
   };
-  h.route = [&] { global_route_design(design, eng, RouteMode::Auto, ctl); };
+  h.route = [&] {
+    if (!eng.router.complete()) {
+      global_route_design(design, eng, RouteMode::Full, ctl);
+      return;
+    }
+    const RerouteResult r = eng.router.update(design, ctl);
+    eng.routes_changed();
+    if (!r.cancelled) eng.routed_version = design.version();
+  };
   h.usage = [&]() -> std::shared_ptr<const RouteUsage3D> {
     if (!eng.router.complete()) {
       HLOG_INFO(log_step, "no routes yet: routing the design first, for its congestion map");

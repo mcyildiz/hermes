@@ -19,6 +19,11 @@ struct Slacks {
     worst = std::min(worst, slack);
     negative += std::min(0.0, static_cast<double>(slack) - target);
   }
+  /// A sink with this signal, and what that does to paths through other pins of its cell.
+  void add(const TimingModel& m, Id sink, const Signal& s, double target, Id master = kInvalidId) {
+    add(m.slack(sink, s, master), target);
+    negative -= m.harm(sink, s, target);
+  }
 };
 
 inline std::size_t idx(Id i) { return static_cast<std::size_t>(i); }
@@ -57,7 +62,7 @@ inline Slacks sinks_of(const TimingModel& m, const NetPins& net, const TimingMod
   Slacks r;
   for (std::size_t i = 1; i < net.pins.size(); ++i) {
     m.at_sink(at_driver, &w.tau[(i - 1) * 2], s);
-    r.add(m.slack(net.pins[i], s), target);
+    r.add(m, net.pins[i], s, target);
   }
   return r;
 }

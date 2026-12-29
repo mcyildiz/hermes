@@ -125,7 +125,7 @@ bool with_buffers(const OptContext& c, const NetPins& net, const TimingModel::Wi
     if (!(cell ? m.drive(*cell, in[k - 1], w.load, drv) : m.drive(net.pins[0], kInvalidId, {}, w.load, drv))) return false;
     for (std::size_t i = 0; i < what.size(); ++i) {
       m.at_sink(drv, &w.tau[i * 2], s);
-      if (what[i] >= 0) out.add(m.slack(net.pins[static_cast<std::size_t>(what[i])], s), c.options.target_slack);
+      if (what[i] >= 0) out.add(m, net.pins[static_cast<std::size_t>(what[i])], s, c.options.target_slack);
       else in[static_cast<std::size_t>(-1 - what[i])] = s;
     }
   }
@@ -431,7 +431,7 @@ class Unbuffering : public OptOperation {
     for (std::size_t i = 1; i < a.pins.size(); ++i) {
       m.at_sink(drv, &w.tau[(i - 1) * 2], s);
       if (a.pins[i] == in) at_in = s;
-      else was.add(m.slack(a.pins[i], s), c.options.target_slack);
+      else was.add(m, a.pins[i], s, c.options.target_slack);
     }
     m.wires(b.at, wires_of(c, to), w);
     const TimingModel::Changed changed{in, &at_in};

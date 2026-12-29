@@ -1426,6 +1426,33 @@ struct GraphSta::State : DesignListener {
     return w;
   }
 
+  float harm(Id sink, const Signal& x, double target) const {
+    // Part of a change of slew that the next stage turns into delay.
+    constexpr float kPart = 0.25f;
+    const std::uint16_t q = lib_pin[idx(sink)];
+    if (q == 0xffff) return 0.0f;
+    const Side& s = side[0];
+    const Design& d = *seen;
+    const std::size_t k = timing_values(), c = idx(d.pins()[idx(sink)].cell), l = static_cast<std::size_t>(cell_lib[c]);
+    float sum = 0.0f;
+    for (std::uint32_t i = info[l].from_begin[q]; i < info[l].from_begin[q + 1u]; ++i) {
+      const TimingArc& a = lib->cells[l].arcs[info[l].from_arcs[i]];
+      const float in = x.slew[a.in_rise];
+      const Id out = pin_of[pin_base[c] + a.to];
+      if (out == kInvalidId || in < 0 || in <= s.slew[idx(sink) * 2 + a.in_rise] || is_off(c, info[l].from_arcs[i])) continue;
+      const Id n = net_of(d, out);
+      if (n == kInvalidId || driver[idx(n)] != out || level[idx(n)] < 0) continue;
+      const float now = s.slew[idx(out) * 2 + a.out_rise];
+      const float more = now < 0 ? 0.0f : kPart * (lib->worst(a.slew[0], in, s.load[idx(n)].total(a.out_rise)) - now);
+      if (more <= 0) continue;
+      float left = kInf;
+      for (std::size_t g = a.out_rise; g < k; g += 2)
+        if (const float r = s.need[idx(out) * k + g], t = s.arrival[idx(out) * k + g]; std::isfinite(r) && std::isfinite(t)) left = std::min(left, r - t);
+      sum += std::clamp(static_cast<float>(target) - (left - more), 0.0f, more);
+    }
+    return sum;
+  }
+
   struct Model final : TimingModel {
     const State& s;
     explicit Model(const State& state) : s(state) {}
@@ -1444,6 +1471,7 @@ struct GraphSta::State : DesignListener {
     bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const override { return s.drive(b, in, load, out); }
     void at_sink(const Signal& drv, const float* tau, Signal& out) const override { s.at_sink(drv, tau, out); }
     float slack(Id sink, const Signal& x, Id master) const override { return s.slack(sink, x, master); }
+    float harm(Id sink, const Signal& x, double target) const override { return s.harm(sink, x, target); }
     double shortest_period() const override {
       double p = 0.0;
       for (const SdcClock& c : s.sdc.clocks)

@@ -54,6 +54,12 @@ add_library(hermes_core
   src/db/snapshot.cpp
   src/db/synthetic.cpp
   src/timing/sta.cpp
+  src/timing/wire_delay_sta.cpp
+  src/timing/graph_sta.cpp
+  src/timing/net_delay.cpp
+  src/timing/liberty.cpp
+  src/timing/sdc.cpp
+  src/timing/tcl.cpp
   src/place/congestion.cpp
   src/place/density_screen.cpp
   src/place/electrostatics.cpp
@@ -110,6 +116,19 @@ if(SQLite3_FOUND)
 else()
   message(STATUS "hermes: SQLite not found, building without the local run database")
   target_compile_definitions(hermes_core PRIVATE HERMES_HAVE_SQLITE=0)
+endif()
+
+# Liberty files are often gzipped (system library everywhere; Linux: zlib1g-dev).
+option(HERMES_WITH_ZLIB "Read .lib.gz files (zlib)" ON)
+if(HERMES_WITH_ZLIB)
+  find_package(ZLIB QUIET)
+endif()
+if(ZLIB_FOUND)
+  target_link_libraries(hermes_core PRIVATE ZLIB::ZLIB)
+  target_compile_definitions(hermes_core PRIVATE HERMES_HAVE_ZLIB=1)
+else()
+  message(STATUS "hermes: zlib not found, .lib.gz files cannot be read")
+  target_compile_definitions(hermes_core PRIVATE HERMES_HAVE_ZLIB=0)
 endif()
 
 # Build version string (git describe, or a hash of the sources), refreshed on every build.
@@ -348,6 +367,11 @@ if(HERMES_BUILD_TESTS)
   target_link_libraries(hermes_route_tests PRIVATE hermes::core)
   add_test(NAME hermes_route_tests COMMAND hermes_route_tests)
 
+  add_executable(hermes_sta_tests tests/test_sta.cpp)
+  target_link_libraries(hermes_sta_tests PRIVATE hermes::core)
+  target_include_directories(hermes_sta_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME hermes_sta_tests COMMAND hermes_sta_tests)
+
   add_executable(hermes_gui_tests tests/test_gui.cpp)
   target_link_libraries(hermes_gui_tests PRIVATE hermes_gui_scene)
   add_test(NAME hermes_gui_tests COMMAND hermes_gui_tests)
@@ -394,4 +418,6 @@ if(HERMES_BUILD_BENCH)
   target_link_libraries(hermes_qor_bench PRIVATE hermes::core)
   add_executable(hermes_route_bench bench/route_bench.cpp)
   target_link_libraries(hermes_route_bench PRIVATE hermes::core)
+  add_executable(hermes_sta_bench bench/sta_bench.cpp)
+  target_link_libraries(hermes_sta_bench PRIVATE hermes::core)
 endif()

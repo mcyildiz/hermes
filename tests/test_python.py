@@ -139,3 +139,42 @@ def test_snapshot_and_incremental_hpwl():
     d.move_cell(1, hermes.Point(0, 0))
     d.flush()
     assert boxes.total_hpwl() == d.total_hpwl() and boxes.last_refresh_count == 1
+
+
+def test_timing_engines(tmp_path):
+    names = [n for n, _ in hermes.timing_engines()]
+    assert {"none", "wire", "graph"} <= set(names)
+    d = build_design()
+    o = hermes.TimingOptions()
+    o.engine = "none"
+    assert not hermes.time_design(d, o).ran
+    o.engine = "wire"
+    o.clock_period_ps = 1
+    r = hermes.time_design(d, o)
+    assert r.ran and r.engine == "wire" and r.wns_ps < 0
+
+    (tmp_path / "x.lib").write_text("""library(x) { time_unit : "1ps"; capacitive_load_unit(1, ff);
+      cell(BUF) { pin(A) { direction : input; capacitance : 1; }
+        pin(Y) { direction : output; function : "A"; timing() { related_pin : "A"; timing_sense : positive_unate;
+          cell_rise(scalar) { values("10"); } cell_fall(scalar) { values("12"); }
+          rise_transition(scalar) { values("5"); } fall_transition(scalar) { values("5"); } } } } }""")
+    (tmp_path / "x.sdc").write_text("create_clock -name c -period 100\nset_input_delay 20 -clock c a\nset_output_delay 30 -clock c z\n")
+    d = hermes.Design("t")
+    d.die = hermes.Rect(0, 0, 10000, 10000)
+    u = d.add_cell("u", 100, 100)
+    d.set_cell_master(u, "BUF")
+    a, z = d.add_net("a"), d.add_net("z")
+    d.connect(-1, a, "a", dir=hermes.PinDir.Output)
+    d.connect(u, a, "A")
+    d.connect(u, z, "Y", dir=hermes.PinDir.Output)
+    d.connect(-1, z, "z")
+    o.engine = "graph"
+    o.liberty = [str(tmp_path / "*.lib")]
+    o.sdc = str(tmp_path / "x.sdc")
+    o.wire_cap_ff_per_um = o.wire_res_kohm_per_um = 1e-9
+    r = hermes.time_design(d, o)
+    assert r.setup.endpoints == 1 and r.setup.worst_slack == pytest.approx(100 - 30 - 20 - 12, abs=0.01)
+    assert [p.pin for p in r.paths[0].points] == ["a", "u/A", "u/Y", "z"]
+    o.sdc = str(tmp_path / "none.sdc")
+    with pytest.raises(RuntimeError, match="none.sdc"):
+        hermes.time_design(d, o)

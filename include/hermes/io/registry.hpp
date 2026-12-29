@@ -24,6 +24,9 @@
 //          lef    cells/*.lef          '*' and '?' allowed in the file name)
 //          def    design.def
 //          option def.allow_unknown_macros=1
+//          lib    cells.lib.gz        (timing: Liberty files, constraints and
+//          sdc    design.sdc           wire RC. Not read here: the tools take
+//          rc     setRC.tcl            them as defaults of sta.user.*)
 //   2. Otherwise every reader looks at the files and proposes what it would
 //      read (LEF: technology LEFs first, then the others by name). Exactly
 //      one proposal is read. None, or several (e.g. two DEFs, or a DEF and a
@@ -65,6 +68,7 @@ struct InputPlan {
   std::vector<InputItem> items;
   Options options;                 ///< From manifest "option" lines.
   std::string origin;              ///< "manifest ...", "detected in ...", "file ..."
+  std::vector<InputItem> timing;   ///< Files for the timing engine ("lib", "sdc", "rc"); no reader reads them.
   std::vector<std::string> paths(std::string_view role) const;
   std::string describe() const;    ///< One line per item, for logs.
 };

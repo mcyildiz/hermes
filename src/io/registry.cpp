@@ -414,7 +414,8 @@ std::vector<std::string> InputPlan::paths(std::string_view role) const {
 
 std::string InputPlan::describe() const {
   std::string s = format + " (" + origin + "):";
-  for (const auto& it : items) s += "\n    " + it.role + "  " + it.path;
+  for (const auto* list : {&items, &timing})
+    for (const auto& it : *list) s += "\n    " + it.role + "  " + it.path;
   return s;
 }
 
@@ -502,6 +503,7 @@ InputPlan read_manifest(const std::string& path, const Registry& reg) {
     } else if (key == "option") {
       plan.options.set(rest);
     } else {
+      auto& items = key == "lib" || key == "sdc" || key == "rc" ? plan.timing : plan.items;
       const fs::path rel(std::string{rest});
       const fs::path full = rel.is_absolute() ? rel : dir / rel;
       const std::string fname = full.filename().string();
@@ -514,10 +516,10 @@ InputPlan read_manifest(const std::string& path, const Registry& reg) {
           }
         }
         if (hits.empty()) fail("no file matches '" + std::string(rest) + "'");
-        for (const auto& p : hits) plan.items.push_back({std::string(key), p.string()});
+        for (const auto& p : hits) items.push_back({std::string(key), p.string()});
       } else {
         if (!fs::exists(full)) fail("file not found: " + full.string());
-        plan.items.push_back({std::string(key), full.string()});
+        items.push_back({std::string(key), full.string()});
       }
     }
   }

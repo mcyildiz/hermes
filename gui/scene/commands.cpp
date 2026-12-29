@@ -135,8 +135,7 @@ std::string keep_options(CommandContext& c, const StepArgs& st) {
 }
 
 void set_timing(FlowEngines& eng, const Config& cfg) {
-  eng.clock_period_ps = cfg.of<TimingOptions>().clock_period_ps;
-  eng.wire_delay_ps_per_dbu = cfg.of<TimingOptions>().wire_delay_ps_per_dbu;
+  eng.timing = cfg.of<TimingOptions>();
 }
 
 /// "x0,y0,x1,y1" in microns.
@@ -279,8 +278,30 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
 }
 
 std::string timing_text(const TimingStepResult& t) {
-  return std::format("timing: WNS {:.2f} ps, TNS {:.2f} ps (clock {:g} ps; placeholder wire-delay STA)", t.wns_ps,
-                     t.tns_ps, t.clock_period_ps);
+  if (!t.ran) return "timing is off (sta.user.engine = none; graph uses Liberty and SDC)";
+  const auto line = [](const TimingSummary& s) {
+    return std::format("worst slack {:.2f} ps, TNS {:.2f} ps, {} of {} endpoints fail", s.worst_slack, s.tns, s.violations, s.endpoints);
+  };
+  if (t.setup.endpoints == 0 && !t.hold) return std::format("timing: WNS {:.2f} ps, TNS {:.2f} ps ({})", t.wns_ps, t.tns_ps, t.model);
+  std::string s = std::format("timing: {} ({})", line(t.setup), t.model);
+  if (t.hold) s += "\n  hold: " + line(*t.hold);
+  return s;
+}
+
+/// The worst paths, one line per pin.
+std::string path_text(const TimingStepResult& t) {
+  std::string s;
+  for (const TimingStepResult::Path& p : t.paths) {
+    s += std::format("\npath with slack {:.2f} ps: arrival {:.2f}, required {:.2f}\n     arrival     delay      slew", p.slack,
+                     p.required - p.slack, p.required);
+    double last = p.points.empty() ? 0.0 : p.points.front().arrival;
+    for (const TimingStepResult::PathPoint& x : p.points) {
+      s += std::format("\n  {:10.2f}{:10.2f}{:10.2f}  {} {}{}", x.arrival, x.arrival - last, x.slew, x.rise ? "rise" : "fall", x.pin,
+                       x.master.empty() ? "" : " (" + x.master + ")");
+      last = x.arrival;
+    }
+  }
+  return s;
 }
 
 std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
@@ -637,20 +658,21 @@ CommandRegistry::CommandRegistry() {
          return ok("global route started in the background" + in_region(region, s) + keep_options(c, st));
        }});
 
-  add({"timing", "[clock=PS]",
-       "Static timing on the current placement; prints WNS/TNS. clock sets the clock period for this and later "
-       "steps (placeholder wire-delay STA until a Liberty engine exists)",
+  add({"timing", "[engine=none|wire|graph] [hold=1] [paths=N] [clock=PS]",
+       "Static timing on the current placement, or on the global routes if they are up to date; prints the worst slack, "
+       "TNS and the worst paths. engine=graph reads Liberty (sta.user.liberty) and SDC (sta.user.sdc) files; wire is a "
+       "placeholder (delay = wire length, clock = its period); none turns timing off for all steps",
        false, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"clock", "wire_delay"}, {"sta"}, {}, st, &why)) return fail(why);
+         if (!parse_step(c, a, {"engine", "hold", "paths", "clock", "wire_delay"}, {"sta"}, {}, st, &why)) return fail(why);
          if (!c.session.start_task(
                  "timing",
                  [cfg = st.cfg](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
                    set_timing(eng, cfg);
                    ctl.begin_stage("timing", 0.0, 1.0);
                    out.timing = time_design(d, eng);
-                   out.summary = timing_text(*out.timing);
+                   out.summary = timing_text(*out.timing) + path_text(*out.timing);
                  },
                  false, &why))
            return fail(why);

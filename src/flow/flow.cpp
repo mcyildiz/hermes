@@ -33,8 +33,7 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
             design.cells().size(), count_macros(design), design.nets().size());
   auto t0 = std::chrono::steady_clock::now();
   eng.router.set_options(opts.router);
-  eng.clock_period_ps = opts.clock_period_ps;
-  eng.wire_delay_ps_per_dbu = opts.wire_delay_ps_per_dbu;
+  eng.timing = opts.timing;
 
   // Placement with the router in the loop for congestion feedback.
   if (ctl) ctl->begin_stage("placement", 0.0, opts.run_routing ? 0.85 : 0.98);
@@ -78,14 +77,16 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
     if (opts.on_stage_done) opts.on_stage_done("route", design);
   }
 
-  // Timing (TODO: use routed parasitics).
-  const auto tt = std::chrono::steady_clock::now();
-  if (ctl) ctl->begin_stage("timing", 0.98, 0.99);
-  const TimingStepResult tm = time_design(design, eng);
-  rep.final_wns_ps = tm.wns_ps;
-  rep.final_tns_ps = tm.tns_ps;
-  if (opts.run_routing) rep.stage_seconds.emplace_back("timing", seconds_since(tt));
-  HLOG_INFO(log_flow, "timing: WNS {:.2f} ps, TNS {:.2f} ps", rep.final_wns_ps, rep.final_tns_ps);
+  // Timing, on the routes if there are any.
+  if (opts.timing.engine != "none") {
+    const auto tt = std::chrono::steady_clock::now();
+    if (ctl) ctl->begin_stage("timing", 0.98, 0.99);
+    rep.timing = time_design(design, eng);
+    rep.final_wns_ps = rep.timing.wns_ps;
+    rep.final_tns_ps = rep.timing.tns_ps;
+    if (opts.run_routing) rep.stage_seconds.emplace_back("timing", seconds_since(tt));
+    HLOG_INFO(log_flow, "timing: WNS {:.2f} ps, TNS {:.2f} ps", rep.final_wns_ps, rep.final_tns_ps);
+  }
 
   if (opts.report_qor) {
     if (ctl) ctl->begin_stage("report", 0.99, 1.0);
@@ -149,7 +150,19 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);
   j.kv("stall_min_gain", o.router.stall_min_gain).kv("chunk_nets", o.router.chunk_nets).kv("max_chunk_nets", o.router.max_chunk_nets).kv("nets_per_spot", o.router.nets_per_spot);
   j.end_object();
-  j.kv("clock_period_ps", o.clock_period_ps).kv("wire_delay_ps_per_dbu", o.wire_delay_ps_per_dbu);
+  j.key("timing").begin_object();
+  j.kv("engine", o.timing.engine);
+  if (o.timing.engine == "wire") {
+    j.kv("clock_period_ps", o.timing.clock_period_ps).kv("wire_delay_ps_per_dbu", o.timing.wire_delay_ps_per_dbu);
+  } else if (o.timing.engine != "none") {
+    j.key("liberty").begin_array();
+    for (const std::string& f : o.timing.liberty) j.value(f);
+    j.end_array();
+    j.kv("sdc", o.timing.sdc).kv("wire_rc", o.timing.wire_rc);
+    j.kv("wire_res_kohm_per_um", o.timing.wire_res_kohm_per_um).kv("wire_cap_ff_per_um", o.timing.wire_cap_ff_per_um);
+    j.kv("routed_wires", o.timing.routed_wires).kv("hold", o.timing.hold);
+  }
+  j.end_object();
   j.kv("run_routing", o.run_routing).kv("run_detailed_route", o.run_detailed_route).kv("report_qor", o.report_qor);
   j.key("qor").begin_object().kv("bin_rows", o.qor.bin_rows).kv("min_free_fraction", o.qor.min_free_fraction).end_object();
   j.end_object();
@@ -210,8 +223,7 @@ FlowOptions flow_options(const Config& cfg, double dbu_per_micron) {
   FlowOptions f;
   f.placer = cfg.of<PlacementOptions>().placer(dbu_per_micron);
   f.router = cfg.of<GlobalRouterOptions>();
-  f.clock_period_ps = cfg.of<TimingOptions>().clock_period_ps;
-  f.wire_delay_ps_per_dbu = cfg.of<TimingOptions>().wire_delay_ps_per_dbu;
+  f.timing = cfg.of<TimingOptions>();
   const auto& steps = cfg.of<FlowSteps>();
   f.run_routing = steps.global_route;
   f.run_detailed_route = steps.detailed_route;

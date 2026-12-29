@@ -47,7 +47,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `fix_dense_spots [region=x0,y0,x1,y1]` | Take cells out of places that more nets must leave than there are tracks; `place` and `flow` do this after legalization (`spots=0`: not) |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
-| `timing [clock=PS]` | STA on the current placement: WNS / TNS |
+| `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
 | `flow` | `place` + `global_route` + `timing` + `qor` in one job |
 | `save <file.hdb\|.def\|.pl\|.aux>` | Save or write the design |
@@ -94,7 +94,7 @@ Options live in `hermes.cfg`, read once at startup:
 # name = value; lines that start with # are comments
 pl.user.density = 0.8
 pl.user.density_regions = [[0, 0, 100, 100, 0.6]]   # x0, y0, x1, y1, limit (microns)
-sta.user.clock_period_ps = 800
+sta.user.engine = "graph"         # Liberty and SDC; "none" turns timing off
 log.user.levels = "warn,place=info"
 
 [gr.user]                 # the names below start with gr.user.
@@ -181,7 +181,10 @@ include/hermes/
   par/job.hpp               Background jobs: RunControl (progress, cancel, publish cadence), JobHandle
   compute/backend.hpp       Compute backends (CPU now; GPU behind the same kernel interface)
   region/region.hpp         Region partitioning, RegionProblem/Solution, serialization, executors
-  timing/sta.hpp            StaEngine interface + WireDelaySta placeholder
+  timing/sta.hpp            StaEngine: all the flow knows about timing; engine registry, options, placeholder engine
+  timing/graph_sta.hpp      GraphSta: static timing with Liberty and SDC, incremental
+  timing/liberty.hpp        Liberty reader (.lib, .lib.gz) and cell tables
+  timing/sdc.hpp            SDC reader
   place/congestion.hpp      CongestionMap, RUDY estimate, macro blockages
   place/placer.hpp          MixedSizePlacer (timing + routability feedback)
   place/region_placer.hpp   place_region(): the same engine inside one region
@@ -204,6 +207,7 @@ bench/par_bench.cpp         Speedup vs threads of every parallel kernel (`hermes
 bench/io_bench.cpp          Read/write/save/load timings on a 1M-cell design (`hermes_io_bench`)
 bench/qor_bench.cpp         QoR report and run-tracking cost on a 1M-cell design (`hermes_qor_bench`)
 bench/mem_bench.cpp         Memory of a loaded design by what uses it (`hermes_mem_bench <input> [--gui]`)
+bench/sta_bench.cpp         Timing engine: threads, memory, incremental updates checked against full ones (`hermes_sta_bench`)
 bench/gui_bench.cpp         GUI scene build / detail / pick timings on a 1M-cell design (`hermes_gui_bench`)
 tools/dashboard/            Run dashboard (Python standard library only): live/past runs, compare
 tools/contest/              Runs the ISPD contest cases, scores them, compares with published results
@@ -222,6 +226,8 @@ macOS; `libsqlite3-dev` on Linux) gives the local run database; without it
 runs can still be pushed to a dashboard server. libcurl (built into macOS;
 `libcurl4-openssl-dev` on Linux) lets the optional chat assistant reach model
 APIs; without it the MCP server and the offline mock assistant still work.
+zlib (built into macOS; `zlib1g-dev` on Linux) reads `.lib.gz` files
+(`HERMES_WITH_ZLIB`).
 
 ```bash
 cmake -S . -B build
@@ -548,6 +554,7 @@ What gets read:
 
    Roles: `lef`, `def` (LEF/DEF); `aux` or `nodes nets pl scl wts route`
    (Bookshelf); `hdb`. `format NAME` names the reader when roles do not.
+   `lib`, `sdc` and `rc` go with any format: files for [timing](#timing).
 2. Otherwise hermes detects: LEF+DEF (technology LEFs, those with `LAYER`
    before `MACRO`, are read first), Bookshelf (`.aux`, or the loose files), or a
    saved `.hdb`.
@@ -774,6 +781,112 @@ are joined directly, as in an MST. Rip-up and reroute connects pins and does
 not hold on to Steiner points.
 
 A plain `global_route` drops the Steiner trees and uses the MST.
+
+## Timing
+
+The flow knows timing only as `StaEngine` (`hermes/timing/sta.hpp`): bring the
+results up to date, worst slack, total negative slack, how critical a net is.
+The placer, the flow steps, the console, Python and the assistant use nothing
+else, so the engine can be changed or left out with one option:
+
+| `sta.user.engine` | |
+|---|---|
+| `none` (default) | No timing. The placer gives no net a timing weight, the timing step is skipped |
+| `wire` | Placeholder: delay = wire length, every net against one clock period. Needs no files. It does weight long nets in placement |
+| `graph` | Static timing with Liberty and SDC (`GraphSta`) |
+
+Another engine is a class with four functions and one call at startup; then
+`sta.user.engine = mine` uses it everywhere:
+
+```cpp
+class MySta : public hermes::StaEngine { /* update, wns, tns, net_criticality */ };
+hermes::register_sta_engine("mine", "what it is",
+    [](const hermes::TimingOptions& o) { return std::make_unique<MySta>(o); });
+```
+
+### Files
+
+In the option file, or in the design's `hermes.inputs` (the option file wins):
+
+```
+sta.user.liberty = ["lib/*.lib.gz", "ram.lib"]     lib lib/*.lib.gz
+sta.user.sdc = "design.sdc"                        sdc design.sdc
+sta.user.wire_rc = "setRC.tcl"                     rc  setRC.tcl
+```
+
+`wire_rc` has `set_layer_rc` and `set_wire_rc` lines as in OpenROAD's platform
+files. Without it the resistance and capacitance of the LEF layers count;
+`sta.user.wire_res_kohm_per_um` and `wire_cap_ff_per_um` give one value for all
+wires that are not routed yet. In the manifest these files do not turn timing
+on; that is `sta.user.engine`.
+
+### Model
+
+* Cells: NLDM delay and slew tables, rising and falling edges apart. Tables
+  for different `when` conditions: the worst one for setup, the best one for hold.
+* Wires: along the global routes when they are up to date, layer by layer with
+  vias; else along a Steiner tree on the pins. The driver sees a pi model and
+  an effective capacitance, sinks get Elmore time constants.
+* Constraints: clocks (also generated or inverted; between two clocks the
+  closest edges count), latency, uncertainty, input and output delays, false
+  and multicycle paths, max and min delays, clock groups, case analysis,
+  loads. Constants from tie cells and case analysis go through the logic. SDC
+  commands without effect are listed in a warning.
+* Updates: an attached engine follows the changes that the design reports and
+  computes only what depends on them. The result is the same as that of a full
+  update, bit for bit, with any number of threads.
+* All state is in the engine, nothing in `Design`.
+
+Not there yet: propagated clocks (clocks are ideal), clock gating checks, time
+borrowing of latches, `-through`, signal integrity.
+
+### Compared with OpenROAD
+
+ASAP7 designs, the same OpenROAD placement, libraries, SDC and wire RC, before
+routing. ps; hold is register to register:
+
+| | ibex (21k cells) | OpenROAD | swerv_wrapper (114k cells) | OpenROAD |
+|---|---|---|---|---|
+| Worst setup slack | -111.4 | -112.2 | -46.9 | -45.0 |
+| Total negative slack | -45430 | -45352 | -1634 | -2225 |
+| Failing endpoints | 934 of 3690 | 933 | 114 of 29511 | 135 |
+| Worst hold slack | 38.4 | 38.3 | 31.1 | 31.1 |
+| Slack of a pin, median difference | 1.9 | | 2.6 | |
+
+With wires of no resistance and capacitance, swerv_wrapper agrees to 0.01 ps;
+ibex differs by 5 ps, because `when` tables are not picked by constant inputs.
+
+### Speed
+
+Apple M4, estimated wires. The 1.1M cells are ten copies of swerv_wrapper:
+
+| | ibex | swerv_wrapper | 1.1M cells |
+|---|---|---|---|
+| Full update, setup, 1 / 4 / 10 threads | 65 / 19 / 14 ms | 427 / 121 / 75 ms | 4.5 / 1.3 / 0.8 s |
+| with hold, 10 threads | 26 ms | 151 ms | |
+| 1 cell moved | 0.3 ms | 0.2 ms | 0.3 ms |
+| 100 cells moved | 6 ms | 11 ms | 16 ms |
+| 1000 cells moved | 14 ms | 30 ms | 113 ms |
+| Memory (with hold) | 9 MB (14) | 39 MB (55) | 356 MB |
+
+Reading the 205 cells of the libraries takes 0.05 s.
+
+### In placement
+
+Every `pl.user.timing_interval` iterations the placer asks the engine for the
+critical nets and gives them more weight. Placed by hermes from the start and
+routed; slack by `graph` on the global routes:
+
+| | Engine in placement | Worst slack | TNS | Failing endpoints | Routed wirelength | Timing feedback |
+|---|---|---|---|---|---|---|
+| ibex | `none` | -120 ps | -51.2 ns | 961 | 73322 um | |
+| | `wire` | -120 ps | -51.2 ns | 942 | 73190 um | 0.01 s |
+| | `graph` | -95 ps | -37.5 ns | 864 | 73616 um | 0.5 s of 3.1 s |
+| swerv_wrapper | `none` | -194 ps | -90.8 ns | 793 | 738170 um | |
+| | `wire` | -174 ps | -84.7 ns | 800 | 737062 um | 0.02 s |
+| | `graph` | -37 ps | -2.8 ns | 208 | 739335 um | 2.5 s of 20.9 s |
+
+3 threads. `hermes_sta_bench` measures the engine alone.
 
 ## QoR report
 
@@ -1195,7 +1308,7 @@ can do nothing an engineer at the console could not:
 | `job_status`, `wait_for_job` | `run_flow` place (+route) with flow options, optional wait |
 | `compute_qor` (background job, does not change the design), `qor_report` | `cancel_job` |
 | `congestion_report` per-layer demand/capacity/overflow, hot spots in um, ACE/RC, RUDY | `move_cell`, `undo` |
-| `timing_report` WNS/TNS of the last flow, longest nets with estimated delay | `save_design` (.hdb) |
+| `timing_report` engine, slack, TNS and worst paths of the last timing step, longest nets | `save_design` (.hdb) |
 | `query_cell`, `query_net`, `find_objects` (glob), `cells_in_region` | `run_command` lines that edit or write files |
 | `read_log` (level / text filters), `run_history` (run DB, one run's details) | |
 | `list_commands`, `run_command` (view/report commands), `get_selection`, `show_in_view` | |
@@ -1366,14 +1479,14 @@ start to finish. The real algorithms go into these stubs (marked `TODO(hermes)`)
 |---|---|---|
 | Global placement | Jacobi centroid pull | Nesterov analytic (WA wirelength + electrostatic density) |
 | Initial placement | Die center | Quadratic / B2B |
-| Timing | HPWL-proportional wire delay | Graph-based STA (Liberty + SDC) |
+| Timing | Liberty + SDC static timing, setup and hold, incremental; ideal clocks | Propagated clocks, clock gating checks, timing optimization steps |
 | Congestion estimate | RUDY + macro blockage | Pattern-route / probabilistic |
 | Macro legalization | Clamp + fix | Overlap removal, grid snapping, orientation |
 | Cell legalization | Nearest legal location with padding and cell edge spacing | TOP/BOTTOM cell edge rules |
 | Detailed placement | Swaps, moves into free space, reordering, shifts | Independent-set matching |
 | Global routing | Star + L-shape | RSMT + maze, rip-up-and-reroute, layer assignment |
 | Detailed routing | – | Track assignment, pin access, DRC repair |
-| I/O | LEF/DEF (incl. routing layers), Bookshelf, native .hdb (directory input, manifest) | Verilog, Liberty, SDC readers |
+| I/O | LEF/DEF (incl. routing layers), Bookshelf, Liberty, SDC, native .hdb (directory input, manifest) | Verilog reader |
 | Layer assignment (QoR) | Greedy by run length, congestion-unaware | From the 3-D global router |
 | Run tracking / QoR | SQLite run DB, dashboard, push to a server; end-of-run report | – |
 | GUI | Viewer, live jobs, layers, inspector, heatmaps, console (OpenGL) | Look and feel per Mehmet's spec, Metal backend, routed wires from the router, embedded Python |

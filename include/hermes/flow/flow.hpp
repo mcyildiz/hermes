@@ -17,8 +17,7 @@ namespace hermes {
 struct FlowOptions {
   PlacerOptions placer;
   GlobalRouterOptions router;
-  double clock_period_ps = 1000.0;
-  double wire_delay_ps_per_dbu = 0.001;
+  TimingOptions timing;             ///< Engine "none": the flow runs without timing.
   bool run_detailed_route = true;
   bool run_routing = true;          ///< false: stop after placement.
   /// Compute the end-of-run QoR report (FlowReport::qor). Its target density
@@ -47,6 +46,7 @@ struct FlowReport {
   PlacementResult placement;
   GlobalRouteResult global_route;
   DetailedRouteResult detailed_route;
+  TimingStepResult timing;  ///< At the end; timing.ran is false if timing is off.
   double final_wns_ps = 0.0;
   double final_tns_ps = 0.0;
   bool cancelled = false;   ///< Stopped early through RunControl (later stages skipped).

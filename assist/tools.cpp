@@ -307,13 +307,33 @@ void add_builtin_tools(ToolRegistry& R) {
          }});
 
   R.add({"timing_report", "Timing report",
-         "Timing from the last flow (WNS/TNS after placement and at the end) and the longest nets by HPWL with their "
-         "estimated wire delay. The current STA is a placeholder wire-delay model (delay = HPWL * k), not Liberty-based.",
+         "The last timing analysis (slack, TNS, failing endpoints, worst paths) with the engine that made it, WNS/TNS after "
+         "placement, and the longest nets by HPWL with a rough wire delay. Engine 'graph' uses Liberty and SDC; 'wire' is a "
+         "placeholder (delay = HPWL * k); 'none' means timing is off.",
          schema({{"nets", prop("integer", "Number of longest nets to list (default 10)")},
                  {"ps_per_um", prop("number", "Wire delay per um for the estimate (default: the flow's 0.001 ps/DBU)")}}),
          Access::Read, [](ToolContext& c, const Json& a) {
            auto snap = need_snapshot(c.session);
-           Json j = Json::object({{"model", "WireDelaySta: delay = HPWL * ps_per_dbu vs one clock period (placeholder)"}});
+           Json j = Json::object({{"engine", c.session.config().of<TimingOptions>().engine}});
+           if (auto t = c.session.last_timing(); t && t->ran) {
+             j.set("last_run_engine", t->engine);
+             j.set("model", t->model);
+             const auto summary = [](const TimingSummary& s) {
+               return Json::object({{"worst_slack_ps", s.worst_slack}, {"tns_ps", s.tns}, {"endpoints", s.endpoints}, {"failing", s.violations}});
+             };
+             if (t->setup.endpoints > 0) j.set("setup", summary(t->setup));
+             if (t->hold) j.set("hold", summary(*t->hold));
+             Json paths = Json::array();
+             for (const auto& p : t->paths) {
+               Json points = Json::array();
+               for (const auto& x : p.points)
+                 points.push_back(Json::object({{"pin", x.pin}, {"master", x.master}, {"rise", x.rise}, {"arrival_ps", x.arrival}, {"slew_ps", x.slew}}));
+               Json q = Json::object({{"slack_ps", p.slack}, {"required_ps", p.required}});
+               q.set("points", std::move(points));
+               paths.push_back(std::move(q));
+             }
+             j.set("worst_paths", std::move(paths));
+           }
            if (auto f = c.session.last_flow()) {
              j.set("placement_wns_ps", f->placement.wns_ps);
              j.set("placement_tns_ps", f->placement.tns_ps);

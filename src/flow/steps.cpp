@@ -8,7 +8,6 @@
 
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
-#include "hermes/timing/sta.hpp"
 
 namespace hermes {
 
@@ -24,16 +23,56 @@ RuntimeReport route_runtime(const char* step, std::size_t nets, std::vector<par:
 }
 }  // namespace
 
+/// The routes of the global router as the timing engine reads them.
+class FlowEngines::RouteWires final : public WireSource {
+ public:
+  explicit RouteWires(const GlobalRouter& r) : router_(r) {}
+  bool net_wires(const Design& design, Id net, std::vector<WireSegment>& wires, std::vector<ViaShape>& vias) const override {
+    router_.net_shapes(design, net, wires, &vias);
+    return !wires.empty() || !vias.empty();
+  }
+  std::string_view layer_name(int layer) const override {
+    const RouteGraph* g = router_.graph();
+    return g && layer >= 0 && static_cast<std::size_t>(layer) < g->stack().layers.size() ? std::string_view(g->stack().layers[static_cast<std::size_t>(layer)].name)
+                                                                                         : std::string_view();
+  }
+
+ private:
+  const GlobalRouter& router_;
+};
+
+FlowEngines::FlowEngines(GlobalRouterOptions router_opts) : router(router_opts), wires_(std::make_unique<RouteWires>(router)) {}
+FlowEngines::~FlowEngines() = default;
+
 void FlowEngines::clear_routes() {
   router = GlobalRouter(router.options());
   routed_version = 0;
+  routes_changed();
+}
+
+StaEngine* FlowEngines::sta(const Design& design) {
+  if (!sta_ || !(made_with_ == timing)) {
+    sta_.reset();
+    sta_ = make_sta_engine(timing);
+    made_with_ = timing;
+    wires_serial_ = 0;
+    if (sta_ && followed_ == &design) sta_->attach(*followed_);
+  }
+  if (!sta_) return nullptr;
+  // 0: estimated wires.
+  const std::uint64_t want = timing.routed_wires && router.complete() && routed_version == design.version() ? route_serial_ + 1 : 0;
+  if (want != wires_serial_) {
+    sta_->set_wires(want ? wires_.get() : nullptr);
+    wires_serial_ = want;
+  }
+  return sta_.get();
 }
 
 PlacementResult place_design(Design& design, FlowEngines& eng, const PlacerOptions& opts, RunControl* ctl) {
   eng.clear_routes();  // Placement moves (nearly) everything: the old routes say nothing.
-  WireDelaySta sta(eng.clock_period_ps, eng.wire_delay_ps_per_dbu);
+  StaEngine* sta = eng.sta(design);
   MixedSizePlacer placer(opts);
-  PlacementResult r = placer.run(design, &sta, &eng.router, ctl);
+  PlacementResult r = placer.run(design, sta, &eng.router, ctl);
   design.flush();
   log_runtime(placement_runtime(r));
   return r;
@@ -64,13 +103,12 @@ RegionPlaceStepResult place_region_design(Design& design, FlowEngines& eng, cons
   const region::Scope scope = step_scope(design, area, opts.padding_sites);
   RegionPlaceOptions ro;
   ro.placer = opts;
-  if (!scope.cells.empty() && opts.timing_interval > 0) {
+  if (StaEngine* sta = !scope.cells.empty() && opts.timing_interval > 0 ? eng.sta(design) : nullptr) {
     clock.stage("timing");
-    WireDelaySta sta(eng.clock_period_ps, eng.wire_delay_ps_per_dbu);
-    sta.update(design);
+    sta->update(design);
     for (Id n : scope.nets)
       ro.net_weight.push_back(design.net(n).weight *
-                              (1.0 + opts.timing_weight * std::pow(sta.net_criticality(n), opts.timing_exponent)));
+                              (1.0 + opts.timing_weight * std::pow(sta->net_criticality(n), opts.timing_exponent)));
   }
   if (!scope.cells.empty() && opts.routability_interval > 0) {
     clock.stage("congestion");
@@ -213,6 +251,7 @@ RouteStepResult global_route_design(const Design& design, FlowEngines& eng, Rout
     r.stats.cancelled = r.reroute.cancelled;
     r.runtime = route_runtime("incremental global route", r.stats.nets_routed, clock.finish(), r.stats.cancelled);
   }
+  eng.routes_changed();
   if (!r.stats.cancelled) eng.routed_version = design.version();
   r.seconds = seconds_since(t0);
   log_runtime(r.runtime);
@@ -224,6 +263,7 @@ RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng
   RouteStepResult r;
   r.stage = stage;
   r.stats = eng.router.run_stage(design, stage, ctl);
+  eng.routes_changed();
   r.runtime = route_runtime((std::string("global route ") + route_stage_name(stage)).c_str(), r.stats.nets_routed,
                             r.stats.stages, r.stats.cancelled);
   if (stage != RouteStage::Steiner && !r.stats.cancelled) eng.routed_version = design.version();
@@ -238,6 +278,7 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
   if (!eng.router.complete()) {
     HLOG_INFO(log_step, "no routes yet: routing the whole design first");
     eng.router.route(design, ctl);
+    eng.routes_changed();
     if (ctl && ctl->cancelled()) {
       r.stats = eng.router.stats();
       r.stats.cancelled = true;
@@ -247,6 +288,7 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
   r.incremental = true;
   par::StageClock clock("region reroute");
   r.reroute = eng.router.reroute_region(design, area, true, ctl, true);
+  eng.routes_changed();
   r.stats = eng.router.stats();
   r.stats.nets_routed = r.reroute.nets_rerouted;
   r.stats.cancelled = r.reroute.cancelled;
@@ -256,15 +298,44 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
   return r;
 }
 
-TimingStepResult time_design(const Design& design, const FlowEngines& eng) {
+TimingStepResult time_design(const Design& design, FlowEngines& eng) {
   const auto t0 = std::chrono::steady_clock::now();
-  WireDelaySta sta(eng.clock_period_ps, eng.wire_delay_ps_per_dbu);
-  sta.update(design);
   TimingStepResult r;
-  r.wns_ps = sta.wns();
-  r.tns_ps = sta.tns();
-  r.clock_period_ps = eng.clock_period_ps;
+  r.engine = eng.timing.engine;
+  r.clock_period_ps = eng.timing.clock_period_ps;
+  par::StageClock clock("engine setup");
+  StaEngine* sta = eng.sta(design);
+  if (!sta) return r;
+  r.ran = true;
+  clock.stage("timing update");
+  sta->update(design);
+  clock.stage("paths");
+  r.wns_ps = sta->wns();
+  r.tns_ps = sta->tns();
+  r.model = sta->description();
+  r.setup = sta->summary(false);
+  if (eng.timing.hold)
+    if (const TimingSummary h = sta->summary(true); h.endpoints > 0) r.hold = h;
+  if (eng.timing.report_paths > 0)
+    for (const TimingPath& p : sta->worst_paths(design, static_cast<std::size_t>(eng.timing.report_paths))) {
+      TimingStepResult::Path& q = r.paths.emplace_back();
+      q.slack = p.slack;
+      q.required = p.required;
+      for (const TimingPath::Point& x : p.points) {
+        const Id cell = design.pin(x.pin).cell;
+        TimingStepResult::PathPoint& y = q.points.emplace_back();
+        if (cell != kInvalidId) {
+          y.pin = std::string(design.cell_name(cell)) + "/";
+          y.master = design.cell_master(cell);
+        }
+        y.pin += design.pin_name(x.pin);
+        y.rise = x.rise;
+        y.arrival = x.arrival;
+        y.slew = x.slew;
+      }
+    }
   r.seconds = seconds_since(t0);
+  r.runtime = make_runtime_report("timing", "net", design.num_nets(), clock.finish(), false, /*uses_backend=*/false);
   return r;
 }
 

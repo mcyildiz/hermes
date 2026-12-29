@@ -120,11 +120,18 @@ endif()
 
 # Liberty files are often gzipped (system library everywhere; Linux: zlib1g-dev).
 option(HERMES_WITH_ZLIB "Read .lib.gz files (zlib)" ON)
-if(HERMES_WITH_ZLIB)
+if(HERMES_WITH_ZLIB AND APPLE)
+  # Part of the SDK. By name: find_package may pick another SDK than the build
+  # directory was made with, and its headers would hide those of libc++.
+  set(HERMES_ZLIB z)
+elseif(HERMES_WITH_ZLIB)
   find_package(ZLIB QUIET)
+  if(ZLIB_FOUND)
+    set(HERMES_ZLIB ZLIB::ZLIB)
+  endif()
 endif()
-if(ZLIB_FOUND)
-  target_link_libraries(hermes_core PRIVATE ZLIB::ZLIB)
+if(HERMES_ZLIB)
+  target_link_libraries(hermes_core PRIVATE ${HERMES_ZLIB})
   target_compile_definitions(hermes_core PRIVATE HERMES_HAVE_ZLIB=1)
 else()
   message(STATUS "hermes: zlib not found, .lib.gz files cannot be read")

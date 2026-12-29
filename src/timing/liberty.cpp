@@ -382,8 +382,13 @@ class Reader {
     cell_.name = std::string(strip(s_.value));
     raw_.clear();
     functions_.clear();
+    behavior_.clear();
     for (Kind k; (k = s_.next()) != Kind::End;) {
-      if (k == Kind::Attribute) continue;
+      if (k == Kind::Attribute) {
+        if (s_.name == "dont_use") cell_.dont_use = s_.value == "true";
+        if (s_.name == "clock_gating_integrated_cell") behavior_ += "gate " + std::string(s_.value) + ';';
+        continue;
+      }
       if (s_.name == "pin") {
         std::vector<std::size_t> pins;
         for_words(s_.value, [&](std::string_view w) { pins.push_back(add_pin(w)); });
@@ -395,10 +400,31 @@ class Reader {
       } else {
         if (s_.name == "ff" || s_.name == "ff_bank") cell_.sequential = true;
         if (s_.name == "latch" || s_.name == "latch_bank") cell_.sequential = cell_.latch = true;
-        s_.skip();
+        if (cell_.sequential || s_.name == "statetable") read_behavior();
+        else s_.skip();
       }
     }
     finish_cell();
+  }
+
+  /// A group that says how a register works, as text to compare cells by.
+  void read_behavior() {
+    std::vector<std::string> v;
+    const auto plain = [](std::string_view t) {
+      std::string x;
+      for (char c : t)
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\\' && c != '"') x += c;
+      return x;
+    };
+    std::string head = std::string(s_.name) + '(' + plain(s_.value) + ')';
+    for (Kind k; (k = s_.next()) != Kind::End;) {
+      if (k == Kind::Group) s_.skip();
+      else v.push_back(std::string(s_.name) + '=' + plain(s_.value));
+    }
+    std::sort(v.begin(), v.end());
+    behavior_ += head;
+    for (const std::string& x : v) behavior_ += x + ',';
+    behavior_ += ';';
   }
 
   std::size_t add_pin(std::string_view name) {
@@ -469,6 +495,8 @@ class Reader {
         });
       } else if (n == "function") {
         for (std::size_t i : pins) functions_.emplace_back(i, std::string(s_.value));
+      } else if (n == "max_capacitance") {
+        each([&](TimingCellPin& p) { p.max_cap = static_cast<float>(number(s_.value) * cap_); });
       } else if (n == "clock") {
         each([&](TimingCellPin& p) { p.clock = s_.value == "true"; });
       } else if (n == "capacitance") {
@@ -669,6 +697,18 @@ class Reader {
       c.checks.push_back(x);
     }
     for (const auto& [pin, text] : functions_) FunctionReader(c, text).read(c.pins[pin]);
+    if (c.sequential || !behavior_.empty()) {
+      std::vector<std::string> out;
+      for (const auto& [pin, text] : functions_) {
+        std::string t = c.pins[pin].name + '=';
+        for (char ch : text)
+          if (ch != ' ' && ch != '\t' && ch != '"') t += ch;
+        out.push_back(std::move(t));
+      }
+      std::sort(out.begin(), out.end());
+      c.behavior = behavior_;
+      for (const std::string& t : out) c.behavior += t + ';';
+    }
     values_.clear();
     buses_.clear();
     lib_.cells.push_back(std::move(c));
@@ -686,6 +726,7 @@ class Reader {
   TimingCell cell_;
   std::vector<RawTiming> raw_;
   std::vector<std::pair<std::size_t, std::string>> functions_;
+  std::string behavior_;
   std::map<std::string, std::vector<std::size_t>> buses_;
   std::unordered_map<const RawTable*, std::uint32_t> values_;
 };

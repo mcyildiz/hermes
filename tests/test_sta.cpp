@@ -268,7 +268,7 @@ void test_wire_delay() {
   DriverLoad load;
   std::vector<float> tau;
   s.pins = {{{0, 0}, {0, 0}}, {{60000, 40000}, {5, 5}}};
-  estimated_net(s, rc, 0.001, load, tau);
+  estimated_net(s, {rc.res, rc.cap, rc.pin_res}, 0.001, load, tau);
   CHECK_NEAR(load.total(0), 25, 1e-3);
   CHECK_NEAR(tau[0], 1.0 * (10 + 5), 1e-3);
   CHECK(load.effective(0, 1) < load.effective(0, 100) && load.effective(0, 1e6) < 25.001f && load.effective(0, 1e6) > 24.9f);

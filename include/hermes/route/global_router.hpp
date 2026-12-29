@@ -330,6 +330,16 @@ class GlobalRouter {
   GlobalRouteResult run_stage(const Design& design, RouteStage stage, RunControl* ctl = nullptr);
   /// Routes exist and have layers: not left halfway by run_stage() or a cancel.
   bool complete() const;
+  /// The net has a route, made for its pins and layer range as they are now.
+  /// Pins added elsewhere, or none at all, make it out of date.
+  bool route_is_current(const Design& design, Id net) const;
+  /// How well the nets with a layer range (Net::min_layer) keep to it. A wire
+  /// goes outside only where the range is more than a track over its capacity.
+  struct RangeStats {
+    std::size_t nets = 0, nets_outside = 0;    ///< With a range; with a wire outside it.
+    std::size_t edges = 0, edges_outside = 0;  ///< GCell edges of these nets.
+  };
+  RangeStats range_stats(const Design& design) const;
   /// The routes match the design's pins and macros, and the options that make
   /// the grid and its capacity.
   bool routes_current(const Design& design) const;

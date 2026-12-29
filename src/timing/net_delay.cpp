@@ -109,6 +109,38 @@ WireRc read_wire_rc(const TimingOptions& o, const Design& design, const TimingLi
   return rc;
 }
 
+TimingModel::WireClass wire_class(const WireRc& rc, const Design& design, int min_layer, int max_layer) {
+  if (min_layer < 0 && max_layer < 0) return {rc.res, rc.cap, rc.pin_res};
+  const auto layers = design.routing_layers();
+  const int n = static_cast<int>(std::min(layers.size(), rc.layer_res.size()));
+  const int lo = std::max(min_layer, n > 1 ? 1 : 0), hi = max_layer < 0 ? n - 1 : std::min(max_layer, n - 1);
+  // Half the wire in each direction: the mean of the layers of a direction, then of both.
+  double res = 0.0, cap = 0.0;
+  int dirs = 0;
+  for (const LayerDir dir : {LayerDir::Horizontal, LayerDir::Vertical}) {
+    double r = 0.0, c = 0.0;
+    int k = 0;
+    for (int i = lo; i <= hi; ++i) {
+      const auto l = static_cast<std::size_t>(i);
+      if (layers[l].dir != dir || !layers[l].reserved.empty()) continue;
+      r += rc.layer_res[l] >= 0 ? rc.layer_res[l] : rc.res;
+      c += rc.layer_cap[l] >= 0 ? rc.layer_cap[l] : rc.cap;
+      ++k;
+    }
+    if (k == 0) continue;
+    res += r / k;
+    cap += c / k;
+    ++dirs;
+  }
+  if (dirs == 0) return {rc.res, rc.cap, rc.pin_res};
+  double up = 0.0;
+  for (int i = 0; i <= lo; ++i) {  // to the lowest layer, and half of the wire is one above
+    const auto v = static_cast<std::size_t>(i);
+    up += (i < lo ? 1.0 : 0.5) * (v < rc.via_res.size() ? rc.via_res[v] : rc.pin_res);
+  }
+  return {res / dirs, cap / dirs, up};
+}
+
 // --- RC stages --------------------------------------------------------------------
 
 namespace {
@@ -341,7 +373,7 @@ void trunk_tree(const std::vector<TreePoint>& pts, NetTree& t) {
   }
 }
 
-void finish(NetScratch& s, const WireRc& rc, std::vector<float>& elmore) {
+void finish(NetScratch& s, const TimingModel::WireClass& rc, std::vector<float>& elmore) {
   const auto pin_res = static_cast<float>(rc.pin_res);
   elmore.resize((s.pins.size() - 1) * 2);
   for (std::size_t i = 1; i < s.pins.size(); ++i)
@@ -351,7 +383,7 @@ void finish(NetScratch& s, const WireRc& rc, std::vector<float>& elmore) {
 
 }  // namespace
 
-void estimated_net(NetScratch& s, const WireRc& rc, double um, DriverLoad& load, std::vector<float>& elmore) {
+void estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um, DriverLoad& load, std::vector<float>& elmore) {
   // Tree coordinates are 32 bits wide, from the driver.
   const Point o = s.pins[0].at;
   thread_local std::vector<TreePoint> pts;

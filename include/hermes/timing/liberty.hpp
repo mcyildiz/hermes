@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -57,6 +58,7 @@ struct TimingCellPin {
   bool clock = false;
   float cap[2] = {0.0f, 0.0f};      ///< fF, for a falling and a rising edge.
   float min_cap[2] = {0.0f, 0.0f};  ///< Its smallest value, for early signals.
+  float max_cap = std::numeric_limits<float>::infinity();  ///< Largest load of an output, fF.
   /// Logic function of an output as a truth table: bit i is the value where
   /// input k of function_of is bit k of i. Empty: not known (sequential, or
   /// too many inputs).
@@ -74,6 +76,8 @@ struct TimingCell {
   std::vector<TimingCheck> checks;  ///< Sorted by `data`.
   bool sequential = false;          ///< Has a flip-flop, latch or clocked output (all_registers).
   bool latch = false;
+  bool dont_use = false;            ///< The library asks tools not to pick it.
+  std::string behavior;             ///< Registers: how they work, as text. Same text, same function.
   int find_pin(std::string_view pin) const;
 };
 

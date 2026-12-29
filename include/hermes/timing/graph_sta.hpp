@@ -55,6 +55,7 @@ class GraphSta final : public StaEngine {
   double net_slack(Id net) const override;
   std::vector<TimingPath> worst_paths(const Design& design, std::size_t count) const override;
   void set_wires(const WireSource* wires) override;
+  const TimingModel* model() const override;
   void attach(Design& design) override;
   void detach() override;
   std::string description() const override;

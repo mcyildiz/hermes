@@ -12,6 +12,7 @@
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
+#include "hermes/timing/timing_model.hpp"
 #include "timing/net_delay.hpp"
 
 namespace hermes {
@@ -87,6 +88,11 @@ struct Side {
 }  // namespace
 
 struct GraphSta::State : DesignListener {
+  using Buffer = TimingModel::Buffer;
+  using WireClass = TimingModel::WireClass;
+  using Wires = TimingModel::Wires;
+  using Changed = TimingModel::Changed;
+
   // --- Settings and inputs ---
   TimingOptions o;
   std::shared_ptr<const TimingLibrary> lib;
@@ -106,6 +112,14 @@ struct GraphSta::State : DesignListener {
   bool everything = true;            ///< All wires have to be looked at again.
   bool maybe_structure = true;
   std::vector<Id> dirty;             ///< Nets, may repeat.
+  std::vector<Id> swapped;           ///< Cells that got another master, may repeat.
+
+  // --- Library cells, by master ---
+  std::vector<int> master_lib;                                         ///< Library cell or -1.
+  std::vector<std::vector<Id>> families;                               ///< Cells that can stand in for each other.
+  std::vector<std::int32_t> family_of;                                 ///< Per master, or -1.
+  std::vector<float> strength;                                         ///< Per master: its drive resistance.
+  std::vector<Buffer> buffer_list;
 
   // --- Graph ---
   std::vector<std::int32_t> cell_lib;      ///< Per cell: library cell or -1.
@@ -161,6 +175,7 @@ struct GraphSta::State : DesignListener {
       return;
     }
     if (c.structure) maybe_structure = true;
+    swapped.insert(swapped.end(), c.masters.ids().begin(), c.masters.ids().end());
     if (!everything) {
       dirty.insert(dirty.end(), c.nets.ids().begin(), c.nets.ids().end());
       if (dirty.size() > level.size()) everything = true;  // as good as all
@@ -238,7 +253,7 @@ struct GraphSta::State : DesignListener {
     // Library cells, and which pin is which.
     const auto& names = d.pin_names();
     const auto masters = d.cell_master_ids();
-    std::vector<int> master_lib(d.master_names().size(), -1);
+    master_lib.assign(d.master_names().size(), -1);
     std::vector<std::unordered_map<Id, std::uint16_t>> master_pins(master_lib.size());
     for (std::size_t m = 0; m < master_lib.size(); ++m) {
       const int c = master_lib[m] = lib->find(d.master_names().name(static_cast<Id>(m)));
@@ -247,6 +262,7 @@ struct GraphSta::State : DesignListener {
       for (std::size_t p = 0; p < pins.size(); ++p)
         if (const Id id = names.find(pins[p].name); id != kInvalidId) master_pins[m].emplace(id, static_cast<std::uint16_t>(p));
     }
+    find_families(d);
     cell_lib.assign(nc, -1);
     pin_base.assign(nc + 1, 0);
     arc_base.assign(nc + 1, 0);
@@ -941,6 +957,8 @@ struct GraphSta::State : DesignListener {
       s.vias.clear();
       routed = wires->net_wires(d, net, s.wires, s.vias);
     }
+    WireClass est{rc.res, rc.cap, rc.pin_res};
+    if (idx(net) < d.num_nets() && d.nets()[idx(net)].has_layers()) est = hermes::wire_class(rc, d, d.nets()[idx(net)].min_layer, d.nets()[idx(net)].max_layer);
     for (Side& side : this->side) {
       if (!side.on) continue;
       std::size_t i = 0;
@@ -958,7 +976,7 @@ struct GraphSta::State : DesignListener {
         }
       }
       DriverLoad& l = side.load[idx(net)];
-      if (!routed || !routed_net(s, rc, wire_layer, um, l, tau)) estimated_net(s, rc, um, l, tau);
+      if (!routed || !routed_net(s, rc, wire_layer, um, l, tau)) estimated_net(s, est, um, l, tau);
       i = 0;
       for (Id p : pins) {
         if (p == drv) continue;
@@ -991,25 +1009,23 @@ struct GraphSta::State : DesignListener {
     delay = value(a.delay[m], c);
   }
 
-  /// Computes a net from the inputs of its driver to its sinks. True if
-  /// something changed that later nets read.
-  template <bool Early>
-  bool forward(const Design& d, Id net) {
-    Side& s = side[Early ? 1 : 0];
-    const std::size_t k = static_cast<std::size_t>(s.groups) * 2;
+  /// The signal at the driver of a net: from the inputs of its cell, or a
+  /// top-level input. `lib_cell`: the library cell it has or would have.
+  /// input(pin): the slews and arrivals there. on_arc(arc, delay) is called for the arcs in use.
+  template <bool Early, class Input_, class OnArc>
+  void drive_net(const Design& d, Id net, Id drv, std::int32_t lib_cell, const DriverLoad& ld, Input_&& input, OnArc&& on_arc, float* arr, float* slew) const {
+    const Side& s = side[Early ? 1 : 0];
     constexpr float none = Early ? kInf : -kInf;
-    thread_local std::vector<float> arr, sink;
-    arr.assign(k, none);
-    sink.resize(k);
-    float slew[2] = {kNoSlew, kNoSlew}, slew_total[2] = {kNoSlew, kNoSlew};
+    std::fill(arr, arr + s.groups * 2, none);
+    slew[0] = slew[1] = kNoSlew;
+    float slew_total[2] = {kNoSlew, kNoSlew};
     const auto take = [](float& x, float v) { x = x < 0 ? v : worse<Early>(x, v); };
     const auto launch = [&](const Start& st, int e, float delay) {
       if (const int g = s.group[idx(st.cls)]; g >= 0) {
-        float& x = arr[static_cast<std::size_t>(g * 2 + e)];
+        float& x = arr[g * 2 + e];
         x = worse<Early>(x, s.offset[idx(st.cls)] + st.delay[Early ? 1 : 0] + delay);
       }
     };
-    const Id drv = driver[idx(net)];
     const Id cell = d.pins()[idx(drv)].cell;
     if (cell == kInvalidId) {
       if (role[idx(drv)] >= 0) {
@@ -1019,40 +1035,57 @@ struct GraphSta::State : DesignListener {
           for (int e = 0; e < 2; ++e)
             if (edges[static_cast<std::size_t>(e)]) launch(st, e, 0.0f);
       }
-    } else {
-      const auto l = static_cast<std::size_t>(cell_lib[idx(cell)]);
-      const std::uint16_t q = lib_pin[idx(drv)];
-      const DriverLoad& ld = s.load[idx(net)];
-      for (std::uint32_t i = info[l].arcs_to[q]; i < info[l].arcs_to[q + 1u]; ++i) {
-        const TimingArc& a = lib->cells[l].arcs[i];
-        const Id from = pin_of[pin_base[idx(cell)] + a.from];
-        if (from == kInvalidId || is_off(idx(cell), i)) continue;
-        const int in = a.in_rise, out = a.out_rise;
-        float delay, os, ot;
-        if (a.clocked) {
-          const std::int32_t r = role[idx(from)];
-          if (r > -2) continue;  // no clock there
-          const auto t = static_cast<std::size_t>(-2 - r);
-          arc_values<Early>(a, template_slew[t], ld, delay, os, ot);
-          for (const Start& st : clock_starts[t * 2 + static_cast<std::size_t>(in)]) launch(st, out, delay);
-        } else {
-          if (!live(d, from, level[idx(net)])) continue;
-          const float is = s.slew[idx(from) * 2 + static_cast<std::size_t>(in)];
-          if (is < 0) continue;
-          arc_values<Early>(a, is, ld, delay, os, ot);
-          const float* f = &s.arrival[idx(from) * k];
-          for (int g = 0; g < s.groups; ++g) {
-            float& x = arr[static_cast<std::size_t>(g * 2 + out)];
-            x = worse<Early>(x, f[g * 2 + in] + delay);
-          }
-        }
-        s.arc_delay[arc_base[idx(cell)] + i] = delay;
-        take(slew[out], os);
-        take(slew_total[out], ot);
-      }
-      for (int e = 0; e < 2; ++e)
-        if (slew[e] > 0 && ld.resistive(e, slew[e])) slew[e] = ld.driver_slew(e, slew[e], slew_total[e]);
+      return;
     }
+    const auto l = static_cast<std::size_t>(lib_cell);
+    const std::uint16_t q = lib_pin[idx(drv)];
+    for (std::uint32_t i = info[l].arcs_to[q]; i < info[l].arcs_to[q + 1u]; ++i) {
+      const TimingArc& a = lib->cells[l].arcs[i];
+      const Id from = pin_of[pin_base[idx(cell)] + a.from];
+      if (from == kInvalidId || is_off(idx(cell), i)) continue;
+      const int in = a.in_rise, out = a.out_rise;
+      float delay, os, ot;
+      if (a.clocked) {
+        const std::int32_t r = role[idx(from)];
+        if (r > -2) continue;  // no clock there
+        const auto t = static_cast<std::size_t>(-2 - r);
+        arc_values<Early>(a, template_slew[t], ld, delay, os, ot);
+        for (const Start& st : clock_starts[t * 2 + static_cast<std::size_t>(in)]) launch(st, out, delay);
+      } else {
+        if (!live(d, from, level[idx(net)])) continue;
+        const std::pair<const float*, const float*> f = input(from);
+        const float is = f.first[in];
+        if (is < 0) continue;
+        arc_values<Early>(a, is, ld, delay, os, ot);
+        for (int g = 0; g < s.groups; ++g) {
+          float& x = arr[g * 2 + out];
+          x = worse<Early>(x, f.second[g * 2 + in] + delay);
+        }
+      }
+      on_arc(i, delay);
+      take(slew[out], os);
+      take(slew_total[out], ot);
+    }
+    for (int e = 0; e < 2; ++e)
+      if (slew[e] > 0 && ld.resistive(e, slew[e])) slew[e] = ld.driver_slew(e, slew[e], slew_total[e]);
+  }
+
+  /// Computes a net from the inputs of its driver to its sinks. True if
+  /// something changed that later nets read.
+  template <bool Early>
+  bool forward(const Design& d, Id net) {
+    Side& s = side[Early ? 1 : 0];
+    const std::size_t k = static_cast<std::size_t>(s.groups) * 2;
+    thread_local std::vector<float> arr, sink;
+    arr.resize(k);
+    sink.resize(k);
+    float slew[2];
+    const Id drv = driver[idx(net)];
+    const Id cell = d.pins()[idx(drv)].cell;
+    drive_net<Early>(
+        d, net, drv, cell == kInvalidId ? -1 : cell_lib[idx(cell)], s.load[idx(net)],
+        [&](Id from) { return std::pair<const float*, const float*>(&s.slew[idx(from) * 2], s.arrival.data() + idx(from) * k); },
+        [&](std::uint32_t i, float delay) { s.arc_delay[arc_base[idx(cell)] + i] = delay; }, arr.data(), slew);
     bool changed = false;
     const auto store = [&](Id p, const float* sl, const float* ar) {
       float* os = &s.slew[idx(p) * 2];
@@ -1157,6 +1190,260 @@ struct GraphSta::State : DesignListener {
     std::copy(at_driver.begin(), at_driver.end(), old);
     return true;
   }
+
+  // --- Swapped cells -------------------------------------------------------------------------
+
+  /// Same pins, arcs and checks in the same order, same function: only numbers differ.
+  static bool alike(const TimingCell& a, const TimingCell& b) {
+    const auto pin = [](const TimingCellPin& x, const TimingCellPin& y) {
+      return x.name == y.name && x.input == y.input && x.output == y.output && x.clock == y.clock && x.function_of == y.function_of && x.function == y.function;
+    };
+    const auto arc = [](const TimingArc& x, const TimingArc& y) {
+      return x.from == y.from && x.to == y.to && x.in_rise == y.in_rise && x.out_rise == y.out_rise && x.clocked == y.clocked;
+    };
+    const auto check = [](const TimingCheck& x, const TimingCheck& y) {
+      return x.data == y.data && x.clock == y.clock && x.data_rise == y.data_rise && x.clock_rise == y.clock_rise && x.hold == y.hold;
+    };
+    return a.sequential == b.sequential && a.latch == b.latch && a.behavior == b.behavior && std::equal(a.pins.begin(), a.pins.end(), b.pins.begin(), b.pins.end(), pin) &&
+           std::equal(a.arcs.begin(), a.arcs.end(), b.arcs.begin(), b.arcs.end(), arc) &&
+           std::equal(a.checks.begin(), a.checks.end(), b.checks.begin(), b.checks.end(), check);
+  }
+  /// Is it known what the cell does? Only then may another one take its place.
+  static bool known(const TimingCell& c) {
+    if (c.sequential) return !c.behavior.empty();
+    bool any = false;
+    for (const TimingCellPin& p : c.pins) {
+      if (p.output && p.function.empty()) return false;
+      any = any || p.output;
+    }
+    return any;
+  }
+
+  void find_families(const Design& d) {
+    const std::size_t n = master_lib.size();
+    families.clear();
+    family_of.assign(n, -1);
+    strength.assign(n, 0.0f);
+    buffer_list.clear();
+    std::unordered_map<std::string, std::vector<std::int32_t>> by_key;
+    for (std::size_t m = 0; m < n; ++m) {
+      if (master_lib[m] < 0) continue;
+      const TimingCell& c = lib->cells[idx(master_lib[m])];
+      strength[m] = resistance_of(c);
+      if (!known(c)) continue;
+      std::string key = std::to_string(c.arcs.size()) + ',' + std::to_string(c.checks.size()) + c.behavior;
+      for (const TimingCellPin& p : c.pins) key += ' ' + p.name;
+      auto& at = by_key[key];
+      for (std::int32_t f : at)
+        if (alike(lib->cells[idx(master_lib[idx(families[idx(f)][0])])], c)) family_of[m] = f;
+      if (family_of[m] < 0) {
+        family_of[m] = static_cast<std::int32_t>(families.size());
+        at.push_back(family_of[m]);
+        families.emplace_back();
+      }
+      families[idx(family_of[m])].push_back(static_cast<Id>(m));
+    }
+    const auto weaker = [&](Id a, Id b) { return std::pair(-strength[idx(a)], a) < std::pair(-strength[idx(b)], b); };
+    for (auto& f : families) std::sort(f.begin(), f.end(), weaker);
+    std::vector<Id> buf;
+    for (std::size_t m = 0; m < n; ++m) {
+      if (family_of[m] < 0) continue;
+      const TimingCell& c = lib->cells[idx(master_lib[m])];
+      if (c.sequential || c.pins.size() != 2) continue;
+      const std::size_t o = c.pins[0].output ? 0 : 1;
+      const TimingCellPin& p = c.pins[o];
+      if (p.output && !p.input && !c.pins[1 - o].output && p.function_of.size() == 1 && (p.function[0] & 3u) == 2u) buf.push_back(static_cast<Id>(m));
+    }
+    std::sort(buf.begin(), buf.end(), weaker);
+    for (Id m : buf) {
+      const TimingCell& c = lib->cells[idx(master_lib[idx(m)])];
+      const std::size_t o = c.pins[0].output ? 0 : 1;
+      const Id in = d.pin_names().find(c.pins[1 - o].name), out = d.pin_names().find(c.pins[o].name);
+      if (in == kInvalidId || out == kInvalidId) continue;
+      buffer_list.push_back({m, in, out, {c.pins[1 - o].cap[0], c.pins[1 - o].cap[1]}, strength[idx(m)]});
+    }
+  }
+  /// How fast delay grows with load, on average over the arcs, at a middling slew.
+  float resistance_of(const TimingCell& c) const {
+    double sum = 0.0;
+    int n = 0;
+    for (const TimingArc& a : c.arcs) {
+      const TimingTable& t = lib->tables[a.delay[0].first];
+      if (t.ny < 2) continue;
+      const float* y = lib->numbers.data() + t.y;
+      const float x = lib->numbers[t.x + t.nx / 2u], y0 = y[t.ny / 3], y1 = y[t.ny - 1 - t.ny / 4];
+      if (!(y1 > y0)) continue;
+      sum += (lib->worst(a.delay[0], x, y1) - lib->worst(a.delay[0], x, y0)) / (y1 - y0);
+      ++n;
+    }
+    return n > 0 ? static_cast<float>(sum / n) : 0.0f;
+  }
+
+  /// Takes over another master of a cell without building the graph again. False: that is needed.
+  bool swap(const Design& d, Id cell) {
+    if (idx(cell) >= cell_lib.size() || seen != &d) return false;
+    const auto masters = d.cell_master_ids();
+    const Id m = idx(cell) < masters.size() ? masters[idx(cell)] : kInvalidId;
+    if (m == kInvalidId || idx(m) >= master_lib.size()) return false;
+    const int now = cell_lib[idx(cell)], next = master_lib[idx(m)];
+    if (now == next) return true;
+    if (now < 0 || next < 0 || !alike(lib->cells[idx(now)], lib->cells[idx(next)])) return false;
+    cell_lib[idx(cell)] = next;
+    return true;
+  }
+
+  // --- TimingModel ------------------------------------------------------------------------------
+
+  std::span<const Id> alternatives(Id master) const {
+    if (master < 0 || idx(master) >= family_of.size() || family_of[idx(master)] < 0) return {};
+    return families[idx(family_of[idx(master)])];
+  }
+  const TimingCell* cell_of(Id master) const { return master >= 0 && idx(master) < master_lib.size() && master_lib[idx(master)] >= 0 ? &lib->cells[idx(master_lib[idx(master)])] : nullptr; }
+  bool dont_use(Id master) const {
+    const TimingCell* c = cell_of(master);
+    return !c || c->dont_use;
+  }
+  float max_load(Id master) const {
+    float m = kInf;
+    if (const TimingCell* c = cell_of(master))
+      for (const TimingCellPin& p : c->pins)
+        if (p.output) m = std::min(m, p.max_cap);
+    return m;
+  }
+  float drive_resistance(Id master) const { return master >= 0 && idx(master) < strength.size() ? strength[idx(master)] : 0.0f; }
+  std::span<const Buffer> buffers() const { return buffer_list; }
+  std::size_t timing_values() const { return static_cast<std::size_t>(side[0].groups) * 2; }
+  Id driver_of(Id net) const { return net >= 0 && idx(net) < level.size() && level[idx(net)] >= 0 ? driver[idx(net)] : kInvalidId; }
+  std::array<float, 2> pin_cap(Id pin, Id master) const {
+    const Id c = seen->pins()[idx(pin)].cell;
+    if (c == kInvalidId) {
+      const auto it = ext_cap.find(pin);
+      const float v = it != ext_cap.end() ? it->second : 0.0f;
+      return {v, v};
+    }
+    if (lib_pin[idx(pin)] == 0xffff) return {0.0f, 0.0f};
+    const int l = master == kInvalidId ? cell_lib[idx(c)] : master_lib[idx(master)];
+    const TimingCellPin& p = lib->cells[idx(l)].pins[lib_pin[idx(pin)]];
+    return {p.cap[0], p.cap[1]};
+  }
+  Signal signal(Id pin) const {
+    const Side& s = side[0];
+    const std::size_t k = timing_values();
+    const auto a = s.arrival.begin() + static_cast<std::ptrdiff_t>(idx(pin) * k);
+    return {{s.slew[idx(pin) * 2], s.slew[idx(pin) * 2 + 1]}, {a, a + static_cast<std::ptrdiff_t>(k)}};
+  }
+  WireClass wire_class(int min_layer, int max_layer) const { return hermes::wire_class(rc, *seen, min_layer, max_layer); }
+  void wires_of(std::span<const TimingModel::NetPin> pins, const WireClass& w, Wires& out) const {
+    thread_local NetScratch s;
+    s.pins.clear();
+    for (const auto& p : pins) s.pins.push_back({p.at, {p.cap[0], p.cap[1]}});
+    estimated_net(s, w, um, out.load, out.tau);
+  }
+  bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const {
+    const Side& s = side[0];
+    const Design& d = *seen;
+    const std::size_t k = timing_values();
+    out.arrival.resize(k);
+    const Id cell = d.pins()[idx(drv)].cell;
+    const std::int32_t l = cell == kInvalidId ? -1 : master == kInvalidId ? cell_lib[idx(cell)] : master_lib[idx(master)];
+    drive_net<false>(
+        d, net_of(d, drv), drv, l, load,
+        [&](Id from) {
+          for (const Changed& c : changed)
+            if (c.pin == from) return std::pair<const float*, const float*>(c.signal->slew.data(), c.signal->arrival.data());
+          return std::pair<const float*, const float*>(&s.slew[idx(from) * 2], s.arrival.data() + idx(from) * k);
+        },
+        [](std::uint32_t, float) {}, out.arrival.data(), out.slew.data());
+    return out.slew[0] >= 0 || out.slew[1] >= 0;
+  }
+  bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const {
+    const TimingCell& c = lib->cells[idx(master_lib[idx(b.master)])];
+    out.slew = {kNoSlew, kNoSlew};
+    out.arrival.assign(in.arrival.size(), -kInf);
+    float total[2] = {kNoSlew, kNoSlew};
+    for (const TimingArc& a : c.arcs) {
+      const std::size_t i = a.in_rise, o = a.out_rise;
+      if (in.slew[i] < 0) continue;
+      float delay, os, ot;
+      arc_values<false>(a, in.slew[i], load, delay, os, ot);
+      for (std::size_t g = 0; g < in.arrival.size(); g += 2) out.arrival[g + o] = std::max(out.arrival[g + o], in.arrival[g + i] + delay);
+      out.slew[o] = std::max(out.slew[o], os);
+      total[o] = std::max(total[o], ot);
+    }
+    for (int e = 0; e < 2; ++e) {
+      float& x = out.slew[static_cast<std::size_t>(e)];
+      if (x > 0 && load.resistive(e, x)) x = load.driver_slew(e, x, total[e]);
+    }
+    return out.slew[0] >= 0 || out.slew[1] >= 0;
+  }
+  void at_sink(const Signal& drv, const float* tau, Signal& out) const {
+    out.arrival.resize(drv.arrival.size());
+    for (std::size_t e = 0; e < 2; ++e) {
+      StageDelay w{0.0f, kNoSlew};
+      if (drv.slew[e] >= 0) w = stage_delay(tau[e], drv.slew[e]);
+      out.slew[e] = w.slew;
+      for (std::size_t g = e; g < drv.arrival.size(); g += 2) out.arrival[g] = drv.arrival[g] + w.delay;
+    }
+  }
+  float slack(Id sink, const Signal& x) const {
+    const Side& s = side[0];
+    const Design& d = *seen;
+    const std::size_t k = timing_values();
+    float extra[2] = {0.0f, 0.0f};  // what the slew costs behind the pin
+    const std::uint16_t q = lib_pin[idx(sink)];
+    if (q != 0xffff) {
+      const std::size_t c = idx(d.pins()[idx(sink)].cell);
+      const auto l = static_cast<std::size_t>(cell_lib[c]);
+      const TimingCell& t = lib->cells[l];
+      const float* old = &s.slew[idx(sink) * 2];
+      bool seen_arc[2] = {false, false};
+      const auto take = [&](int e, float v) {
+        extra[e] = seen_arc[e] ? std::max(extra[e], v) : v;
+        seen_arc[e] = true;
+      };
+      for (std::uint32_t i = info[l].from_begin[q]; i < info[l].from_begin[q + 1u]; ++i) {
+        const TimingArc& a = t.arcs[info[l].from_arcs[i]];
+        const std::size_t e = a.in_rise;
+        const Id out = pin_of[pin_base[c] + a.to];
+        if (out == kInvalidId || x.slew[e] < 0 || old[e] < 0 || is_off(c, info[l].from_arcs[i])) continue;
+        const Id n = net_of(d, out);
+        if (n == kInvalidId || driver[idx(n)] != out || level[idx(n)] < 0) continue;
+        const float load = s.load[idx(n)].total(a.out_rise);
+        take(a.in_rise, lib->worst(a.delay[0], x.slew[e], load) - lib->worst(a.delay[0], old[e], load));
+      }
+      if (role[idx(sink)] >= 0)
+        for (const Capture& y : captures[idx(endpoints[idx(role[idx(sink)])].captures)])
+          if (!y.hold && y.check >= 0)
+            for (int e = 0; e < 2; ++e)
+              if (y.data[e] && x.slew[idx(e)] >= 0 && old[e] >= 0)
+                take(e, lib->worst(t.checks[idx(y.check)].margin, x.slew[idx(e)], y.clock_slew) - lib->worst(t.checks[idx(y.check)].margin, old[e], y.clock_slew));
+    }
+    float w = kInf;
+    const float* need = s.need.data() + idx(sink) * k;
+    for (std::size_t i = 0; i < k; ++i)
+      if (std::isfinite(x.arrival[i]) && std::isfinite(need[i])) w = std::min(w, need[i] - x.arrival[i] - extra[i & 1]);
+    return w;
+  }
+
+  struct Model final : TimingModel {
+    const State& s;
+    explicit Model(const State& state) : s(state) {}
+    std::span<const Id> alternatives(Id master) const override { return s.alternatives(master); }
+    bool dont_use(Id master) const override { return s.dont_use(master); }
+    float max_load(Id master) const override { return s.max_load(master); }
+    float drive_resistance(Id master) const override { return s.drive_resistance(master); }
+    std::span<const Buffer> buffers() const override { return s.buffers(); }
+    std::size_t timing_values() const override { return s.timing_values(); }
+    Id driver(Id net) const override { return s.driver_of(net); }
+    std::array<float, 2> pin_cap(Id pin, Id master) const override { return s.pin_cap(pin, master); }
+    Signal signal(Id pin) const override { return s.signal(pin); }
+    WireClass wire_class(int min_layer, int max_layer) const override { return s.wire_class(min_layer, max_layer); }
+    void wires(std::span<const NetPin> pins, const WireClass& w, Wires& out) const override { s.wires_of(pins, w, out); }
+    bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const override { return s.drive(drv, master, changed, load, out); }
+    bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const override { return s.drive(b, in, load, out); }
+    void at_sink(const Signal& drv, const float* tau, Signal& out) const override { s.at_sink(drv, tau, out); }
+    float slack(Id sink, const Signal& x) const override { return s.slack(sink, x); }
+  } answers{*this};
 
   // --- Updates -----------------------------------------------------------------------------
 
@@ -1263,8 +1550,12 @@ struct GraphSta::State : DesignListener {
     if (attached != &d) {  // nobody says what changed
       everything = maybe_structure = true;
       dirty.clear();
+      swapped.clear();
     }
     stats = {};
+    for (Id c : swapped)
+      if (!maybe_structure) maybe_structure = !swap(d, c);
+    swapped.clear();
     if (maybe_structure) {
       const std::uint64_t now = signature_of(d);
       if (seen != &d || now != signature) {
@@ -1419,6 +1710,8 @@ GraphSta::GraphSta(const TimingOptions& o, std::shared_ptr<const TimingLibrary> 
 GraphSta::~GraphSta() { detach(); }
 
 void GraphSta::update(const Design& design) { st_->update(design); }
+
+const TimingModel* GraphSta::model() const { return st_->seen && !st_->everything ? &st_->answers : nullptr; }
 
 double GraphSta::net_slack(Id net) const {
   if (net < 0 || idx(net) >= st_->level.size() || st_->level[idx(net)] < 0) return std::numeric_limits<double>::infinity();

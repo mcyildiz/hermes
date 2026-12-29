@@ -802,7 +802,7 @@ void inspector_panel(App& app, float x, float y, float h) {
     if (auto r = s.last_route())
       ImGui::Text("Route WL %s%s  overflow %.0f%s", app.um(static_cast<Dbu>(r->stats.wirelength)).c_str(), unit,
                   r->stats.total_overflow, r->incremental ? " (incr.)" : "");
-    if (auto t = s.last_timing()) ImGui::Text("WNS %.1f ps   TNS %.1f ps", t->wns_ps, t->tns_ps);
+    if (auto t = s.last_timing(); t && t->ran) ImGui::Text("WNS %.1f ps   TNS %.1f ps", t->wns_ps, t->tns_ps);
     if (auto f = s.last_flow()) {
       for (const auto& [stage, sec] : f->stage_seconds) {
         ImGui::PushStyleColor(ImGuiCol_Text, kMuted);

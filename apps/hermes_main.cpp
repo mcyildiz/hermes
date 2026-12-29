@@ -429,7 +429,7 @@ int run_batch(const SessionArgs& a) {
       tr->summary("place_s_per_1m_instances", rt.wall_s_per_million());
       tr->summary("place_cores_busy", rt.cores_busy());
     }
-    if (auto t = s.last_timing()) {
+    if (auto t = s.last_timing(); t && t->ran) {
       tr->summary("wns_ps", t->wns_ps);
       tr->summary("tns_ps", t->tns_ps);
     }

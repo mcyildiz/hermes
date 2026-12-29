@@ -18,8 +18,10 @@
 // Placement, legalization and routing steps end by logging a runtime report
 // (runtime_report.hpp): time per 1M instances or nets, threads, CPU vs wall time.
 
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "hermes/db/design.hpp"
 #include "hermes/flow/runtime_report.hpp"
@@ -31,13 +33,15 @@
 #include "hermes/place/incremental_placer.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
+#include "hermes/timing/sta.hpp"
 
 namespace hermes {
 
 /// Engine state that persists between steps. One per design; never stored
 /// in Design. Not thread safe: one step at a time (e.g. one background job).
 struct FlowEngines {
-  explicit FlowEngines(GlobalRouterOptions router_opts = {}) : router(router_opts) {}
+  explicit FlowEngines(GlobalRouterOptions router_opts = {});
+  ~FlowEngines();
 
   /// Holds the global routes between steps. Steps that move most cells
   /// (place_design, global_place) drop its routes, so the next
@@ -47,14 +51,32 @@ struct FlowEngines {
   /// Makes changed cells legal again. It may be attached to the design, which
   /// must then outlive this.
   IncrementalPlacer incremental;
-  // Timing (placeholder wire-delay STA until a Liberty engine exists).
-  double clock_period_ps = 1000.0;
-  double wire_delay_ps_per_dbu = 0.001;
+  /// Timing settings; may change between steps.
+  TimingOptions timing;
   /// Design version the routes were last brought up to date with (0 = none).
   std::uint64_t routed_version = 0;
 
   /// Drops the routes (keeps the router options).
   void clear_routes();
+
+  /// The timing engine that `timing` asks for, null if timing is off. Made
+  /// when it is first needed, and again when `timing` changes. It takes its
+  /// wires from the routes while they fit the design, else from the pins.
+  /// Throws std::runtime_error if the engine cannot be made.
+  StaEngine* sta(const Design& design);
+  /// Lets the timing engine follow the changes of this design (tracking on),
+  /// which must then outlive this. Else every update looks at all nets.
+  void attach_timing(Design& design) { followed_ = &design; }
+  /// Every step that makes routes calls it.
+  void routes_changed() { ++route_serial_; }
+
+ private:
+  class RouteWires;
+  Design* followed_ = nullptr;
+  std::uint64_t route_serial_ = 0, wires_serial_ = 0;
+  TimingOptions made_with_;
+  std::unique_ptr<RouteWires> wires_;
+  std::unique_ptr<StaEngine> sta_;  ///< Reads *wires_: goes first.
 };
 
 // --- Placement -----------------------------------------------------------------
@@ -171,14 +193,32 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
 // --- Timing / QoR --------------------------------------------------------------
 
 struct TimingStepResult {
+  bool ran = false;                ///< false: timing is off (engine "none").
+  std::string engine;              ///< Name of the engine.
+  std::string model;               ///< What it says about its model.
   double wns_ps = 0.0;
   double tns_ps = 0.0;
-  double clock_period_ps = 0.0;
+  double clock_period_ps = 0.0;    ///< sta.user.clock_period_ps (only the engine "wire" uses it).
+  TimingSummary setup;
+  std::optional<TimingSummary> hold;
+  /// The worst paths, worst first (TimingOptions::report_paths).
+  struct PathPoint {
+    std::string pin, master;       ///< "cell/pin" or the port.
+    bool rise = false;
+    double arrival = 0.0, slew = 0.0;
+  };
+  struct Path {
+    double slack = 0.0, required = 0.0;
+    std::vector<PathPoint> points;
+  };
+  std::vector<Path> paths;
   double seconds = 0.0;
+  RuntimeReport runtime;
 };
 
-/// Static timing on the current placement (WireDelaySta placeholder).
-TimingStepResult time_design(const Design& design, const FlowEngines& eng);
+/// Static timing on the current placement, or on the routes if they fit it.
+/// Does nothing if timing is off.
+TimingStepResult time_design(const Design& design, FlowEngines& eng);
 
 /// QoR report. Uses the router's 3-D usage when it has routes, else the
 /// estimate on the router's GCell grid (the report says which).

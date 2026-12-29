@@ -579,14 +579,22 @@ struct GraphSta::State : DesignListener {
         ++total;
         if (open[n] == 0) level[n] = 0, order.push_back(static_cast<Id>(n));
       }
-    std::size_t loops = 0, next = 0;
+    std::size_t loops = 0, next = 0, tried = 0;
+    std::vector<Id> reached;  // some of their inputs are done
     for (std::size_t k = 0;; ++k) {
       if (k == order.size()) {
-        // Nets left are on or behind a loop: cut it at the first one.
+        // Nets left are on or behind a loop: cut it where a signal enters.
         if (order.size() == total) break;
-        while (!(in_graph(next) && level[next] < 0)) ++next;
-        level[next] = at[next];
-        order.push_back(static_cast<Id>(next));
+        while (tried < reached.size() && level[idx(reached[tried])] >= 0) ++tried;
+        std::size_t cut;
+        if (tried < reached.size()) {
+          cut = idx(reached[tried]);
+        } else {
+          while (!(in_graph(next) && level[next] < 0)) ++next;
+          cut = next;
+        }
+        level[cut] = at[cut];
+        order.push_back(static_cast<Id>(cut));
         ++loops;
       }
       const Id n = order[k];
@@ -594,6 +602,7 @@ struct GraphSta::State : DesignListener {
         if (level[idx(m)] >= 0) return;
         at[idx(m)] = std::max(at[idx(m)], level[idx(n)] + 1);
         if (--open[idx(m)] <= 0) level[idx(m)] = at[idx(m)], order.push_back(m);
+        else if (reached.empty() || reached.back() != m) reached.push_back(m);
       });
     }
     if (loops > 0) HLOG_WARN_ID(log_sta, "STA-0022", "{} combinational loops cut", loops);

@@ -259,6 +259,59 @@ void bind_log(py::module_& parent) {
 }
 
 
+void bind_timing(py::module_& m) {
+  py::class_<TimingOptions>(m, "TimingOptions", "Timing engine and its settings (option area sta).")
+      .def(py::init<>())
+      .def_readwrite("engine", &TimingOptions::engine, "none, wire (placeholder) or graph (Liberty and SDC).")
+      .def_readwrite("clock_period_ps", &TimingOptions::clock_period_ps, "Engine wire: clock period.")
+      .def_readwrite("wire_delay_ps_per_dbu", &TimingOptions::wire_delay_ps_per_dbu)
+      .def_readwrite("liberty", &TimingOptions::liberty, "Liberty files (assign a list; wildcards allowed).")
+      .def_readwrite("sdc", &TimingOptions::sdc)
+      .def_readwrite("wire_rc", &TimingOptions::wire_rc, "File with set_layer_rc and set_wire_rc lines.")
+      .def_readwrite("wire_res_kohm_per_um", &TimingOptions::wire_res_kohm_per_um)
+      .def_readwrite("wire_cap_ff_per_um", &TimingOptions::wire_cap_ff_per_um)
+      .def_readwrite("routed_wires", &TimingOptions::routed_wires)
+      .def_readwrite("hold", &TimingOptions::hold)
+      .def_readwrite("report_paths", &TimingOptions::report_paths);
+  py::class_<TimingSummary>(m, "TimingSummary")
+      .def_readonly("wns", &TimingSummary::wns)
+      .def_readonly("tns", &TimingSummary::tns)
+      .def_readonly("worst_slack", &TimingSummary::worst_slack)
+      .def_readonly("endpoints", &TimingSummary::endpoints)
+      .def_readonly("violations", &TimingSummary::violations);
+  py::class_<TimingStepResult> r(m, "TimingResult");
+  py::class_<TimingStepResult::PathPoint>(r, "PathPoint")
+      .def_readonly("pin", &TimingStepResult::PathPoint::pin)
+      .def_readonly("master", &TimingStepResult::PathPoint::master)
+      .def_readonly("rise", &TimingStepResult::PathPoint::rise)
+      .def_readonly("arrival", &TimingStepResult::PathPoint::arrival)
+      .def_readonly("slew", &TimingStepResult::PathPoint::slew);
+  py::class_<TimingStepResult::Path>(r, "Path")
+      .def_readonly("slack", &TimingStepResult::Path::slack)
+      .def_readonly("required", &TimingStepResult::Path::required)
+      .def_readonly("points", &TimingStepResult::Path::points);
+  r.def_readonly("ran", &TimingStepResult::ran)
+      .def_readonly("engine", &TimingStepResult::engine)
+      .def_readonly("model", &TimingStepResult::model)
+      .def_readonly("wns_ps", &TimingStepResult::wns_ps)
+      .def_readonly("tns_ps", &TimingStepResult::tns_ps)
+      .def_readonly("setup", &TimingStepResult::setup)
+      .def_readonly("hold", &TimingStepResult::hold)
+      .def_readonly("paths", &TimingStepResult::paths)
+      .def_readonly("seconds", &TimingStepResult::seconds);
+  m.def("time_design", [](const Design& d, const TimingOptions& o) {
+        FlowEngines eng;
+        eng.timing = o;
+        return time_design(d, eng);
+      }, py::arg("design"), py::arg("options") = TimingOptions{}, py::call_guard<py::gil_scoped_release>(),
+      "Static timing on the current placement.");
+  m.def("timing_engines", [] {
+    std::vector<std::pair<std::string, std::string>> v;
+    for (const auto& e : sta_engines()) v.emplace_back(e.name, e.help);
+    return v;
+  }, "Names of the timing engines and what they are.");
+}
+
 void bind_qor(py::module_& m) {
   py::class_<QorOptions>(m, "QorOptions")
       .def(py::init<>())
@@ -1213,12 +1266,17 @@ PYBIND11_MODULE(_hermes, m) {
 
   bind_qor(m);
 
+  bind_timing(m);
+
   py::class_<FlowOptions>(m, "FlowOptions")
       .def(py::init<>())
       .def_readwrite("placer", &FlowOptions::placer)
       .def_readwrite("router", &FlowOptions::router)
-      .def_readwrite("clock_period_ps", &FlowOptions::clock_period_ps)
-      .def_readwrite("wire_delay_ps_per_dbu", &FlowOptions::wire_delay_ps_per_dbu)
+      .def_readwrite("timing", &FlowOptions::timing, "Timing engine and its settings (TimingOptions).")
+      .def_property("clock_period_ps", [](const FlowOptions& o) { return o.timing.clock_period_ps; },
+                    [](FlowOptions& o, double v) { o.timing.clock_period_ps = v; }, "timing.clock_period_ps")
+      .def_property("wire_delay_ps_per_dbu", [](const FlowOptions& o) { return o.timing.wire_delay_ps_per_dbu; },
+                    [](FlowOptions& o, double v) { o.timing.wire_delay_ps_per_dbu = v; }, "timing.wire_delay_ps_per_dbu")
       .def_readwrite("run_detailed_route", &FlowOptions::run_detailed_route)
       .def_readwrite("run_routing", &FlowOptions::run_routing)
       .def_readwrite("report_qor", &FlowOptions::report_qor)
@@ -1272,6 +1330,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readonly("placement", &FlowReport::placement)
       .def_readonly("global_route", &FlowReport::global_route)
       .def_readonly("detailed_route", &FlowReport::detailed_route)
+      .def_readonly("timing", &FlowReport::timing)
       .def_readonly("final_wns_ps", &FlowReport::final_wns_ps)
       .def_readonly("final_tns_ps", &FlowReport::final_tns_ps)
       .def_readonly("cancelled", &FlowReport::cancelled)

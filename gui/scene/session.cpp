@@ -32,7 +32,27 @@ struct Session::Loaded {
   std::shared_ptr<TechInfo> tech;
   std::string source;
   double seconds = 0.0;
+  std::vector<io::InputItem> timing_files;  ///< From the manifest.
 };
+
+namespace {
+/// The timing files of the manifest become the values of sta.user.*, except
+/// where the user has set them. Those of the design before are forgotten.
+void use_timing_files(Config& cfg, const std::vector<io::InputItem>& files) {
+  static constexpr std::string_view kFrom = "the input's manifest";
+  static constexpr std::pair<std::string_view, std::string_view> kOptions[] = {
+      {"lib", "sta.user.liberty"}, {"sdc", "sta.user.sdc"}, {"rc", "sta.user.wire_rc"}};
+  for (const auto& [role, name] : kOptions) {
+    const std::string origin = cfg.origin(name);
+    if (!origin.empty() && origin != kFrom) continue;
+    std::vector<std::string> paths;
+    for (const io::InputItem& f : files)
+      if (f.role == role) paths.push_back(f.path);
+    if (!paths.empty()) cfg.set(name, role == "lib" ? list_option(paths) : quote_option(paths.back()), std::string(kFrom));
+    else if (!origin.empty()) cfg.reset(name);
+  }
+}
+}  // namespace
 
 std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOptions& router) {
   RouteUsageOptions o;
@@ -73,6 +93,7 @@ Session::~Session() {
   job_ = {};
   log::remove_sink(sink_id_);
   pub_.reset();
+  engines_.reset();  // follows the design
   design_.reset();
 }
 
@@ -133,9 +154,10 @@ void Session::install(std::unique_ptr<Loaded> l) {
   routes_.reset();
   usage_.reset();
   routes_version_ = 0;
+  use_timing_files(config_, l->timing_files);
   engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
-  engines_->clock_period_ps = config_.of<TimingOptions>().clock_period_ps;
-  engines_->wire_delay_ps_per_dbu = config_.of<TimingOptions>().wire_delay_ps_per_dbu;
+  engines_->timing = config_.of<TimingOptions>();
+  engines_->attach_timing(*design_);
   engines_->incremental.attach(*design_);
   undo_.clear();
   ++generation_;
@@ -164,6 +186,7 @@ bool Session::open(const std::string& path, const io::Options& given, std::strin
           l->tech = make_tech_info(*l->design, gr);
           l->pub = std::make_unique<SnapshotPublisher>(*l->design);
           l->source = path;
+          l->timing_files = std::move(info.plan.timing);
           l->seconds = now_s() - t0;
           HLOG_INFO(log_gui, "loaded {} ({} cells, {} nets) in {:.3f} s", path, l->design->num_cells(),
                     l->design->num_nets(), l->seconds);
@@ -280,13 +303,7 @@ bool Session::start_flow(const FlowOptions& opts, std::string* why) {
           rs.runtime = r->runtime.at(1);  // placement, global route
           out.route = rs;
         }
-        if (!r->cancelled) {
-          TimingStepResult t;
-          t.wns_ps = r->final_wns_ps;
-          t.tns_ps = r->final_tns_ps;
-          t.clock_period_ps = eng.clock_period_ps;
-          out.timing = t;
-        }
+        if (!r->cancelled) out.timing = r->timing;
         if (r->has_qor) out.qor = std::make_shared<QorReport>(r->qor);
         out.flow = std::move(r);
       },

@@ -853,6 +853,17 @@ void test_manifest() {
   CHECK(has(throws<io::InputError>([&] { io::plan_input(root.string()); }), "no file matches"));
   write_file(root / "hermes.inputs", "format foo\n");
   CHECK(has(throws<io::InputError>([&] { io::plan_input(root.string()); }), "unknown format"));
+  // Files for timing: kept apart, no reader gets them; they must be there.
+  write_file(root / "x.lib", "library(x) {}");
+  write_file(root / "x.sdc", "");
+  const std::string files = "lef lib/*.lef\ndef two.def\n";
+  write_file(root / "hermes.inputs", files + "lib *.lib\nsdc x.sdc\n");
+  p = io::plan_input(root.string());
+  CHECK(p.format == "lefdef" && p.items.size() == 2 && p.timing.size() == 2);
+  CHECK(p.timing[0].role == "lib" && p.timing[1].role == "sdc" && has(p.timing[1].path, "x.sdc"));
+  CHECK(io::load_input(root.string()).num_cells() == 5);
+  write_file(root / "hermes.inputs", files + "sdc none.sdc\n");
+  CHECK(has(throws<io::InputError>([&] { io::plan_input(root.string()); }), "file not found"));
   // A manifest path directly.
   write_file(root / "alt.inputs", "lef lib/a.lef\ndef one.def\n");
   CHECK(io::plan_input((root / "alt.inputs").string()).format == "lefdef");

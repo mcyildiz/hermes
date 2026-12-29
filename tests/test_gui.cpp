@@ -859,7 +859,21 @@ void test_step_commands() {
   CHECK(s.last_placement() && s.last_placement()->iterations > 0);
   CHECK(s.last_legalize() && s.last_legalize()->legal);
   CHECK(s.last_route() && !s.last_route()->incremental && s.last_route()->stats.nets_routed > 0);
-  CHECK(s.last_timing() && s.last_timing()->clock_period_ps == 200.0);
+  CHECK(s.last_timing() && s.last_timing()->ran && s.last_timing()->clock_period_ps == 200.0);
+  // Timing off, and an engine without its files: an error that says what is missing.
+  sr = ScriptRunner{};
+  sr.add({"timing engine=none"});
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && s.last_timing() && !s.last_timing()->ran);
+  sr = ScriptRunner{};
+  sr.add({"timing engine=graph"});
+  run_script(sr, ctx, reg);
+  CHECK(sr.failed());
+  CHECK(!reg.run(ctx, "timing engine=bogus paths=-1").ok);
+  sr = ScriptRunner{};
+  sr.add({"timing engine=wire"});
+  run_script(sr, ctx, reg);
+  CHECK(!sr.failed() && s.last_timing()->ran);
   CHECK(s.qor() && s.qor()->congestion.routed);
   for (const auto& n : s.qor()->notes) CHECK(n.find("changed after the last global route") == std::string::npos);
   const double wl = s.last_route()->stats.wirelength;

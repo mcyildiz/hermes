@@ -33,6 +33,9 @@ from ._hermes import (  # noqa: F401
     RouteRule,
     RoutingLayer,
     SnapshotPublisher,
+    TimingOptions,
+    TimingResult,
+    TimingSummary,
     Transaction,
     compute_backend,
     compute_qor,
@@ -45,6 +48,8 @@ from ._hermes import (  # noqa: F401
     run_flow_async,
     set_compute_backend,
     set_num_threads,
+    time_design,
+    timing_engines,
     track,
 )
 

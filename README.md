@@ -792,11 +792,17 @@ Every run ends with a quality report, printed and written to
   (default 2) is there because a gap that just fits the shortest legal wire is
   hard to hit. Without EOL or AREA in the LEF, the default spacing and one wire
   width are used, with a warning. The shapes stay as read (GUI layer `PG`, off
-  by default; `.hdb` keeps them, the DEF writer does not write them). DEF
-  routing blockages are only read for layers they cover whole. Designs without PG shapes (Bookshelf) can keep a
+  by default; `.hdb` keeps them, the DEF writer does not write them). Designs without PG shapes (Bookshelf) can keep a
   share of the tracks free: `db.model.user.pg_reserve = 20`, or one percentage per
   layer from the bottom, `[0, 0, 10, 10, 20, 20]`. The factor is
   `db.model.user.pg_mar_factor`; `global_route` takes both by their short names.
+* **Routing blockages** (DEF `BLOCKAGES`, `- LAYER ...`, rectangles and
+  polygons) take tracks like obstructions, with the layer's minimum spacing or
+  their own `SPACING` or `DESIGNRULEWIDTH`. Over the whole die they close the
+  layer. One that belongs to a component counts only while that is fixed; those
+  for `FILLS` and `SLOTS` are not for wires. `.hdb` keeps them, the DEF writer
+  does not write them, and the GUI does not draw them.
+  `db.model.user.routing_blockages = false` ignores those over a part of the die.
 * **Obstructions** (LEF MACRO OBS, and the power/ground pins of the cells) take
   tracks in the same way, shape by shape and layer by layer, each with its
   spacing: the layer's minimum spacing for OBS (`USEMINSPACING OBS OFF`,

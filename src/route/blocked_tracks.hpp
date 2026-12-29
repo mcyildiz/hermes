@@ -2,7 +2,8 @@
 
 // Tracks that metal already in place takes from the global router: power and
 // ground shapes, the obstructions and power/ground pins of the cells (LEF OBS,
-// shape by shape), and whole macros where the input lists no obstructions.
+// shape by shape), the routing blockages of the DEF, and whole macros where
+// the input lists no obstructions.
 //
 // Per track (of the layer's direction) the model asks where along it a
 // default-rule wire can lie without a spacing violation to that metal:
@@ -60,8 +61,9 @@ struct BlockedShare {
 
 /// What blocks `layer`: `boxes` (whole macros), and with `lef_layers` (the
 /// stack is the design's own, Design::routing_layers()) the shapes of its
-/// power/ground network and of its cells.
+/// power/ground network and of its cells, and with `blockages` also
+/// Design::routing_blockages().
 BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, bool lef_layers, const BinGrid& g,
-                            const std::vector<Rect>& boxes, double mar_factor, bool metal = false);
+                            const std::vector<Rect>& boxes, double mar_factor, bool metal = false, bool blockages = true);
 
 }  // namespace hermes

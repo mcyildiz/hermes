@@ -292,7 +292,7 @@ std::vector<std::vector<float>> layer_capacity(const Design& d, const LayerStack
       const Rect br = g.bin_rect(ix, iy);
       return keep * (file_tracks >= 0.0 ? file_tracks : static_cast<double>(horiz ? br.height() : br.width()) / li.pitch);
     };
-    const BlockedShare lost = blocked_tracks(d, li, static_cast<int>(l), lef, g, boxes[l], o.pg_mar_factor, via_room != nullptr);
+    const BlockedShare lost = blocked_tracks(d, li, static_cast<int>(l), lef, g, boxes[l], o.pg_mar_factor, via_room != nullptr, o.routing_blockages);
     for (int iy = 0; iy < ny; ++iy)
       for (int ix = 0; ix < nx; ++ix) {
         const std::size_t at = g.index(ix, iy);

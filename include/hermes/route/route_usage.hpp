@@ -97,6 +97,9 @@ struct RouteUsageOptions {
   /// one (minimum area / width) fits between its two end-of-line spacings.
   /// Shorter ones are legal but too hard for a router to hit.
   double pg_mar_factor = 2.0;
+  /// Take tracks away where the design has routing blockages
+  /// (Design::routing_blockages()).
+  bool routing_blockages = true;
   /// Count vias that pass through a layer on which their net has no wire
   /// (stacked_via_demand()).
   bool stacked_via_tracks = true;

@@ -64,7 +64,7 @@ struct Group {
 }  // namespace
 
 BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, bool lef_layers, const BinGrid& g,
-                            const std::vector<Rect>& boxes, double mar_factor, bool metal_share) {
+                            const std::vector<Rect>& boxes, double mar_factor, bool metal_share, bool blockages) {
   const bool horiz = li.dir == LayerDir::Horizontal;
   const auto lz = static_cast<std::size_t>(layer);
   const RoutingLayer rl = lef_layers ? d.routing_layers()[lz] : RoutingLayer{};
@@ -89,6 +89,17 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
   // Whole macros: minimum spacing, as for the obstructions they stand for.
   const Dbu box_across = rl.spacing > 0 ? half + spacing : static_cast<Dbu>(std::llround(0.5 * static_cast<double>(li.width) + gap));
 
+  // An obstruction with the spacing its input asks for.
+  const auto obstruction = [&](const auto& q) {
+    const PgNetwork::SpacingTable& table = ms ? table_of(ms) : table_of(pg);
+    if (q.spacing >= 0) return Pad{q.box, half + q.spacing, q.spacing};
+    if (q.rule_width == 0) return Pad{q.box, half + spacing, eol};
+    if (q.rule_width < 0) return metal_pad(table, q.box);
+    Pad p = metal_pad(table, {0, 0, q.rule_width, std::max({q.rule_width, q.box.width(), q.box.height()})});
+    p.box = q.box;
+    return p;
+  };
+
   // The pads of each via type on this layer.
   std::vector<std::vector<Pad>> pads(pg ? pg->via_defs.size() : 0);
   bool any = !boxes.empty();
@@ -108,19 +119,13 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
       const MasterShapes::Shape& q = ms->shapes[k];
       if (q.layer != layer) continue;
       any_shape = true;
-      if (q.spacing >= 0) {
-        shapes[m].push_back({q.box, half + q.spacing, q.spacing});
-      } else if (q.rule_width == 0) {
-        shapes[m].push_back({q.box, half + spacing, eol});
-      } else if (q.rule_width > 0) {
-        Pad p = metal_pad(table_of(ms), {0, 0, q.rule_width, std::max({q.rule_width, q.box.width(), q.box.height()})});
-        p.box = q.box;
-        shapes[m].push_back(p);
-      } else {
-        shapes[m].push_back(metal_pad(table_of(ms), q.box));
-      }
+      shapes[m].push_back(obstruction(q));
     }
-  any = any || any_shape;
+  std::vector<Pad> closed;
+  if (lef_layers && blockages)
+    for (const RoutingBlockage& b : d.routing_blockages())
+      if (b.layer == layer) closed.push_back(obstruction(b));
+  any = any || any_shape || !closed.empty();
   if (!any) return {};
 
   // Lanes are the GCell rows of a horizontal layer, the columns of a
@@ -146,6 +151,7 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
   };
   const auto each_shape = [&](auto&& f) {
     for (const Rect& r : boxes) emit(r, box_across, eol, true, f);
+    for (const Pad& p : closed) emit(p.box, p.across, p.along, true, f);
     if (pg) {
       for (const auto& w : pg->wires)
         if (w.layer == layer) {

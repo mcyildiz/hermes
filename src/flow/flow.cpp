@@ -143,7 +143,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.key("pg_reserve").begin_array();
   for (double r : o.router.pg_reserve) j.value(r);
   j.end_array();
-  j.kv("pg_mar_factor", o.router.pg_mar_factor);
+  j.kv("pg_mar_factor", o.router.pg_mar_factor).kv("routing_blockages", o.router.routing_blockages);
   j.kv("stacked_via_tracks", o.router.stacked_via_tracks);
   j.kv("direct_pin_connection_gcells", o.router.direct_pin_connection_gcells).kv("direct_pin_connection_length", o.router.direct_pin_connection_length).kv("direct_pin_connection_in_dbu", o.router.direct_pin_connection_in_dbu);
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);

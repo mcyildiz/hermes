@@ -388,6 +388,63 @@ void test_obstructions_block_tracks() {
   CHECK(near(m2_capacity(obs_design({}), low)[3], 10));
 }
 
+// Routing blockages take the tracks an obstruction there would, on their layer
+// only and unless the option is off; and the router goes around them.
+void test_routing_blockages() {
+  const Rect bar{2100, 475, 4900, 525};  // as in obs_design()
+  const auto with = [&](RoutingBlockage b) {
+    Design d = obs_design({});
+    d.set_routing_blockages({b});
+    d.flush();
+    return m2_capacity(d);
+  };
+  const Rect in{100, 475, 2900, 525};
+  CHECK(with({bar, 1}) == m2_capacity(obs_design({{in, 1}})) && near(with({bar, 1})[3], 8));
+  CHECK(with({bar, 1, -1}) == m2_capacity(obs_design({{in, 1, -1}})) && near(with({bar, 1, -1})[3], 6));
+  CHECK(with({bar, 1, 41}) == m2_capacity(obs_design({{in, 1, 41}})));
+  CHECK(with({bar, 1, 0, 150}) == m2_capacity(obs_design({{in, 1, 0, 150}})));
+  CHECK(with({bar, 2}) == m2_capacity(obs_design({})));
+  {
+    Design d = pg_design({});  // no cell shapes at all
+    d.set_routing_blockages({{bar, 1}});
+    RouteUsageOptions off;
+    off.routing_blockages = false;
+    CHECK(near(m2_capacity(d)[3], 8) && m2_capacity(d, off) == m2_capacity(pg_design({})));
+  }
+  // A blockage in the middle of the die, on all layers but the top one of
+  // each direction.
+  Design d = make(4000, 1200);
+  const Rect die = d.die();
+  const Rect wall{die.xlo + die.width() / 3, die.ylo + die.height() / 3, die.xlo + die.width() / 2, die.ylo + die.height() / 2};
+  std::vector<RoutingBlockage> b;
+  const int L = static_cast<int>(d.routing_layers().size());
+  for (int l = 0; l + 2 < L; ++l) b.push_back({wall, l});
+  d.set_routing_blockages(b);
+  for (Id c = 0; c < static_cast<Id>(d.num_cells()); ++c)  // no pins in it
+    if (const Rect q = d.cell(c).bbox(); d.cell(c).movable() && q.xhi > wall.xlo - 2000 && q.xlo < wall.xhi + 2000 && q.yhi > wall.ylo - 2000 && q.ylo < wall.yhi + 2000)
+      d.move_cell(c, {q.xlo - wall.width() - 4000, q.ylo});
+  d.flush();
+  const auto inside = [&](bool on) {
+    GlobalRouterOptions o = opts();
+    o.routing_blockages = on;
+    GlobalRouter r(o);
+    r.route(d);
+    CHECK(all_connected(d, r));
+    const RouteUsage3D u = r.route_usage(d);
+    double used = 0.0;
+    for (int l = 1; l + 2 < L; ++l)
+      for (int y = 0; y < u.grid.ny(); ++y)
+        for (int x = 0; x < u.grid.nx(); ++x) {
+          const Rect q = u.grid.bin_rect(x, y);
+          if (q.xlo >= wall.xlo && q.ylo >= wall.ylo && q.xhi <= wall.xhi && q.yhi <= wall.yhi) used += u.demand[static_cast<std::size_t>(l)][u.grid.index(x, y)];
+        }
+    return used;
+  };
+  const double off = inside(false), on = inside(true);
+  std::printf("  tracks used in the blockage: %.0f, %.0f if it is ignored (%d layers)\n", on, off, L);
+  CHECK(L > 3 && off > 0 && on < 0.3 * off);
+}
+
 // All turns of a shape agree with the cell's box.
 void test_master_shapes_turn() {
   MasterShapes::Master m;
@@ -2487,6 +2544,7 @@ int main(int argc, char** argv) {
       {"pg_gaps_along_tracks", test_pg_gaps_along_tracks},
       {"pg_reserve", test_pg_reserve},
       {"obstructions_block_tracks", test_obstructions_block_tracks},
+      {"routing_blockages", test_routing_blockages},
       {"master_shapes_turn", test_master_shapes_turn},
       {"pins_of_blocked_macros", test_pins_of_blocked_macros},
       {"stacked_vias", test_stacked_vias},

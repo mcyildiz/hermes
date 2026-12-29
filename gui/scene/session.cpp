@@ -43,6 +43,7 @@ std::shared_ptr<TechInfo> make_tech_info(const Design& d, const GlobalRouterOpti
   o.macro_blocked_layers = router.macro_blocked_layers;
   o.pg_reserve = router.pg_reserve;
   o.pg_mar_factor = router.pg_mar_factor;
+  o.routing_blockages = router.routing_blockages;
   o.stacked_via_tracks = router.stacked_via_tracks;
   LayerStack st = layer_stack_for(d, o);
   // Same GCell grid as the global router.

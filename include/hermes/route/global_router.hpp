@@ -120,6 +120,7 @@ struct GlobalRouterOptions {
   /// 2 * end-of-line spacing + pg_mar_factor * shortest legal wire (see
   /// RouteUsageOptions::pg_mar_factor).
   double pg_mar_factor = 2.0;
+  bool routing_blockages = true;  ///< See RouteUsageOptions::routing_blockages.
   /// A via that passes through a layer on which its net has no wire takes part
   /// of a track there (stacked_via_demand()). Rip-up and reroute has no layers
   /// yet: it works with an estimate from the pattern routes.

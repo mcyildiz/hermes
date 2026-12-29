@@ -365,7 +365,7 @@ CommandRegistry::CommandRegistry() {
          StepArgs st;
          std::string why;
          if (!parse_step(c, a, {"density", "density_regions", "padding", "iters", "overflow", "route", "dr", "dp", "spots",
-                                "legalize", "refine", "keep_placed", "timing", "routability", "pin_density", "screen", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "stacked_via_tracks"},
+                                "legalize", "refine", "keep_placed", "timing", "routability", "pin_density", "screen", "seed", "grid", "clock", "qor", "pg_reserve", "pg_mar_factor", "routing_blockages", "stacked_via_tracks"},
                          {"pl", "gr", "db.model", "sta", "flow", "qor"}, {}, st, &why))
            return fail(why);
          if (c.session.region())
@@ -569,7 +569,7 @@ CommandRegistry::CommandRegistry() {
          return ok("fixing dense spots in the background" + in_region(region, s));
        }});
 
-  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R gcell_tracks=N:LAYER local_net_tracks=0|1 rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K stacked_via_tracks=0|1 direct_pin_connection_length=1x|1.5um|300dbu|0 bottom_routing_layer=M2 top_routing_layer=M9]",
+  add({"global_route", "[steiner|pattern|ripup_reroute|layer_assign] [mode=auto|full|incremental] [region=x0,y0,x1,y1] [grid=N gcell_rows=R gcell_tracks=N:LAYER local_net_tracks=0|1 rrr_iters=N pg_reserve=P[,P...] pg_mar_factor=K routing_blockages=0|1 stacked_via_tracks=0|1 direct_pin_connection_length=1x|1.5um|300dbu|0 bottom_routing_layer=M2 top_routing_layer=M9]",
        "Global routing on the current placement (any placed design, e.g. one loaded from DEF). auto: incremental "
        "when routes exist (only nets whose pins changed GCell), else full. region (microns; or 'region set'): reroute only there. "
        "One step alone: steiner makes Steiner trees for the next pattern step (a plain global_route always uses spanning "
@@ -590,7 +590,7 @@ CommandRegistry::CommandRegistry() {
            if (!stage) return fail("no step '" + a[1] + "' (steiner, pattern, ripup_reroute, layer_assign)");
            a.erase(a.begin() + 1);
          }
-         if (!parse_step(c, a, {"grid", "gcell_rows", "gcell_tracks", "local_net_tracks", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor", "stacked_via_tracks", "direct_pin_connection_length", "bottom_routing_layer", "top_routing_layer"}, {"gr", "db.model"},
+         if (!parse_step(c, a, {"grid", "gcell_rows", "gcell_tracks", "local_net_tracks", "rrr_iters", "layer_assignment", "pg_reserve", "pg_mar_factor", "routing_blockages", "stacked_via_tracks", "direct_pin_connection_length", "bottom_routing_layer", "top_routing_layer"}, {"gr", "db.model"},
                          {"mode", "region"}, st, &why))
            return fail(why);
          RouteMode mode = RouteMode::Auto;

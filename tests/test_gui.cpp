@@ -870,6 +870,20 @@ void test_step_commands() {
   run_script(sr, ctx, reg);
   CHECK(sr.failed());
   CHECK(!reg.run(ctx, "timing engine=bogus paths=-1").ok);
+  // Steps that end at once: no result is lost, and a failure stops the script.
+  {
+    const auto before = s.last_end()->serial;
+    sr = ScriptRunner{};
+    for (int i = 0; i < 300; ++i) sr.add({"timing engine=none"});
+    run_script(sr, ctx, reg);
+    CHECK(!sr.failed() && s.last_end()->serial == before + 300);
+    for (int i = 0; i < 100; ++i) {
+      sr = ScriptRunner{};
+      sr.add({"timing engine=graph", "timing engine=none"});
+      run_script(sr, ctx, reg);
+      CHECK(sr.failed());
+    }
+  }
   sr = ScriptRunner{};
   sr.add({"timing engine=wire"});
   run_script(sr, ctx, reg);

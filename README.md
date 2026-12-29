@@ -791,8 +791,8 @@ else, so the engine can be changed or left out with one option:
 
 | `sta.user.engine` | |
 |---|---|
-| `none` | No timing. The placer gives no net a timing weight, the timing step is skipped |
-| `wire` (default) | Placeholder: delay = wire length, every net against one clock period. Needs no files. It does weight long nets in placement |
+| `none` (default) | No timing. The placer gives no net a timing weight, the timing step is skipped |
+| `wire` | Placeholder: delay = wire length, every net against one clock period. Needs no files. It does weight long nets in placement |
 | `graph` | Static timing with Liberty and SDC (`GraphSta`) |
 
 Another engine is a class with four functions and one call at startup; then

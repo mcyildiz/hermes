@@ -278,7 +278,7 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
 }
 
 std::string timing_text(const TimingStepResult& t) {
-  if (!t.ran) return "timing is off (sta.user.engine = none)";
+  if (!t.ran) return "timing is off (sta.user.engine = none; graph uses Liberty and SDC)";
   const auto line = [](const TimingSummary& s) {
     return std::format("worst slack {:.2f} ps, TNS {:.2f} ps, {} of {} endpoints fail", s.worst_slack, s.tns, s.violations, s.endpoints);
   };

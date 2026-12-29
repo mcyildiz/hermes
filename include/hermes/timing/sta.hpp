@@ -5,7 +5,7 @@
 // the reports use nothing else, so timing can be turned off or done by
 // any engine.
 //
-//   sta.user.engine = none     no timing: the flow runs without it
+//   sta.user.engine = none     (default) no timing: the flow runs without it
 //   sta.user.engine = wire     placeholder, delay = wire length (WireDelaySta)
 //   sta.user.engine = graph    static timing with Liberty and SDC (graph_sta.hpp)
 //
@@ -110,7 +110,7 @@ class StaEngine {
 
 /// Timing settings (option area "sta").
 struct TimingOptions {
-  std::string engine = "wire";
+  std::string engine = "none";
   // Engine "wire".
   double clock_period_ps = 1000.0;
   double wire_delay_ps_per_dbu = 0.001;

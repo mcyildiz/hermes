@@ -2902,9 +2902,9 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
 namespace {
 
 /// Empty routes on a new graph for the design as it is now.
-void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRouterOptions& o, const BinGrid& grid) {
+void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRouterOptions& o, const BinGrid& grid, bool quick = false) {
   const auto t0 = Clock::now();
-  warn_grid_options(design, o, grid);
+  if (!quick) warn_grid_options(design, o, grid);
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
   s.tracks = TrackMap(design, s.g.stack(), s.g.h_layers(), s.g.v_layers());
@@ -2932,6 +2932,8 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.routed = true;
   s.layered = false;
   s.made_with = o;
+  s.penalty = static_cast<float>(o.overflow_penalty);
+  if (quick) return;
   std::string reserved, no_tracks;
   for (int l = 0; l < s.g.num_layers(); ++l) {
     const LayerInfo& i = s.g.stack().layers[static_cast<std::size_t>(l)];
@@ -2963,7 +2965,6 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
     if (lost > 0)
       HLOG_WARN_ID(log_grt, "GRT-0031", "{} pin(s) are on no track, and the LEF forbids the short wire beside the tracks that would reach them; it is drawn anyway", lost.load());
   }
-  s.penalty = static_cast<float>(o.overflow_penalty);
   HLOG_DEBUG_ID(log_grt, "GRT-0001", "graph: {}x{} GCells ({}x{} DBU), {} layers ({}), {} edges, {:.3f} s",
                 s.g.nx(), s.g.ny(), grid.bin_width(), grid.bin_height(), s.g.num_layers(), s.g.stack().source,
                 s.g.num_edges(), since(t0));
@@ -3493,6 +3494,47 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
                res.nets_routed, s.g.nx(), s.g.ny(), res.wirelength, res.vias, res.total_overflow, res.overflow_edges,
                res.layer_overflow, res.iterations, since(t_all), res.cancelled ? " (cancelled)" : "");
   return res;
+}
+
+RouteDemand GlobalRouter::pattern_demand(const Design& design, double gcell_rows) const {
+  const auto t0 = Clock::now();
+  GlobalRouterOptions o = opts_;
+  if (gcell_rows > 0.0) {
+    o.gcell_rows = gcell_rows;
+    o.gcell_tracks = 0.0;
+    o.grid_x = o.grid_y = 0;
+  }
+  const GlobalRouter own(o);
+  State& s = *own.st_;
+  start_routes(s, design, o, own.gcell_grid(design), true);
+  const std::vector<Id> order = net_order(s, design, true);
+  GlobalRouteResult res;
+  pattern_stage(s, design, o, order, nullptr, res);
+  estimate_stacks(s, design, o, order, nullptr);  // vias take tracks too
+
+  const RouteGraph& g = s.g;
+  RouteDemand d;
+  d.grid = g.grid();
+  for (auto* v : {&d.h_use, &d.h_cap, &d.v_use, &d.v_cap}) v->assign(g.num_nodes(), 0.0f);
+  // Edges join GCell centers: a GCell gets the fuller one of its two.
+  const auto take = [&](std::vector<float>& use, std::vector<float>& cap, int node, std::uint32_t e, bool first) {
+    const auto k = static_cast<std::size_t>(node);
+    const float u = static_cast<float>(g.use(e)), c = g.cap(e);
+    if (first || u - c > use[k] - cap[k]) {
+      use[k] = u;
+      cap[k] = c;
+    }
+  };
+  for (int y = 0; y < g.ny(); ++y)
+    for (int x = 0; x < g.nx(); ++x) {
+      const int k = g.node(x, y);
+      if (x > 0) take(d.h_use, d.h_cap, k, g.h_edge(x - 1, y), true);
+      if (x + 1 < g.nx()) take(d.h_use, d.h_cap, k, g.h_edge(x, y), x == 0);
+      if (y > 0) take(d.v_use, d.v_cap, k, g.v_edge(x, y - 1), true);
+      if (y + 1 < g.ny()) take(d.v_use, d.v_cap, k, g.v_edge(x, y), y == 0);
+    }
+  HLOG_VERBOSE(log_grt, "quick look at congestion: {} nets, {}x{} GCells, {:.3f} s", order.size(), g.nx(), g.ny(), since(t0));
+  return d;
 }
 
 GlobalRouteResult GlobalRouter::run_stage(const Design& design, RouteStage stage, RunControl* ctl) {

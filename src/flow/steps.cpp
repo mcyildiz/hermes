@@ -182,6 +182,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
       dp.cells = scope.cells;
       dp.obstacles = scope.obstacles;
       dp.fence = scope.area;
+      dp.congestion = nullptr;  // Too small for a look at the whole design to pay.
     }
     r.detailed = detailed_placement(design, dp);
     design.flush();

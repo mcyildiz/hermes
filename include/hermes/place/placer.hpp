@@ -111,7 +111,16 @@ struct PlacerOptions {
   int detailed_passes = 3;             ///< DetailedPlacementOptions::passes.
   double detailed_min_gain = 0.002;    ///< DetailedPlacementOptions::min_gain.
   double detailed_max_growth = 0.02;   ///< DetailedPlacementOptions::max_growth.
-  /// Options of detailed placement for the whole design, without net weights.
+  /// Detailed placement looks at routing congestion too (needs a router): one
+  /// quick pattern route on GCells of detailed_congestion_rows rows, then moves
+  /// are judged by wire length + a surcharge in nearly full GCells
+  /// (DetailedPlacementOptions::congestion and the two after it). Whole-design
+  /// placement and legalization only, not regions or incremental placement.
+  bool detailed_congestion = true;
+  double detailed_congestion_rows = 12.0;
+  double detailed_congestion_weight = 0.15;
+  double detailed_congestion_start = 0.8;
+  /// Options of detailed placement for the whole design, without net weights and congestion.
   DetailedPlacementOptions detailed() const;
   /// Then take cells out of places that more nets must leave than there are
   /// tracks, such as pockets between macros (hermes::fix_dense_spots()).
@@ -216,7 +225,7 @@ class MixedSizePlacer {
   int refine_after_macros(Design& design, const std::vector<double>& fillers, double lambda,
                           PlacementResult& res, RunControl* ctl);
   void legalize_cells(Design& design);
-  void detailed_place(Design& design);
+  void detailed_place(Design& design, const GlobalRouter* router);
   void clamp_to_die(Design& design, Id cell) const;
 
   PlacerOptions opts_;

@@ -964,6 +964,48 @@ void test_detailed_placement() {
   CHECK(r.hpwl_after < r.hpwl_before && legal(few, 100));
   CHECK(std::fabs((total_hpwl(few) - total_hpwl(legalized)) - (r.hpwl_after - r.hpwl_before)) < 1.0);
   for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) CHECK((i >= 100 && i < 200) || few.cell(i).loc == before[i]);
+
+  // With a look at congestion: the same where there is room everywhere, less
+  // wire in a full band but longer wires in all where there is not.
+  float tracks = 1000.0f;  // in the band
+  int asked = 0;
+  w = {};
+  w.congestion = [&](const Design& e) {
+    ++asked;
+    RouteDemand m;
+    m.grid = BinGrid(e.die(), 20, 20);
+    m.h_use.assign(400, 50.0f);
+    m.v_use = m.h_use;
+    m.h_cap.assign(400, 1000.0f);
+    for (int y = 0; y < 20; ++y)
+      for (int x = 8; x < 12; ++x) m.h_cap[static_cast<std::size_t>(y * 20 + x)] = tracks;
+    m.v_cap = m.h_cap;
+    return m;
+  };
+  Design roomy = legalized, full = legalized;
+  detailed_placement(roomy, w);
+  CHECK(asked == 1 && locations(roomy) == locations(d));
+  tracks = 40.0f;
+  w.congestion_weight = 1.0;
+  one = legalized;
+  r = detailed_placement(full, w);
+  {
+    par::ThreadLimit limit(1);
+    detailed_placement(one, w);
+  }
+  CHECK(locations(one) == locations(full) && legal(full, 100));
+  const auto in_band = [](const Design& e) {
+    double sum = 0.0;
+    for (Id n = 0; n < static_cast<Id>(e.num_nets()); ++n) {
+      const Rect b = net_bbox(e, n);
+      const double x = static_cast<double>(std::max<Dbu>(0, std::min<Dbu>(b.xhi, e.die().xlo + e.die().width() * 12 / 20) - std::max<Dbu>(b.xlo, e.die().xlo + e.die().width() * 8 / 20)));
+      sum += x + (b.width() > 0 ? x / static_cast<double>(b.width()) * static_cast<double>(b.height()) : 0.0);
+    }
+    return sum;
+  };
+  std::printf("  full band: wire in it %.4g -> %.4g, HPWL %.4g -> %.4g (before %.4g)\n", in_band(d), in_band(full), total_hpwl(d), r.hpwl_after, r.hpwl_before);
+  CHECK(in_band(full) < 0.98 * in_band(d));
+  CHECK(r.hpwl_after < r.hpwl_before && r.hpwl_after > total_hpwl(d));
 }
 
 // Changed cells get legal places near where they are; what is far away, or

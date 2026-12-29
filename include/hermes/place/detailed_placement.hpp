@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "hermes/db/design.hpp"
+#include "hermes/route/route_demand.hpp"
 
 namespace hermes {
 
@@ -34,6 +35,19 @@ struct DetailedPlacementOptions {
   double max_density = 0.85;
   /// Most cell area free moves may add to such an area, as a share of the area.
   double max_growth = 0.02;
+  /// Where wires go and how much room there is, e.g.
+  /// GlobalRouter::pattern_demand(); asked once, then kept up to date as cells
+  /// move. With it a move must lower
+  ///   HPWL + surcharge for wire in GCells that are nearly full,
+  /// so a large gain in length still wins over some congestion, and moving out
+  /// of full GCells is worth a little length. Empty = HPWL alone. Without
+  /// full GCells the result is the same as without it.
+  RouteDemandSource congestion;
+  /// Surcharge where the last track of a GCell is taken, as a share of the wire
+  /// length there. It starts at `congestion_start` of the tracks and grows with
+  /// the overflow, up to three times this.
+  double congestion_weight = 0.15;
+  double congestion_start = 0.8;
   int passes = 3;               ///< Most rounds of all moves.
   double min_gain = 0.002;      ///< Stop after a round that shortens the wires by less than this share.
 };

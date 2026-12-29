@@ -323,6 +323,22 @@ areas that global placement kept emptier (`pl.debug.detailed_max_growth`).
 (`place`) and `wirelength=0` (`legalize`). adaptec2: HPWL -1.05%, routed wire
 -1.3%, routed overflow 10820 -> 9614, 1.3 s on 5 threads.
 
+Detailed placement of the whole design also looks at routing congestion. Before
+it starts, one quick pass routes all nets with L and Z shapes on GCells of 12
+rows (`GlobalRouter::pattern_demand()`: no rip-up and reroute, no detours, no
+layers, no timing; 0.16 s for 260k nets). A move then has to lower a cost, the
+length of the nets plus a surcharge for wire in GCells with more than 80% of
+their tracks in use, so a large gain in length still wins in a full GCell, a
+small one does not, and cells also move out of full GCells where that costs
+little length. The map follows the cells that move. Where no GCell is that
+full, the result is the same as without it.
+Routed overflow of the whole flow: adaptec2 9403 -> 8773, newblue2 79 -> 78, at
+the same wire length; 0.5 s more on adaptec2 and 0.8 s on newblue2 (10 threads).
+`pl.user.detailed_congestion = false` (`dp_congestion=0`) turns it off;
+`pl.debug.detailed_congestion_rows` is the GCell size of the quick pass,
+`pl.private.detailed_congestion_weight` the surcharge. Regions and incremental
+placement go by length alone.
+
 Places that more nets must leave than there are tracks, mostly small pockets
 between macros, cannot be routed whatever the router does. `fix_dense_spots()`
 takes the cells out of them that take the most nets with them and puts each in

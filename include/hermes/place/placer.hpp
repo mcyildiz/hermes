@@ -5,6 +5,7 @@
 #include "hermes/db/design.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/par/stage_clock.hpp"
+#include "hermes/place/detailed_placement.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/route/global_router.hpp"
 #include "hermes/timing/sta.hpp"
@@ -104,9 +105,14 @@ struct PlacerOptions {
   double refine_min_overlap = 0.002;
   /// Starting density penalty = this * the global placer's final penalty.
   double refine_lambda_scale = 1.0;
-  /// Shorten wires after legalization (improve_wirelength()). Off by default:
-  /// it moves cells away from where global placement put them.
-  bool detailed_placement = false;
+  /// Shorten wires after legalization (hermes::detailed_placement()): swaps,
+  /// moves and reorders cells. Off = the legalized global placement as it is.
+  bool detailed_placement = true;
+  int detailed_passes = 3;             ///< DetailedPlacementOptions::passes.
+  double detailed_min_gain = 0.002;    ///< DetailedPlacementOptions::min_gain.
+  double detailed_max_growth = 0.02;   ///< DetailedPlacementOptions::max_growth.
+  /// Options of detailed placement for the whole design, without net weights.
+  DetailedPlacementOptions detailed() const;
   /// Start cells with Cell::placed (DEF PLACED/FIXED, a placed .pl, a saved
   /// result) at their current location instead of the center of the rows.
   bool keep_placed = true;
@@ -183,6 +189,7 @@ class MixedSizePlacer {
   /// Statistics from the last run's legalization steps.
   const MacroLegalizeResult& macro_legalize_result() const { return macro_result_; }
   const CellLegalizeResult& cell_legalize_result() const { return cell_result_; }
+  const DetailedPlacementResult& detailed_placement_result() const { return detailed_result_; }
 
  private:
   void initial_placement(Design& design);
@@ -206,6 +213,7 @@ class MixedSizePlacer {
   PlacerState state_;
   MacroLegalizeResult macro_result_;
   CellLegalizeResult cell_result_;
+  DetailedPlacementResult detailed_result_;
 };
 
 }  // namespace hermes

@@ -61,7 +61,7 @@ add_library(hermes_core
   src/place/placer.cpp
   src/place/placement_options.cpp
   src/place/legalizer.cpp
-  src/place/wirelength.cpp
+  src/place/detailed_placement.cpp
   src/route/global_router.cpp
   src/route/detailed_router.cpp
   src/route/route_usage.cpp

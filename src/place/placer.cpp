@@ -15,7 +15,7 @@
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/analytic.hpp"
 #include "hermes/place/region_placer.hpp"
-#include "hermes/place/wirelength.hpp"
+#include "hermes/place/detailed_placement.hpp"
 #include "hermes/track/run_tracker.hpp"
 #include "density_screen.hpp"
 #include "row_area.hpp"
@@ -788,6 +788,7 @@ HERMES_LOG_CHANNEL(log_gp, "place.gp");
 HERMES_LOG_CHANNEL(log_rd, "place.routability");
 HERMES_LOG_CHANNEL(log_td, "place.timing");
 HERMES_LOG_CHANNEL(log_lg, "place.legalize");
+HERMES_LOG_CHANNEL(log_dp, "place.detailed");
 }  // namespace
 
 namespace {
@@ -1020,7 +1021,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   }
   if (opts_.legalize && opts_.detailed_placement) {
     report(0.97, "detailed placement");
-    clock.stage("wirelength improvement");
+    clock.stage("detailed placement");
     detailed_place(design);
     design.flush();
   }
@@ -1321,14 +1322,24 @@ void MixedSizePlacer::legalize_cells(Design& design) {
   }
 }
 
+DetailedPlacementOptions PlacerOptions::detailed() const {
+  DetailedPlacementOptions o;
+  o.padding_sites = padding_sites;
+  o.hard_blockages = hard_blockages;
+  o.max_density = target_density;
+  o.max_growth = detailed_max_growth;
+  o.passes = detailed_passes;
+  o.min_gain = detailed_min_gain;
+  return o;
+}
+
 void MixedSizePlacer::detailed_place(Design& design) {
-  // TODO(hermes): timing-aware swaps, independent-set matching.
-  WirelengthOptions wo;
-  wo.padding_sites = opts_.padding_sites;
-  wo.hard_blockages = opts_.hard_blockages;
-  const WirelengthResult r = improve_wirelength(design, wo);
-  HLOG_VERBOSE(log_lg, "wirelength improvement: {} shifts, {} swaps, HPWL {:.6g} -> {:.6g}", r.shifts, r.swaps,
-               r.hpwl_before, r.hpwl_after);
+  DetailedPlacementOptions o = opts_.detailed();
+  o.net_weight = state_.net_weight;
+  detailed_result_ = detailed_placement(design, o);
+  const DetailedPlacementResult& r = detailed_result_;
+  HLOG_INFO(log_dp, "detailed placement: HPWL {:.6g} -> {:.6g} ({:+.2f}%), {} swaps, {} moves, {} reorders, {} shifts in {} rounds", r.hpwl_before,
+            r.hpwl_after, 100.0 * (r.hpwl_after / std::max(1.0, r.hpwl_before) - 1.0), r.swaps, r.moves, r.reorders, r.shifts, r.passes);
 }
 
 void MixedSizePlacer::clamp_to_die(Design& design, Id ci) const {
@@ -1424,13 +1435,12 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
       return finish();
     }
     if (po.detailed_placement) {
-      clock.stage("wirelength improvement");
-      WirelengthOptions wo;
-      wo.cells = scope.cells;
-      wo.fence = scope.area;
-      wo.padding_sites = po.padding_sites;
-      wo.hard_blockages = po.hard_blockages;
-      improve_wirelength(design, wo);  // TODO(hermes): still looks at the whole design.
+      clock.stage("detailed placement");
+      DetailedPlacementOptions dp = po.detailed();
+      dp.cells = scope.cells;
+      dp.obstacles = scope.obstacles;
+      dp.fence = scope.area;
+      detailed_placement(design, dp);
     }
     clock.stage("legality check");
     if (!check_legal(design, legalizer_row_height(design), scope.cells, scope.obstacles, scope.area, &why, po.hard_blockages)) {

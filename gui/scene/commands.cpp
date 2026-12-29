@@ -289,6 +289,8 @@ std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
   std::string cells = std::format("{} cells ({} failed", r.cells.legalized, r.cells.failed);
   if (r.cells.unpadded > 0) cells += std::format(", {} without room for padding", r.cells.unpadded);
   cells += std::format(") moved {} on average", um_text(n > 0 ? r.cells.total_displacement / n : 0.0, dbu_per_um));
+  if (const DetailedPlacementResult& p = r.detailed; p.passes > 0)
+    cells += std::format(", detailed placement {:+.2f}%", 100.0 * (p.hpwl_after / std::max(1.0, p.hpwl_before) - 1.0));
   return std::format("legalize: {}, {} macros, HPWL {} -> {} ({:+.2f}%), {}, {:.3f} s",
                      cells, r.macros.moved, um_text(r.hpwl_before, dbu_per_um),
                      um_text(r.hpwl_after, dbu_per_um), d,
@@ -479,7 +481,7 @@ CommandRegistry::CommandRegistry() {
 
   add({"legalize", "[macros=0|1] [cells=0|1] [padding=SITES] [wirelength=0|1] [region=x0,y0,x1,y1]",
        "Legalize the current placement: macros (then fixed), then std cells to the nearest legal locations, "
-       "with padding free sites between them (default 1). wirelength=1 then shortens wires within the rows. With "
+       "with padding free sites between them (default 1). Detailed placement then shortens the wires (wirelength=0: not). With "
        "region (microns; or 'region set') only std cells wholly inside it move, and the HPWL shown is that of their nets. Keeps global routes; the next global_route is incremental",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;

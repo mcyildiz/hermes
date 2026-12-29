@@ -711,6 +711,7 @@ void test_runtime_report() {
   FlowOptions o;
   o.placer.max_iterations = 60;
   o.placer.log_interval = 0;
+  o.placer.detailed_placement = false;
   const FlowReport r = run_flow(d, o);
   // The detailed router is a stub: it must not show up with a time.
   CHECK(r.runtime.size() == 2 && r.runtime[0].step == "placement" && r.runtime[1].step == "global route");
@@ -730,16 +731,17 @@ void test_runtime_report() {
     return std::any_of(rt.stages.begin(), rt.stages.end(), [&](const par::StageTime& s) { return s.name == name; });
   };
   CHECK(has(r.runtime[0], "global placement") && has(r.runtime[0], "cell legalization"));
-  CHECK(!has(r.runtime[0], "wirelength improvement"));
+  CHECK(!has(r.runtime[0], "detailed placement"));
   LegalizeStepOptions lo;
-  CHECK(!has(legalize_design(d, lo).runtime, "wirelength improvement"));
-  lo.improve_wirelength = true;
+  lo.detailed_placement = false;
+  CHECK(!has(legalize_design(d, lo).runtime, "detailed placement"));
+  lo.detailed_placement = true;
   const RuntimeReport lr = legalize_design(d, lo).runtime;
-  CHECK(has(lr, "cell legalization") && has(lr, "wirelength improvement") && has(lr, "legality check"));
+  CHECK(has(lr, "cell legalization") && has(lr, "detailed placement") && has(lr, "legality check"));
   Design d2 = make_design(4000, 11, /*placed=*/false);
   o.placer.detailed_placement = true;
   o.run_routing = false;
-  CHECK(has(run_flow(d2, o).runtime[0], "wirelength improvement"));
+  CHECK(has(run_flow(d2, o).runtime[0], "detailed placement"));
 
   // With a GPU backend it gets its own line.
   RuntimeReport g = r.runtime[0];

@@ -848,6 +848,7 @@ void test_pin_density_feedback() {
     po.timing_interval = 0;
     po.keep_placed = false;
     po.screen = false;
+    po.detailed_placement = false;  // This is about global placement.
     po.pin_density = on;
     po.pin_density_usable = 0.85;
     MixedSizePlacer placer(po);

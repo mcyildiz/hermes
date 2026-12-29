@@ -21,7 +21,7 @@
 #include "hermes/flow/steps.hpp"
 #include "hermes/log/sinks.hpp"
 #include "hermes/place/legalizer.hpp"
-#include "hermes/place/wirelength.hpp"
+#include "hermes/place/detailed_placement.hpp"
 
 using namespace hermes;
 
@@ -687,7 +687,7 @@ void test_snapshot_does_not_change_results() {
     if (steps) {  // the engines on their own, each the first to edit
       legalize_design(d, {});
       if (gui) pub = std::make_unique<SnapshotPublisher>(d);
-      improve_wirelength(d, {});
+      detailed_placement(d, {});
       if (gui) pub = std::make_unique<SnapshotPublisher>(d);
       legalize_macros(d);
       if (gui) pub = std::make_unique<SnapshotPublisher>(d);

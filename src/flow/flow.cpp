@@ -115,6 +115,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("timing_exponent", p.timing_exponent).kv("routability_interval", p.routability_interval);
   j.kv("inflation_threshold", p.inflation_threshold).kv("max_inflation", p.max_inflation);
   j.kv("routability_start_overflow", p.routability_start_overflow).kv("legalize", p.legalize);
+  j.kv("detailed_passes", p.detailed_passes).kv("detailed_max_growth", p.detailed_max_growth).kv("detailed_min_gain", p.detailed_min_gain);
   j.kv("detailed_placement", p.detailed_placement).kv("keep_placed", p.keep_placed);
   j.kv("padding_sites", p.padding_sites).kv("hard_blockages", p.hard_blockages);
   j.kv("pin_density", p.pin_density).kv("pin_density_start_overflow", p.pin_density_start_overflow);
@@ -180,7 +181,8 @@ LegalizeStepOptions legalize_options(const Config& cfg) {
   o.cells = pl.legalize_cells;
   o.padding_sites = pl.padding_sites;
   o.hard_blockages = pl.hard_blockages;
-  o.improve_wirelength = pl.detailed_placement;
+  o.detailed_placement = pl.detailed_placement;
+  o.detailed = pl.detailed();
   return o;
 }
 

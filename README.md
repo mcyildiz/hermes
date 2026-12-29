@@ -42,8 +42,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `region [set x0,y0,x1,y1 \| clear]` | Work in one part of the design (microns): `place`, `global_place`, `legalize` and `global_route` stay inside it until it is cleared. In the GUI: R, then drag a box. `region=...` on a step counts for that step only, `region=all` is the whole design |
 | `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
-| `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); `wirelength=1` then shortens wires within the rows; with `region` (microns) only cells inside it move |
-| `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
+| `legalize [macros=0] [cells=0] [padding=1] [wirelength=1] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations); detailed placement then shortens the wires (`wirelength=0`: not)...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [clock=PS]` | STA on the current placement: WNS / TNS |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
@@ -271,6 +270,9 @@ print(report.placement.hpwl, report.global_route.total_overflow)
   need plus 2 points.
 * **Density regions** (`density_regions=x0,y0,x1,y1,limit`, microns; repeat the
   five numbers for more regions; off by default): lower limits for parts of the die.
+* **Hard placement blockages** (DEF `BLOCKAGES`, `- PLACEMENT ... RECT`): no
+  placement step puts a movable cell or macro there, and the legality check
+  reports cells on one. `pl.user.hard_blockages = false` ignores them.
 * **Soft placement blockages** (DEF `BLOCKAGES`, `- PLACEMENT + SOFT ... RECT`):
   global placement of the whole design keeps them free; legalization and region
   placement may use them. If the cells do not fit beside them they are ignored
@@ -303,8 +305,15 @@ print(report.placement.hpwl, report.global_route.total_overflow)
   `check_legal`. LEFT/RIGHT edges only; `OPTIONAL`, `SOFT` and
   `EXCEPTNONFILLERINBETWEEN` entries are treated as plain rules.
 
-Legalization moves cells the shortest distance and ignores wirelength.
-`dp=1` (`place`) or `wirelength=1` (`legalize`) shortens wires afterwards.
+Legalization moves cells the shortest distance and ignores wirelength. Detailed
+placement (`detailed_placement()`) then shortens the wires and keeps the result
+legal: cells trade places or move into free space near the middle of their
+nets, groups of three neighbors get their best order, and cells slide in their
+gaps. It keeps padding, cell edge spacing and hard blockages, and does not fill
+areas that global placement kept emptier (`pl.debug.detailed_max_growth`).
+`pl.user.detailed_placement = false` takes it out of the flow, as do `dp=0`
+(`place`) and `wirelength=0` (`legalize`). adaptec2: HPWL -1.05%, routed wire
+-1.3%, routed overflow 10820 -> 9614, 1.3 s on 5 threads.
 
 ## Design database
 
@@ -1300,7 +1309,7 @@ start to finish. The real algorithms go into these stubs (marked `TODO(hermes)`)
 | Congestion estimate | RUDY + macro blockage | Pattern-route / probabilistic |
 | Macro legalization | Clamp + fix | Overlap removal, grid snapping, orientation |
 | Cell legalization | Nearest legal location with padding and cell edge spacing | TOP/BOTTOM cell edge rules |
-| Detailed placement | Shifts and neighbor swaps in a row (off by default) | Timing-aware swaps, ISM |
+| Detailed placement | Swaps, moves into free space, reordering, shifts | Independent-set matching |
 | Global routing | Star + L-shape | RSMT + maze, rip-up-and-reroute, layer assignment |
 | Detailed routing | – | Track assignment, pin access, DRC repair |
 | I/O | LEF/DEF (incl. routing layers), Bookshelf, native .hdb (directory input, manifest) | Verilog, Liberty, SDC readers |

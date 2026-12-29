@@ -27,7 +27,7 @@
 #include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
 #include "hermes/place/region_placer.hpp"
-#include "hermes/place/wirelength.hpp"
+#include "hermes/place/detailed_placement.hpp"
 #include "hermes/qor/qor.hpp"
 #include "hermes/route/global_router.hpp"
 
@@ -85,7 +85,8 @@ struct LegalizeStepOptions {
   bool cells = true;    ///< Std cells, to the nearest legal locations.
   int padding_sites = 1;  ///< See CellLegalizerOptions::padding_sites.
   bool hard_blockages = true;  ///< See CellLegalizerOptions::hard_blockages.
-  bool improve_wirelength = false;  ///< Then shorten wires (see improve_wirelength()).
+  bool detailed_placement = true;  ///< Then shorten wires (see hermes::detailed_placement()).
+  DetailedPlacementOptions detailed;  ///< Its options; the cells and the fence come from below.
   /// Non-empty: only std cells wholly inside this rectangle move, and only
   /// they are checked and counted in the HPWL (see region::Scope).
   Rect fence{};
@@ -94,7 +95,7 @@ struct LegalizeStepOptions {
 struct LegalizeStepResult {
   MacroLegalizeResult macros;
   CellLegalizeResult cells;
-  WirelengthResult wirelength;   ///< All 0 unless improve_wirelength was set.
+  DetailedPlacementResult detailed;  ///< All 0 unless detailed_placement was set.
   double hpwl_before = 0.0;
   double hpwl_after = 0.0;
   bool legal = false;       ///< check_legal() after the step.

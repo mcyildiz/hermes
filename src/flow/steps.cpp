@@ -137,14 +137,15 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
     r.cells = legalize_cells(design, co);
     design.flush();
   }
-  if (opts.improve_wirelength && !(region && scope.cells.empty())) {
-    clock.stage("wirelength improvement");
-    WirelengthOptions wo;
-    wo.cells = scope.cells;
-    wo.fence = opts.fence;
-    wo.padding_sites = opts.padding_sites;
-    wo.hard_blockages = opts.hard_blockages;
-    r.wirelength = improve_wirelength(design, wo);
+  if (opts.detailed_placement && !(region && scope.cells.empty())) {
+    clock.stage("detailed placement");
+    DetailedPlacementOptions dp = opts.detailed;
+    if (region) {
+      dp.cells = scope.cells;
+      dp.obstacles = scope.obstacles;
+      dp.fence = scope.area;
+    }
+    r.detailed = detailed_placement(design, dp);
     design.flush();
   }
   clock.stage("legality check");

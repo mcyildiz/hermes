@@ -59,11 +59,14 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.user("legalize", &P::legalize, "place and flow: legalize after global placement").shorts({"legalize"});
   o.user("legalize_macros", &PlacementOptions::legalize_macros, "legalize: move macros to legal places").shorts({"macros"});
   o.user("legalize_cells", &PlacementOptions::legalize_cells, "legalize: move std cells to legal places").shorts({"cells"});
-  o.user("detailed_placement", &P::detailed_placement, "Shorten wires after legalization (place, flow and legalize)").shorts({"dp", "wirelength"});
+  o.user("detailed_placement", &P::detailed_placement, "Shorten wires after legalization by swapping, moving and reordering cells (place, flow and legalize)").shorts({"dp", "wirelength"});
   o.debug("log_interval", &P::log_interval, "Iterations between progress messages (log channel place.gp)", at_least(0));
   o.debug("bins_x", &P::bins_x, "Density bins across; 0 = automatic", at_least(0));
   o.debug("bins_y", &P::bins_y, "Density bins up; 0 = automatic", at_least(0));
   o.debug("refine_iterations", &P::refine_iterations, "Most iterations of the pass after macro legalization; 0 = off", at_least(0)).shorts({"refine"});
+  o.debug("detailed_passes", &P::detailed_passes, "Most rounds of detailed placement", at_least(0));
+  o.debug("detailed_max_growth", &P::detailed_max_growth, "Most cell area detailed placement may add to a small area, as a share of it", at_least(0));
+  o.priv("detailed_min_gain", &P::detailed_min_gain, "Detailed placement ends after a round that shortens the wires by less than this share", at_least(0));
   o.priv("initial_density_penalty", &P::initial_density_penalty, "First density penalty, relative to the wirelength gradient", above(0));
   o.priv("max_backtracks", &P::max_backtracks, "Step size tries per Nesterov step", at_least(0));
   o.priv("timing_exponent", &P::timing_exponent, "Net weight = 1 + timing_weight * criticality ^ this", at_least(0));

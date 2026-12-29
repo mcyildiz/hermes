@@ -68,6 +68,7 @@ class TimingModel {
 
   // --- The design as it is ------------------------------------------------------------
   virtual std::size_t timing_values() const = 0;
+  virtual double shortest_period() const = 0;  ///< Of the clocks, 0 without any.
   /// The pin that drives a net, if the net has times: no clock, no constant.
   virtual Id driver(Id net) const = 0;
   /// Input capacitance of a pin, or what it would be if its cell were `master`.
@@ -104,7 +105,8 @@ class TimingModel {
   virtual void at_sink(const Signal& driver, const float* tau, Signal& out) const = 0;
   /// Slack of the paths through a sink if it had this signal. Counts what
   /// another slew does to the delay of the cell behind it, not further.
-  virtual float slack(Id sink, const Signal& s) const = 0;
+  /// `master`: with the checks of this one of alternatives() at the sink.
+  virtual float slack(Id sink, const Signal& s, Id master = kInvalidId) const = 0;
 };
 
 }  // namespace hermes

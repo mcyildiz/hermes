@@ -1385,7 +1385,7 @@ struct GraphSta::State : DesignListener {
       for (std::size_t g = e; g < drv.arrival.size(); g += 2) out.arrival[g] = drv.arrival[g] + w.delay;
     }
   }
-  float slack(Id sink, const Signal& x) const {
+  float slack(Id sink, const Signal& x, Id master) const {
     const Side& s = side[0];
     const Design& d = *seen;
     const std::size_t k = timing_values();
@@ -1411,12 +1411,13 @@ struct GraphSta::State : DesignListener {
         const float load = s.load[idx(n)].total(a.out_rise);
         take(a.in_rise, lib->worst(a.delay[0], x.slew[e], load) - lib->worst(a.delay[0], old[e], load));
       }
+      const TimingCell& next = master == kInvalidId ? t : lib->cells[idx(master_lib[idx(master)])];
       if (role[idx(sink)] >= 0)
         for (const Capture& y : captures[idx(endpoints[idx(role[idx(sink)])].captures)])
           if (!y.hold && y.check >= 0)
             for (int e = 0; e < 2; ++e)
               if (y.data[e] && x.slew[idx(e)] >= 0 && old[e] >= 0)
-                take(e, lib->worst(t.checks[idx(y.check)].margin, x.slew[idx(e)], y.clock_slew) - lib->worst(t.checks[idx(y.check)].margin, old[e], y.clock_slew));
+                take(e, lib->worst(next.checks[idx(y.check)].margin, x.slew[idx(e)], y.clock_slew) - lib->worst(t.checks[idx(y.check)].margin, old[e], y.clock_slew));
     }
     float w = kInf;
     const float* need = s.need.data() + idx(sink) * k;
@@ -1442,7 +1443,13 @@ struct GraphSta::State : DesignListener {
     bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const override { return s.drive(drv, master, changed, load, out); }
     bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const override { return s.drive(b, in, load, out); }
     void at_sink(const Signal& drv, const float* tau, Signal& out) const override { s.at_sink(drv, tau, out); }
-    float slack(Id sink, const Signal& x) const override { return s.slack(sink, x); }
+    float slack(Id sink, const Signal& x, Id master) const override { return s.slack(sink, x, master); }
+    double shortest_period() const override {
+      double p = 0.0;
+      for (const SdcClock& c : s.sdc.clocks)
+        if (c.period > 0 && (p == 0.0 || c.period < p)) p = c.period;
+      return p;
+    }
   } answers{*this};
 
   // --- Updates -----------------------------------------------------------------------------

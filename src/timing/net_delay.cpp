@@ -423,9 +423,27 @@ void estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um, D
     const double l = tree_dist(pts[0], pts[1]) * um;
     s.tree.add_wire(0, 1, static_cast<float>(l * rc.res), static_cast<float>(l * rc.cap));
   } else {
-    NetTree t;
-    if (pts.size() <= kMaxTreePins) t = steiner_tree(pts);
-    else trunk_tree(pts, t);
+    // An optimizer asks for the same few nets again and again with other pins'
+    // capacitances: each thread keeps its last trees.
+    struct Kept {
+      std::vector<TreePoint> pts;
+      NetTree tree;
+    };
+    constexpr std::size_t kKept = 64;
+    thread_local std::vector<Kept> kept(kKept);
+    std::uint64_t h = pts.size();
+    for (const TreePoint& p : pts) h = (h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) << 32 | static_cast<std::uint32_t>(p.y))) * 0x9E3779B97F4A7C15ULL;
+    Kept& k = kept[h >> 58];
+    if (k.pts != pts) {
+      if (pts.size() <= kMaxTreePins) {
+        k.tree = steiner_tree(pts);
+      } else {
+        k.tree = {};
+        trunk_tree(pts, k.tree);
+      }
+      k.pts = pts;
+    }
+    const NetTree& t = k.tree;
     for (std::size_t i = 0; i < t.pts.size(); ++i) s.tree.add_node();
     for (const auto& [a, b] : t.edges) {
       const double l = tree_dist(t.pts[static_cast<std::size_t>(a)], t.pts[static_cast<std::size_t>(b)]) * um;

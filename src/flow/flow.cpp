@@ -36,7 +36,7 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
   eng.timing = opts.timing;
 
   // Placement with the router in the loop for congestion feedback.
-  if (ctl) ctl->begin_stage("placement", 0.0, opts.run_routing ? 0.85 : 0.98);
+  if (ctl) ctl->begin_stage("placement", 0.0, opts.run_optimization ? 0.80 : opts.run_routing ? 0.85 : 0.98);
   rep.placement = place_design(design, eng, opts.placer, ctl);
   rep.runtime.push_back(placement_runtime(rep.placement));
   if (rep.placement.cancelled || (ctl && ctl->cancelled())) {
@@ -48,6 +48,23 @@ FlowReport run_flow(Design& design, FlowEngines& eng, const FlowOptions& opts, R
             seconds_since(t0), rep.placement.hpwl, rep.placement.overflow);
   rep.stage_seconds.emplace_back("placement", seconds_since(t0));
   if (opts.on_stage_done) opts.on_stage_done("placement", design);
+
+  if (opts.run_optimization) {
+    t0 = std::chrono::steady_clock::now();
+    if (ctl) ctl->begin_stage("optimization", 0.80, 0.85);
+    IncrementalPlaceOptions place;
+    place.placer = opts.placer;
+    place.margin_rows = opts.placer.incremental_margin_rows;
+    place.insert_share = opts.placer.incremental_insert_share;
+    rep.optimization = optimize_design(design, eng, opts.optimization, place, ctl);
+    rep.stage_seconds.emplace_back("optimization", seconds_since(t0));
+    HLOG_INFO(log_flow, "optimization:\n{}", optimization_text(rep.optimization));
+    if (ctl && ctl->cancelled()) {
+      rep.cancelled = true;
+      return rep;
+    }
+    if (opts.on_stage_done) opts.on_stage_done("optimization", design);
+  }
 
   if (opts.run_routing) {
     t0 = std::chrono::steady_clock::now();
@@ -163,6 +180,16 @@ std::string flow_options_json(const FlowOptions& o) {
     j.kv("routed_wires", o.timing.routed_wires).kv("hold", o.timing.hold);
   }
   j.end_object();
+  j.kv("run_optimization", o.run_optimization);
+  if (o.run_optimization) {
+    j.key("optimization").begin_object();
+    j.key("steps").begin_array();
+    for (const std::string& s : o.optimization.steps) j.value(s);
+    j.end_array();
+    j.kv("place", o.optimization.place).kv("route", o.optimization.route).kv("target_slack", o.optimization.target_slack);
+    j.kv("keep_slack", o.optimization.keep_slack).kv("max_growth", o.optimization.max_growth).kv("layer_room", o.optimization.layer_room);
+    j.end_object();
+  }
   j.kv("run_routing", o.run_routing).kv("run_detailed_route", o.run_detailed_route).kv("report_qor", o.report_qor);
   j.key("qor").begin_object().kv("bin_rows", o.qor.bin_rows).kv("min_free_fraction", o.qor.min_free_fraction).end_object();
   j.end_object();
@@ -228,12 +255,15 @@ FlowOptions flow_options(const Config& cfg, double dbu_per_micron) {
   f.run_routing = steps.global_route;
   f.run_detailed_route = steps.detailed_route;
   f.report_qor = steps.qor;
+  f.run_optimization = steps.optimize;
+  f.optimization = cfg.of<OptOptions>();
   f.qor = qor_options(cfg);
   return f;
 }
 
 namespace {
 const OptionArea<FlowSteps> kFlowOptions("flow", "The 'flow' command", 50, [](auto& o) {
+  o.user("optimize", &FlowSteps::optimize, "Timing optimization after placement (area opt); needs sta.user.engine = graph").shorts({"opt"});
   o.user("global_route", &FlowSteps::global_route, "Route after placement").shorts({"route"});
   o.user("detailed_route", &FlowSteps::detailed_route, "Detailed route after global route").shorts({"dr"});
   o.user("qor", &FlowSteps::qor, "QoR report at the end").shorts({"qor"});

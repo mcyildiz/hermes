@@ -25,6 +25,7 @@
 
 #include "hermes/db/design.hpp"
 #include "hermes/flow/runtime_report.hpp"
+#include "hermes/opt/optimizer.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
@@ -222,6 +223,15 @@ TimingStepResult time_design(const Design& design, FlowEngines& eng);
 
 /// QoR report. Uses the router's 3-D usage when it has routes, else the
 /// estimate on the router's GCell grid (the report says which).
+/// Timing optimization (hermes/opt/optimizer.hpp) with the engines of the
+/// flow: its place, route and timing steps are the incremental ones here.
+/// Routes the design first if a step needs a congestion map and there are no
+/// routes. Turns on change tracking.
+OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& opts, const IncrementalPlaceOptions& place, RunControl* ctl = nullptr);
+
+/// A table with a line per step.
+std::string optimization_text(const OptResult& r);
+
 QorReport qor_design(const Design& design, const FlowEngines& eng, QorOptions opts = {});
 
 }  // namespace hermes

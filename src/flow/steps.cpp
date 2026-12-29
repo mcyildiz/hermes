@@ -28,6 +28,7 @@ class FlowEngines::RouteWires final : public WireSource {
  public:
   explicit RouteWires(const GlobalRouter& r) : router_(r) {}
   bool net_wires(const Design& design, Id net, std::vector<WireSegment>& wires, std::vector<ViaShape>& vias) const override {
+    if (!router_.route_is_current(design, net)) return false;
     router_.net_shapes(design, net, wires, &vias);
     return !wires.empty() || !vias.empty();
   }
@@ -59,8 +60,8 @@ StaEngine* FlowEngines::sta(const Design& design) {
     if (sta_ && followed_ == &design) sta_->attach(*followed_);
   }
   if (!sta_) return nullptr;
-  // 0: estimated wires.
-  const std::uint64_t want = timing.routed_wires && router.complete() && routed_version == design.version() ? route_serial_ + 1 : 0;
+  // 0: estimated wires. Else the same for nets whose pins or layers changed since they were routed.
+  const std::uint64_t want = timing.routed_wires && router.complete() && routed_version != 0 ? route_serial_ + 1 : 0;
   if (want != wires_serial_) {
     sta_->set_wires(want ? wires_.get() : nullptr);
     wires_serial_ = want;
@@ -296,6 +297,36 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
   r.runtime = route_runtime("region global route", r.stats.nets_routed, clock.finish(), r.stats.cancelled);
   log_runtime(r.runtime);
   return r;
+}
+
+OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& opts, const IncrementalPlaceOptions& place, RunControl* ctl) {
+  OptHooks h;
+  h.timing = [&] { return eng.sta(design); };
+  h.place = [&] {
+    const IncrementalPlaceResult r = incremental_place_design(design, eng, {}, place, ctl).place;
+    if (r.failed > 0) HLOG_WARN(log_step, "{} cells without a legal place", r.failed);
+  };
+  h.route = [&] { global_route_design(design, eng, RouteMode::Auto, ctl); };
+  h.usage = [&]() -> std::shared_ptr<const RouteUsage3D> {
+    if (!eng.router.complete()) {
+      HLOG_INFO(log_step, "no routes yet: routing the design first, for its congestion map");
+      global_route_design(design, eng, RouteMode::Full, ctl);
+    }
+    return std::make_shared<RouteUsage3D>(eng.router.route_usage(design));
+  };
+  return optimize(design, opts, h, ctl);
+}
+
+std::string optimization_text(const OptResult& r) {
+  if (!r.ran) return "no optimization: " + r.why_not;
+  std::string t = std::format("{:<15}{:>9}{:>8}{:>13}{:>14}{:>9}{:>12}{:>9}\n", "step", "changes", "undone", "worst ps", "TNS ps", "fail", "area um^2", "s");
+  t += std::format("{:<15}{:>9}{:>8}{:>13.2f}{:>14.1f}{:>9}{:>12}{:>9}\n", "before", "", "", r.before.worst_slack, r.before.tns, r.before.violations, "", "");
+  for (const OptStepReport& s : r.steps)
+    t += std::format("{:<15}{:>9}{:>8}{:>13.2f}{:>14.1f}{:>9}{:>+12.2f}{:>9.3f}{}{}\n", s.name, s.changes, s.undone, s.after.worst_slack, s.after.tns, s.after.violations, s.area,
+                     s.seconds, s.note.empty() ? "" : "  ", s.note);
+  t += std::format("{} cells resized, {} buffers added, {} removed, {} nets with a layer range, cell area {:+.2f}% ({:+.1f} um^2), {:.2f} s{}", r.cells_resized, r.buffers_added,
+                   r.buffers_removed, r.nets_on_layers, r.cell_area > 0 ? 100.0 * r.area / r.cell_area : 0.0, r.area, r.seconds, r.cancelled ? ", stopped early" : "");
+  return t;
 }
 
 TimingStepResult time_design(const Design& design, FlowEngines& eng) {

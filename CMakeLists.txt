@@ -60,6 +60,10 @@ add_library(hermes_core
   src/timing/liberty.cpp
   src/timing/sdc.cpp
   src/timing/tcl.cpp
+  src/opt/optimizer.cpp
+  src/opt/sizing.cpp
+  src/opt/buffering.cpp
+  src/opt/layers.cpp
   src/place/congestion.cpp
   src/place/density_screen.cpp
   src/place/electrostatics.cpp

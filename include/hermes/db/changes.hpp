@@ -66,6 +66,9 @@ class DirtySet {
 ///             structural edit (set_pin_offset / set_net_weight). Kept even
 ///             with tracking off, so a flush with `all` still tells whether
 ///             only cells changed (e.g. the placer moved them).
+///  * `masters`: cells whose library cell was changed (Design::swap_master), a
+///             subset of `cells`. `master_records`: there were some, kept like
+///             pin_records.
 ///  * `all`:   anything may have changed (fresh design, bulk load, tracking
 ///             off). The id sets are then empty; listeners rebuild fully.
 ///  * `structure`: objects were added/removed or connectivity changed; array
@@ -83,20 +86,23 @@ struct ChangeSet {
   bool floorplan = false;
   bool pin_records = false;
   bool net_records = false;
+  bool master_records = false;
   DirtySet cells;
   DirtySet nets;
   DirtySet pins;
   DirtySet net_data;
+  DirtySet masters;
 
   bool empty() const {
-    return !all && !structure && !floorplan && !pin_records && !net_records && cells.empty() && nets.empty() && pins.empty();
+    return !all && !structure && !floorplan && !pin_records && !net_records && !master_records && cells.empty() && nets.empty() && pins.empty();
   }
   void clear() {
-    all = structure = floorplan = pin_records = net_records = false;
+    all = structure = floorplan = pin_records = net_records = master_records = false;
     cells.clear();
     nets.clear();
     pins.clear();
     net_data.clear();
+    masters.clear();
   }
 };
 

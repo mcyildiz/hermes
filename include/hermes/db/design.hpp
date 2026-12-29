@@ -59,10 +59,17 @@ struct Net {
   double weight = 1.0;      ///< Input weight (e.g. DEF NETS + WEIGHT). Engines
                             ///< keep their own working weights (PlacerState).
   bool removed = false;     ///< Tombstone.
+  /// Routing layers (indices into Design::routing_layers()) the router keeps
+  /// the net's wires on, except for the way to its pins; -1 = no limit on that
+  /// side. From the input or a layer assignment step.
+  std::int8_t min_layer = -1, max_layer = -1;
   /// Non-default routing rule (index into Design::route_rules()), or
   /// kInvalidId for the layers' default widths. Input data, like weight.
   Id rule = kInvalidId;
+
+  bool has_layers() const { return min_layer >= 0 || max_layer >= 0; }
 };
+static_assert(sizeof(Net) == 16);  // the layers sit in what was padding
 
 class Design;
 namespace detail {
@@ -190,6 +197,11 @@ class Design {
   void set_master_shapes(std::shared_ptr<const MasterShapes> shapes);
   const std::shared_ptr<const MasterShapes>& master_shapes() const { return master_shapes_; }
 
+  /// Library cells for swap_master() and add_library_cell(); null if the input
+  /// has no LEF. Its pin names and shapes refer to this design.
+  void set_library(std::shared_ptr<const CellLibrary> library);
+  const std::shared_ptr<const CellLibrary>& library() const { return library_; }
+
   /// Cell edge spacing rules of the library (empty() if it has none).
   void set_cell_edge_rules(CellEdgeRules rules);
   const CellEdgeRules& cell_edge_rules() const { return cell_edge_rules_; }
@@ -199,6 +211,17 @@ class Design {
   /// a duplicate throws std::invalid_argument.
   Id add_cell(std::string_view name, Dbu width, Dbu height, bool is_macro = false);
   Id add_net(std::string_view name);
+  /// Adds a placed cell of the library() with all its pins, unconnected.
+  /// Throws std::invalid_argument if the master is not there or cannot have
+  /// that orientation.
+  Id add_library_cell(std::string_view name, Id master, Point loc, Orient orient);
+  /// Can swap_master() do this? Both masters must be in the library() and have
+  /// the same height, and the new one needs all pins the cell has.
+  bool can_swap_master(Id cell, Id master) const;
+  /// Makes the cell one of another master: size, pin offsets and pin shapes
+  /// change, the lower-left corner, orientation and connections stay. Not a
+  /// structural change. Throws std::invalid_argument if it cannot be done.
+  void swap_master(Id cell, Id master);
   /// Creates an unconnected pin on `cell` (kInvalidId for a top-level I/O
   /// pin). Pin names repeat across cells ("A", "Z"), so each distinct name is
   /// stored once.
@@ -279,6 +302,8 @@ class Design {
   void set_net_weight(Id net, double weight);
   /// Gives a net a non-default rule (kInvalidId = back to the default).
   void set_net_rule(Id net, Id rule);
+  /// Layers the router has to use for the net (see Net::min_layer); -1 = no limit.
+  void set_net_layers(Id net, int min_layer, int max_layer);
 
   /// Library cell (LEF MACRO) a cell instantiates, "" if none (e.g. Bookshelf
   /// nodes). Cold data in a side table; writers (DEF) and timing use it.
@@ -374,6 +399,9 @@ class Design {
     kPinOffset,                       // pin (a, b = old offset)
     kNetWeight,                       // net (a = bit pattern of old weight)
     kNetRule,                         // net (a = old rule)
+    kNetLayers,                       // net (a, b = old layers)
+    kMaster,                          // cell (a = old master)
+    kPinShape,                        // pin (a = old shape)
     kAddCell, kAddNet, kAddPin,       // undo pops the object
     kConnect,                         // pin, aux = net; undo detaches (last in net list)
     kDisconnect,                      // pin, aux = net, a = position in net list
@@ -430,6 +458,7 @@ class Design {
   void undo_to(std::size_t mark);
   void undo_one(const UndoRecord& r);
   void detach(Id pin, Id net, std::uint32_t pos);
+  void put_master(Id cell, Id master);
 
   std::string name_;
   Rect die_;
@@ -461,6 +490,7 @@ class Design {
   std::shared_ptr<const PgNetwork> pg_;
   std::shared_ptr<const MasterShapes> master_shapes_;
   std::shared_ptr<const PinShapes> pin_shapes_;
+  std::shared_ptr<const CellLibrary> library_;
   NameTable master_names_;
   std::vector<Id> cell_master_;     ///< cell id -> master_names_ id (may be short)
 

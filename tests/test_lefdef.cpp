@@ -743,6 +743,78 @@ void test_big_design() {
 
 }  // namespace
 
+void test_library_cells() {
+  Design d = read_def(kData + "/sample.def", sample_lib());
+  CHECK(d.library() != nullptr);
+  if (!d.library()) return;
+  const Id inv = d.master_names().find("INV"), nand = d.master_names().find("NAND2");
+  CHECK(d.library()->find(inv) && d.library()->find(nand));
+  CHECK(d.library()->find(d.master_names().find("RAM")) == nullptr);
+  // The library agrees with what the reader gave every cell.
+  for (Id c = 0; c < static_cast<Id>(d.num_cells()); ++c) {
+    const Id m = d.cell_master_ids()[static_cast<std::size_t>(c)];
+    const CellLibrary::Master* x = d.library()->find(m);
+    const int slot = CellLibrary::slot(d.cell(c).orient);
+    if (!x || slot < 0) continue;
+    CHECK(x->width == d.cell(c).width && x->height == d.cell(c).height);
+    CHECK(d.can_swap_master(c, m));
+    for (Id p : d.cell_pins(c))
+      for (const auto& q : d.library()->pins_of(*x))
+        if (q.name == d.pin_name_ids()[static_cast<std::size_t>(p)]) {
+          CHECK(q.at[static_cast<std::size_t>(slot)] == d.pin(p).offset);
+          CHECK(q.shape[static_cast<std::size_t>(slot)] == d.pin(p).shape);
+        }
+  }
+  d.set_tracking(true);
+  d.flush();
+  // An added cell, a swap and a layer range, then back.
+  const std::size_t nc = d.num_cells(), np = d.num_pins();
+  {
+    Transaction t(d);
+    const Id c = d.add_library_cell("opt_1", inv, {1000, 2000}, Orient::FS);
+    CHECK(d.cell_master(c) == "INV" && d.cell(c).placed && d.cell_pins(c).size() == d.library()->pins_of(*d.library()->find(inv)).size());
+    d.set_net_layers(0, 1, 1);
+    CHECK(d.net(0).min_layer == 1 && d.net(0).has_layers());
+    t.rollback();
+  }
+  CHECK(d.num_cells() == nc && d.num_pins() == np && !d.net(0).has_layers());
+  d.flush();
+  bool swapped = false;
+  for (Id c = 0; c < static_cast<Id>(nc) && !swapped; ++c) {
+    if (d.cell_master(c) != "INV" || !d.can_swap_master(c, nand)) continue;
+    const Cell before = d.cell(c);
+    std::vector<Pin> pins;
+    for (Id p : d.cell_pins(c)) pins.push_back(d.pin(p));
+    Transaction t(d);
+    d.swap_master(c, nand);
+    CHECK(d.cell_master(c) == "NAND2" && d.cell(c).width == d.library()->find(nand)->width);
+    CHECK(d.pending().masters.test(c) && !d.pending().structure && !d.pending().floorplan);
+    t.rollback();
+    CHECK(d.cell_master(c) == "INV" && d.cell(c).width == before.width);
+    std::size_t i = 0;
+    for (Id p : d.cell_pins(c)) {
+      CHECK(d.pin(p).offset == pins[i].offset && d.pin(p).shape == pins[i].shape);
+      ++i;
+    }
+    swapped = true;
+  }
+  CHECK(swapped);
+  // NAND2 has no way to stand in for a cell with other pins.
+  for (Id c = 0; c < static_cast<Id>(nc); ++c)
+    if (d.cell_master(c) == "NAND2" && d.cell_pins(c).size() == 3) CHECK(!d.can_swap_master(c, inv));
+  // Saved and loaded again.
+  d.set_net_layers(1, 0, 1);
+  const auto file = (std::filesystem::temp_directory_path() / "hermes_library_test.hdb").string();
+  save_design(d, file);
+  const Design e = load_design(file);
+  std::filesystem::remove(file);
+  CHECK(e.net(1).min_layer == 0 && e.net(1).max_layer == 1 && !e.net(0).has_layers());
+  CHECK(e.library() && e.library()->masters.size() == d.library()->masters.size() && e.library()->pins.size() == d.library()->pins.size());
+  if (e.library())
+    for (std::size_t i = 0; i < std::min(e.library()->pins.size(), d.library()->pins.size()); ++i)
+      CHECK(e.library()->pins[i].name == d.library()->pins[i].name && e.library()->pins[i].at == d.library()->pins[i].at && e.library()->pins[i].shape == d.library()->pins[i].shape);
+}
+
 int main() {
   // Engine progress goes to the log; keep test output to pass/fail lines.
   hermes::log::console_sink()->set_level(hermes::log::Level::Error);
@@ -762,6 +834,7 @@ int main() {
       {"obstructions", test_obstructions},
       {"flow_on_sample", test_flow_on_sample},
       {"big_design", test_big_design},
+      {"library_cells", test_library_cells},
   };
   for (const auto& [name, fn] : tests) {
     const int before = g_failures;

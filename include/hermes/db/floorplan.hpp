@@ -5,6 +5,7 @@
 // by every engine that needs it (legalizers, routers, writers); no algorithm
 // state lives here.
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -234,6 +235,42 @@ struct MasterShapes {
     }
     return {q.xlo + at.x, q.ylo + at.y, q.xhi + at.x, q.yhi + at.y};
   }
+};
+
+/// Library cells an optimizer may put in place of others or add: size and
+/// signal pins of the ordinary standard cells of the LEF (CLASS CORE), whether
+/// the design uses them or not. A Design holds it by shared pointer like
+/// MasterShapes. Orientations that rows use only: N, S, FN, FS.
+struct CellLibrary {
+  struct MasterPin {
+    Id name = kInvalidId;                         ///< In Design::pin_names().
+    PinDir dir = PinDir::Input;
+    std::array<Point, 4> at;                      ///< Offset, per slot().
+    std::array<std::int32_t, 4> shape{-1, -1, -1, -1};  ///< In Design::pin_shapes().
+  };
+  struct Master {
+    std::uint32_t begin = 0, end = 0;             ///< Its pins.
+    Dbu width = 0, height = 0;                    ///< 0: not one of these cells.
+  };
+  std::vector<Master> masters;                    ///< By master name id; missing ones are none of these.
+  std::vector<MasterPin> pins;
+
+  /// Place of an orientation in the arrays, -1 for those turned by 90 degrees.
+  static int slot(Orient o) {
+    switch (o) {
+      case Orient::N: return 0;
+      case Orient::S: return 1;
+      case Orient::FN: return 2;
+      case Orient::FS: return 3;
+      default: return -1;
+    }
+  }
+  static constexpr std::array<Orient, 4> kOrients{Orient::N, Orient::S, Orient::FN, Orient::FS};
+  const Master* find(Id master) const {
+    const auto m = static_cast<std::size_t>(master);
+    return master != kInvalidId && m < masters.size() && masters[m].width > 0 ? &masters[m] : nullptr;
+  }
+  std::span<const MasterPin> pins_of(const Master& m) const { return {pins.data() + m.begin, pins.data() + m.end}; }
 };
 
 /// Minimum gaps between the facing left/right edges of two cells in a row,

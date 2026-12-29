@@ -84,6 +84,7 @@ struct LegalizeStepOptions {
   bool macros = true;   ///< Legalize movable macros (whole design; then they are fixed).
   bool cells = true;    ///< Std cells, to the nearest legal locations.
   int padding_sites = 1;  ///< See CellLegalizerOptions::padding_sites.
+  bool hard_blockages = true;  ///< See CellLegalizerOptions::hard_blockages.
   bool improve_wirelength = false;  ///< Then shorten wires (see improve_wirelength()).
   /// Non-empty: only std cells wholly inside this rectangle move, and only
   /// they are checked and counted in the HPWL (see region::Scope).

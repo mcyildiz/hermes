@@ -1200,7 +1200,7 @@ class DefParser {
   // BLOCKAGES n ; {- LAYER name [+ option]... {RECT pt pt | POLYGON pt...}... ;
   //   | - PLACEMENT [+ SOFT | + PARTIAL density] [+ PUSHDOWN] [+ COMPONENT name]
   //     {RECT pt pt}... ;}... END BLOCKAGES. Keeps where signal wires may not
-  // go and the soft placement blockages; counts the rest for a warning.
+  // go and the soft and hard placement blockages; counts the rest for a warning.
   void parse_blockages() {
     section_count();
     for (;;) {
@@ -1248,26 +1248,29 @@ class DefParser {
         b.rects.push_back({std::min(p.x, q.x), std::min(p.y, q.y), std::max(p.x, q.x), std::max(p.y, q.y)});
       }
     }
-    if (soft) soft_blockages_.push_back(std::move(b));
-    else ++unhandled_blockages_[partial ? "PLACEMENT + PARTIAL" : "PLACEMENT (hard)"];
+    b.soft = soft;
+    if (partial) ++unhandled_blockages_["PLACEMENT + PARTIAL"];
+    else placement_blockages_.push_back(std::move(b));
   }
 
-  /// Soft placement blockages into the design, and one warning for all
+  /// Placement blockages into the design, and one warning for all
   /// blockages that are not used.
   void finish_blockages() {
-    std::vector<Rect> soft;
-    for (const PlacementBlockage& b : soft_blockages_) {
+    std::vector<Rect> soft, hard;
+    for (const PlacementBlockage& b : placement_blockages_) {
       // One that belongs to a component moves with it.
       if (!b.component.empty()) {
         const Id c = design_.find_cell(b.component);
         if (c == kInvalidId || !design_.cells()[static_cast<std::size_t>(c)].fixed) {
-          ++unhandled_blockages_["PLACEMENT + SOFT of a component that is not fixed"];
+          ++unhandled_blockages_[std::string(b.soft ? "PLACEMENT + SOFT" : "PLACEMENT") + " of a component that is not fixed"];
           continue;
         }
       }
-      soft.insert(soft.end(), b.rects.begin(), b.rects.end());
+      auto& to = b.soft ? soft : hard;
+      to.insert(to.end(), b.rects.begin(), b.rects.end());
     }
     if (!soft.empty()) design_.set_soft_blockages(std::move(soft));
+    if (!hard.empty()) design_.set_hard_blockages(std::move(hard));
     for (const auto& [layer, q] : wire_blockages_)
       if (std::none_of(lib_.routing_layers.begin(), lib_.routing_layers.end(), [&](const LefLayer& l) { return l.name == layer; }))
         unhandled_blockages_["LAYER " + layer + " (no routing layer)"] += q.entries;
@@ -2685,8 +2688,9 @@ class DefParser {
   struct PlacementBlockage {
     std::string component;
     std::vector<Rect> rects;
+    bool soft = false;
   };
-  std::vector<PlacementBlockage> soft_blockages_;
+  std::vector<PlacementBlockage> placement_blockages_;
   std::map<std::string, std::size_t> unhandled_blockages_;  // kind -> statements
   std::map<std::string, WireBlockages> wire_blockages_;  // by layer
   StringMap<Id> rule_ids_;  // rule name -> Design::route_rules() index

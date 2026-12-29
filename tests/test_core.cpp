@@ -988,6 +988,60 @@ void test_gp_soft_blockages() {
   CHECK(area_in({most}, most) == area_in({}, most));  // no room beside it: ignored
 }
 
+// Hard blockages: no step puts a movable cell or macro on one, with and
+// without rows, unless they are switched off.
+void test_hard_blockages() {
+  const std::vector<Rect> blocked{{1005, 1050, 1995, 2010}, {3000, 0, 3300, 4000}, {500, 3000, 503, 3400}};
+  const auto on_blockage = [&](const Design& d) {
+    int n = 0;
+    for (const Cell& c : d.cells())
+      n += !c.fixed && std::any_of(blocked.begin(), blocked.end(), [&](const Rect& b) { return b.overlaps(c.bbox()); });
+    return n;
+  };
+  for (bool rows : {true, false})
+    for (bool use : {true, false}) {
+      Design d = random_design(4000, 20, 100, 4000, 40, 5);
+      if (rows) {
+        std::vector<Row> r;
+        for (int k = 0; k < 40; ++k) r.push_back({{0, 100 * k}, 10, 100, 10, 400, Orient::N, kInvalidId});
+        d.set_rows(std::move(r));
+      }
+      const Id m = d.add_cell("macro", 400, 400, true);
+      d.connect(m, 0, "A");
+      d.set_hard_blockages(blocked);
+      PlacerOptions o;
+      o.target_density = 0.8;
+      o.legalize = true;
+      o.detailed_placement = true;
+      o.hard_blockages = use;
+      const PlacementResult r = MixedSizePlacer(o).run(d, nullptr, nullptr);
+      CHECK(r.density_overflow < o.stop_overflow);
+      d.set_fixed(m, false);
+      CHECK(check_legal(d, 100, nullptr, use));
+      CHECK((on_blockage(d) == 0) == use && check_legal(d, 100) == use);
+      if (!use) continue;
+      // The same in a region, from cells that start on a blockage.
+      const Design whole = d;
+      FlowEngines eng;
+      const Rect a{900, 900, 2600, 2600};
+      const RegionPlaceResult p = place_region_design(d, eng, o, a, nullptr).place;
+      CHECK(p.restored.empty() && p.cells > 100 && legal(d, 100) && on_blockage(d) == 0);
+    }
+  // A macro goes to the nearest place beside a blockage.
+  Design d;
+  d.set_die({0, 0, 1000, 1000});
+  d.set_row_height(10);
+  const Id a = d.add_cell("a", 100, 100, true);
+  d.move_cell(a, {410, 400});
+  d.set_hard_blockages({{400, 300, 800, 700}});
+  MacroLegalizerOptions mo;
+  mo.hard_blockages = false;
+  legalize_macros(d, mo);
+  CHECK(d.cell(a).loc == (Point{410, 400}));
+  legalize_macros(d);
+  CHECK(d.cell(a).loc == (Point{300, 400}));
+}
+
 /// A legal placement to work in: rows and sites, pads, a fixed and a movable macro.
 Design placed_design() {
   Design d = random_design(4000, 20, 100, 4000, 40, 5);
@@ -1473,6 +1527,7 @@ int main() {
       {"improve_wirelength", test_improve_wirelength},
       {"gp_density_region", test_gp_density_region},
       {"gp_soft_blockages", test_gp_soft_blockages},
+      {"hard_blockages", test_hard_blockages},
       {"region_scope", test_region_scope},
       {"place_region", test_place_region},
       {"legalize_region", test_legalize_region},

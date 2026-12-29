@@ -165,6 +165,9 @@ class Design {
   /// may use (DEF BLOCKAGES PLACEMENT + SOFT; may be empty).
   void set_soft_blockages(std::vector<Rect> rects);
   std::span<const Rect> soft_blockages() const { return soft_blockages_; }
+  /// Areas no movable cell may overlap (DEF BLOCKAGES PLACEMENT; may be empty).
+  void set_hard_blockages(std::vector<Rect> rects);
+  std::span<const Rect> hard_blockages() const { return hard_blockages_; }
   /// Non-default routing rules of the input; nets refer to them by index
   /// (Net::rule).
   void set_route_rules(std::vector<RouteRule> rules);
@@ -447,6 +450,7 @@ class Design {
   std::vector<RoutingLayer> routing_layers_;
   std::vector<TrackGrid> tracks_;
   std::vector<Rect> soft_blockages_;
+  std::vector<Rect> hard_blockages_;
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
   std::shared_ptr<const PgNetwork> pg_;

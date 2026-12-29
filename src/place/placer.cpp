@@ -45,7 +45,7 @@ class NesterovPlacer {
                  const std::vector<double>& net_weight, compute::Backend& be,
                  const std::vector<double>* filler_init = nullptr, const region::Scope* scope = nullptr)
       : d_(design), opts_(opts), net_weight_(net_weight), be_(be), filler_init_(filler_init), scope_(scope),
-        rows_(scope ? row_area(design, scope->area) : row_area(design)) {
+        rows_(scope ? row_area(design, scope->area, opts.hard_blockages) : row_area(design, opts.hard_blockages)) {
     build_objects();
     build_grid();
     build_fillers();
@@ -1052,7 +1052,7 @@ void MixedSizePlacer::initial_placement(Design& design) {
   // small jitter and spreads them from there. Placed ones (input locations,
   // e.g. DEF PLACED) stay where they are when keep_placed is set.
   // TODO(hermes): quadratic (B2B) initial placement.
-  const Point c = row_area(design).core.center();
+  const Point c = row_area(design, opts_.hard_blockages).core.center();
   for (Id ci = 0; ci < static_cast<Id>(design.num_cells()); ++ci) {
     const Cell& cell = design.cells()[ci];
     if (!cell.movable()) continue;
@@ -1191,7 +1191,9 @@ void MixedSizePlacer::legalize_macros(Design& design) {
     const Cell& cell = design.cells()[ci];
     if (cell.is_macro && cell.movable()) clamp_to_die(design, ci);
   }
-  macro_result_ = hermes::legalize_macros(design);
+  MacroLegalizerOptions mo;
+  mo.hard_blockages = opts_.hard_blockages;
+  macro_result_ = hermes::legalize_macros(design, mo);
   HLOG_VERBOSE(log_lg, "macro legalization: {} moved, displacement {:.6g}",
                macro_result_.moved, macro_result_.total_displacement);
   if (macro_result_.unresolved > 0) {
@@ -1305,6 +1307,7 @@ void MixedSizePlacer::legalize_cells(Design& design) {
   // Nearest legal locations around the (now fixed) macros.
   CellLegalizerOptions lo;
   lo.padding_sites = opts_.padding_sites;
+  lo.hard_blockages = opts_.hard_blockages;
   cell_result_ = hermes::legalize_cells(design, lo);
   HLOG_VERBOSE(log_lg, "cell legalization: {} legalized ({} multi-row), displacement {:.6g}",
                cell_result_.legalized, cell_result_.multi_row, cell_result_.total_displacement);
@@ -1322,6 +1325,7 @@ void MixedSizePlacer::detailed_place(Design& design) {
   // TODO(hermes): timing-aware swaps, independent-set matching.
   WirelengthOptions wo;
   wo.padding_sites = opts_.padding_sites;
+  wo.hard_blockages = opts_.hard_blockages;
   const WirelengthResult r = improve_wirelength(design, wo);
   HLOG_VERBOSE(log_lg, "wirelength improvement: {} shifts, {} swaps, HPWL {:.6g} -> {:.6g}", r.shifts, r.swaps,
                r.hpwl_before, r.hpwl_after);
@@ -1412,6 +1416,7 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
     lo.obstacles = scope.obstacles;
     lo.fence = scope.area;
     lo.padding_sites = po.padding_sites;
+    lo.hard_blockages = po.hard_blockages;
     r.legalize = legalize_cells(design, lo);
     std::string why;
     if (r.legalize.failed > 0) {
@@ -1424,10 +1429,11 @@ RegionPlaceResult place_region(Design& design, const region::Scope& scope, const
       wo.cells = scope.cells;
       wo.fence = scope.area;
       wo.padding_sites = po.padding_sites;
+      wo.hard_blockages = po.hard_blockages;
       improve_wirelength(design, wo);  // TODO(hermes): still looks at the whole design.
     }
     clock.stage("legality check");
-    if (!check_legal(design, legalizer_row_height(design), scope.cells, scope.obstacles, scope.area, &why)) {
+    if (!check_legal(design, legalizer_row_height(design), scope.cells, scope.obstacles, scope.area, &why, po.hard_blockages)) {
       put_back(why);
       return finish();
     }

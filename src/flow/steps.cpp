@@ -114,7 +114,9 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
                     std::clamp(c.loc.y, die.ylo, std::max(die.ylo, die.yhi - c.height))};
       if (p != c.loc) design.move_cell(ci, p);
     }
-    r.macros = legalize_macros(design);
+    MacroLegalizerOptions mo;
+    mo.hard_blockages = opts.hard_blockages;
+    r.macros = legalize_macros(design, mo);
     for (Id ci = 0; ci < static_cast<Id>(design.num_cells()); ++ci) {
       const Cell& c = design.cell(ci);
       if (c.is_macro && !c.removed) design.set_fixed(ci, true);
@@ -131,6 +133,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
       co.fence = scope.area;
     }
     co.padding_sites = opts.padding_sites;
+    co.hard_blockages = opts.hard_blockages;
     r.cells = legalize_cells(design, co);
     design.flush();
   }
@@ -140,14 +143,15 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
     wo.cells = scope.cells;
     wo.fence = opts.fence;
     wo.padding_sites = opts.padding_sites;
+    wo.hard_blockages = opts.hard_blockages;
     r.wirelength = improve_wirelength(design, wo);
     design.flush();
   }
   clock.stage("legality check");
   r.hpwl_after = wires();
   const Dbu rh = legalizer_row_height(design);
-  r.legal = region ? check_legal(design, rh, scope.cells, scope.obstacles, scope.area, &r.violation)
-                   : check_legal(design, rh, &r.violation);
+  r.legal = region ? check_legal(design, rh, scope.cells, scope.obstacles, scope.area, &r.violation, opts.hard_blockages)
+                   : check_legal(design, rh, &r.violation, opts.hard_blockages);
   r.seconds = seconds_since(t0);
   r.runtime = make_runtime_report("legalization", "instance", static_cast<std::size_t>(r.cells.legalized + r.macros.moved),
                                   clock.finish(), false, /*uses_backend=*/false);

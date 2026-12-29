@@ -22,12 +22,14 @@ struct RowArea {
   void for_each_part(const Rect& r, F&& f) const;
 };
 
-RowArea row_area(const Design& design);
+/// With `hard_blockages`, without what those cover: a row that one touches is
+/// lost over the blockage's whole width, as in the legalizer.
+RowArea row_area(const Design& design, bool hard_blockages);
 
 /// The same for the part of the design inside `area`. As in the legalizer,
 /// only rows whose full height is inside count. `rects` is empty (and `core`
 /// is `area`) if the design has rows, but none there.
-RowArea row_area(const Design& design, const Rect& area);
+RowArea row_area(const Design& design, const Rect& area, bool hard_blockages);
 
 template <class F>
 void RowArea::for_each_part(const Rect& r, F&& f) const {

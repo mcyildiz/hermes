@@ -23,11 +23,11 @@ struct RowCells {
 
 class RowImprover {
  public:
-  RowImprover(const Design& d, const std::vector<std::uint8_t>& may_move, const Rect& bounds, int padding_sites)
+  RowImprover(const Design& d, const std::vector<std::uint8_t>& may_move, const Rect& bounds, int padding_sites, bool hard_blockages)
       : d_(d), edge_(d), may_move_(may_move), bounds_(bounds) {
     x_.resize(d.num_cells());
     for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) x_[idx(i)] = d.cells()[idx(i)].loc.x;
-    build_rows(padding_sites);
+    build_rows(padding_sites, hard_blockages);
   }
 
   bool sweep(WirelengthResult& res) {
@@ -55,7 +55,7 @@ class RowImprover {
   static std::size_t idx(Id i) { return static_cast<std::size_t>(i); }
   Dbu width(Id c) const { return d_.cells()[idx(c)].width; }
 
-  void build_rows(int padding_sites) {
+  void build_rows(int padding_sites, bool hard_blockages) {
     const Rect& die = d_.die();
     std::vector<std::pair<Dbu, RowCells>> spans;  // by (y, lo)
     for (const Row& r : d_.rows()) {
@@ -70,6 +70,17 @@ class RowImprover {
       return a.first != b.first ? a.first < b.first : a.second.lo < b.second.lo;
     });
     std::vector<Dbu> ys;
+    if (const auto blockages = hard_blockages ? sorted_blockages(d_, die) : std::vector<Rect>{}; !blockages.empty()) {
+      const Dbu rh = legalizer_row_height(d_);
+      std::vector<std::pair<Dbu, RowCells>> cut;
+      for (const auto& [y, s] : spans)
+        beside({s.lo, y, s.hi, y + rh}, blockages, [&](const Rect& p) {
+          cut.push_back({y, s});
+          cut.back().second.lo = p.xlo;
+          cut.back().second.hi = p.xhi;
+        });
+      spans = std::move(cut);
+    }
     for (auto& [y, s] : spans) {
       // Abutting rows on one site grid are one row, as in the legalizer.
       if (!ys.empty() && ys.back() == y && rows_.back().hi == s.lo && rows_.back().step == s.step &&
@@ -252,7 +263,7 @@ WirelengthResult improve_wirelength(Design& design, const WirelengthOptions& opt
     may_move[i] = may_move[i] && c.movable() && !c.is_macro && c.height <= rh && b.xlo >= bounds.xlo &&
                   b.ylo >= bounds.ylo && b.xhi <= bounds.xhi && b.yhi <= bounds.yhi;
   }
-  RowImprover rows(design, may_move, bounds, opts.padding_sites);
+  RowImprover rows(design, may_move, bounds, opts.padding_sites, opts.hard_blockages);
   for (int k = 0; k < opts.passes; ++k)
     if (!rows.sweep(res)) break;
   std::vector<Id> ids;

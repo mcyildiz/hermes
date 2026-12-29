@@ -73,6 +73,7 @@ Design::Design(const Design& o)
       routing_layers_(o.routing_layers_),
       tracks_(o.tracks_),
       soft_blockages_(o.soft_blockages_),
+      hard_blockages_(o.hard_blockages_),
       route_rules_(o.route_rules_),
       cell_edge_rules_(o.cell_edge_rules_),
       pg_(o.pg_),
@@ -116,6 +117,7 @@ Design::Design(Design&& o) noexcept
       routing_layers_(std::move(o.routing_layers_)),
       tracks_(std::move(o.tracks_)),
       soft_blockages_(std::move(o.soft_blockages_)),
+      hard_blockages_(std::move(o.hard_blockages_)),
       route_rules_(std::move(o.route_rules_)),
       cell_edge_rules_(std::move(o.cell_edge_rules_)),
       pg_(std::move(o.pg_)),
@@ -156,6 +158,7 @@ Design& Design::operator=(Design&& o) noexcept {
   routing_layers_ = std::move(o.routing_layers_);
   tracks_ = std::move(o.tracks_);
   soft_blockages_ = std::move(o.soft_blockages_);
+  hard_blockages_ = std::move(o.hard_blockages_);
   route_rules_ = std::move(o.route_rules_);
   cell_edge_rules_ = std::move(o.cell_edge_rules_);
   pg_ = std::move(o.pg_);
@@ -243,6 +246,11 @@ void Design::set_tracks(std::vector<TrackGrid> tracks) {
 
 void Design::set_soft_blockages(std::vector<Rect> rects) {
   soft_blockages_ = std::move(rects);
+  pending_.floorplan = true;
+}
+
+void Design::set_hard_blockages(std::vector<Rect> rects) {
+  hard_blockages_ = std::move(rects);
   pending_.floorplan = true;
 }
 

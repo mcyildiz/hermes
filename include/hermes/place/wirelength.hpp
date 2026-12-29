@@ -13,6 +13,7 @@ struct WirelengthOptions {
   /// Non-empty: only cells fully inside it move, and they stay inside.
   Rect fence{};
   int padding_sites = 1;   ///< As in CellLegalizerOptions.
+  bool hard_blockages = true;  ///< As in CellLegalizerOptions.
   int passes = 3;          ///< Sweeps over all rows (stops early when nothing moves).
 };
 

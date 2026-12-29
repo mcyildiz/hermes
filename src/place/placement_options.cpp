@@ -55,6 +55,7 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.user("max_inflation", &P::max_inflation, "Most a cell's area is enlarged in congested places", at_least(1));
   o.user("pin_density", &P::pin_density, "Spread cells where more nets must leave an area than there are tracks").shorts({"pin_density"});
   o.user("screen", &P::screen, "Limit the density where few routing tracks lead out, such as between macros").shorts({"screen"});
+  o.user("hard_blockages", &P::hard_blockages, "Keep movable cells off the hard placement blockages of the DEF");
   o.user("legalize", &P::legalize, "place and flow: legalize after global placement").shorts({"legalize"});
   o.user("legalize_macros", &PlacementOptions::legalize_macros, "legalize: move macros to legal places").shorts({"macros"});
   o.user("legalize_cells", &PlacementOptions::legalize_cells, "legalize: move std cells to legal places").shorts({"cells"});

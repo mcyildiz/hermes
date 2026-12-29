@@ -80,7 +80,7 @@ void test_defaults() {
   const FlowOptions f = flow_options(c, 1000), g;
   CHECK(flow_options_json(f) == flow_options_json(g));
   const LegalizeStepOptions l = legalize_options(c), m;
-  CHECK(l.macros == m.macros && l.cells == m.cells && l.padding_sites == m.padding_sites &&
+  CHECK(l.macros == m.macros && l.cells == m.cells && l.padding_sites == m.padding_sites && l.hard_blockages == m.hard_blockages &&
         l.improve_wirelength == m.improve_wirelength);
 }
 

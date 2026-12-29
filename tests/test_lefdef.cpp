@@ -453,10 +453,16 @@ void test_soft_blockages() {
   save_design(d, path);
   check(load_design(path));
   std::filesystem::remove(path);
-  // Not used, each with a warning: hard, partial, or of a component that can move.
-  for (const char* b : {"- PLACEMENT RECT ( 0 0 ) ( 1 1 ) ;\n", "- PLACEMENT + PARTIAL 40 RECT ( 0 0 ) ( 1 1 ) ;\n",
+  const Design h = read("- PLACEMENT RECT ( 0 0 ) ( 4 3 ) ;\n- PLACEMENT + PUSHDOWN + COMPONENT r RECT ( 10 10 ) ( 20 20 ) ;\n");
+  CHECK(rep.num_warnings == 0 && h.soft_blockages().empty());
+  save_design(h, path);
+  const Design again = load_design(path);
+  for (const Design* x : {&h, &again}) CHECK(x->hard_blockages().size() == 2 && x->hard_blockages()[0].xhi == 4 && x->hard_blockages()[1].ylo == 10);
+  std::filesystem::remove(path);
+  // Not used, each with a warning: partial, or of a component that can move.
+  for (const char* b : {"- PLACEMENT + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n", "- PLACEMENT + PARTIAL 40 RECT ( 0 0 ) ( 1 1 ) ;\n",
                         "- PLACEMENT + SOFT + COMPONENT q RECT ( 0 0 ) ( 1 1 ) ;\n", "- LAYER metal1 + COMPONENT r RECT ( 0 0 ) ( 1 1 ) ;\n"}) {
-    CHECK(read(b).soft_blockages().empty());
+    CHECK(read(b).soft_blockages().empty() && read(b).hard_blockages().empty());
     CHECK(rep.num_warnings == 1);
   }
 }

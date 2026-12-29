@@ -32,6 +32,9 @@ struct PlacerOptions {
   /// the room legalization needs. If the padded cells exceed what the target
   /// density can hold, global placement counts only the share that fits.
   int padding_sites = 1;
+  /// Keep movable cells off the input's hard placement blockages
+  /// (Design::hard_blockages()) in every placement step.
+  bool hard_blockages = true;
 
   // Analytic global placement: Nesterov's method on
   //   sum_nets w * WA(gamma) + lambda * electrostatic energy

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -26,6 +27,11 @@ struct DetailedPlacementOptions {
   Rect fence{};
   /// Weight per net id (e.g. from timing). Empty = every net counts the same.
   std::span<const double> net_weight;
+  /// Extra price per net id as the cells are now, as a share of the wire length
+  /// (net_timing_price()); asked before each round, so prices follow the moves.
+  /// A net costs net_weight * (1 + price) * length. May flush the design, not
+  /// change it. Empty function or empty result = no net costs more.
+  std::function<std::vector<double>(Design&)> timing;
   int padding_sites = 1;        ///< As in CellLegalizerOptions.
   bool hard_blockages = true;   ///< As in CellLegalizerOptions.
   /// A cell moves into free space only where that leaves the area around it
@@ -74,7 +80,7 @@ struct DetailedPlacementResult {
 /// kept as in legalize_cells(); where a row segment has no padding now, none
 /// is asked for. Multi-row cells and macros do not move. Nets with more than
 /// 100 pins are ignored. The result does not depend on the number of threads.
-/// Does not flush.
+/// Does not flush, but `timing` may.
 DetailedPlacementResult detailed_placement(Design& design, const DetailedPlacementOptions& opts = {});
 
 }  // namespace hermes

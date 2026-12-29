@@ -13,6 +13,7 @@
 
 #include "hermes/log/sinks.hpp"
 #include "hermes/db/geometry.hpp"
+#include "hermes/db/snapshot.hpp"
 #include "hermes/flow/flow.hpp"
 #include "hermes/place/analytic.hpp"
 #include "hermes/place/congestion.hpp"
@@ -1008,6 +1009,59 @@ void test_detailed_placement() {
   CHECK(r.hpwl_after < r.hpwl_before && r.hpwl_after > total_hpwl(d));
 }
 
+// With an engine that finds every tenth net critical, detailed placement makes
+// those shorter than it does without; asked again before each round.
+struct TenthNetSta final : StaEngine {
+  double worst = -10.0;
+  int updates = 0;
+  void update(const Design&) override { ++updates; }
+  double wns() const override { return worst; }
+  double tns() const override { return worst; }
+  double net_criticality(Id net) const override { return net % 10 == 0 ? 1.0 : 0.0; }
+};
+
+void test_detailed_placement_timing() {
+  Design d = random_design(600, 20, 100, 6000, 8, 3);
+  std::vector<Row> rows;
+  for (int k = 0; k < 60; ++k) rows.push_back({{0, 100 * k}, 10, 100, 10, 600, Orient::N, kInvalidId});
+  d.set_rows(std::move(rows));
+  std::mt19937 rng(8);
+  std::uniform_int_distribution<Dbu> px(0, 5900);
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i)
+    if (!d.cell(i).fixed) d.move_cell(i, {px(rng), px(rng)});
+  CHECK(legalize_cells(d).failed == 0);
+  const auto critical = [](const Design& e) {
+    double sum = 0.0;
+    for (Id n = 0; n < static_cast<Id>(e.num_nets()); n += 10) sum += static_cast<double>(net_hpwl(e, n));
+    return sum;
+  };
+  TenthNetSta sta;
+  DetailedPlacementOptions w;
+  w.timing = [&](Design& e) { return net_timing_price(e, sta, {}); };
+  Design plain = d, timed = d, one = d, met = d;
+  detailed_placement(plain);
+  DetailedPlacementResult r;
+  {
+    // The flush before each round gives the cells to a snapshot.
+    SnapshotPublisher pub(timed);
+    r = detailed_placement(timed, w);
+    timed.flush();
+  }
+  CHECK(sta.updates == r.passes && r.passes > 1);
+  CHECK(legal(timed, 100) && r.hpwl_after == total_hpwl(timed) && r.hpwl_after < r.hpwl_before);
+  std::printf("  critical nets: HPWL %.4g -> %.4g, with timing %.4g; all %.4g, with timing %.4g\n", critical(d), critical(plain), critical(timed),
+              total_hpwl(plain), total_hpwl(timed));
+  CHECK(critical(timed) < 0.9 * critical(plain));
+  {
+    par::ThreadLimit limit(1);
+    detailed_placement(one, w);
+  }
+  CHECK(locations(one) == locations(timed));
+  sta.worst = 0.0;  // Timing is met: length alone.
+  detailed_placement(met, w);
+  CHECK(locations(met) == locations(plain));
+}
+
 // Changed cells get legal places near where they are; what is far away, or
 // outside the fence, stays.
 void test_incremental_placement() {
@@ -1688,6 +1742,7 @@ int main() {
       {"legalize_padding_no_room", test_legalize_padding_no_room},
       {"legalize_cell_edges", test_legalize_cell_edges},
       {"detailed_placement", test_detailed_placement},
+      {"detailed_placement_timing", test_detailed_placement_timing},
       {"incremental_placement", test_incremental_placement},
       {"gp_density_region", test_gp_density_region},
       {"gp_soft_blockages", test_gp_soft_blockages},

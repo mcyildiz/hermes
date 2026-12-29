@@ -131,6 +131,16 @@ RegionPlaceStepResult place_region_design(Design& design, FlowEngines& eng, cons
   return r;
 }
 
+LegalizeStepResult legalize_design(Design& design, FlowEngines& eng, LegalizeStepOptions opts) {
+  const bool region = opts.fence.width() > 0 && opts.fence.height() > 0;
+  if (opts.detailed_placement && opts.detailed_timing && !region && eng.timing.engine != "none")
+    opts.detailed.timing = [&eng, price = opts.timing_price](Design& d) {
+      d.flush();  // The routes are out of date once cells moved.
+      return net_timing_price(d, *eng.sta(d), price);
+    };
+  return legalize_design(design, opts);
+}
+
 LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& opts) {
   const auto t0 = std::chrono::steady_clock::now();
   par::StageClock clock("setup");
@@ -182,6 +192,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
       dp.cells = scope.cells;
       dp.obstacles = scope.obstacles;
       dp.fence = scope.area;
+      dp.timing = nullptr;
       dp.congestion = nullptr;  // Too small for a look at the whole design to pay.
     }
     r.detailed = detailed_placement(design, dp);

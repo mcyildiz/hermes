@@ -125,6 +125,12 @@ class DetailedPlacer {
   void run(DetailedPlacementResult& r, double wires) {
     for (int p = 0; p < o_.passes; ++p) {
       gain_ = 0.0;
+      if (o_.timing) {
+        price_ = o_.timing(d_);
+        // It may have flushed: a snapshot may have the cells now.
+        d_.own_cells();
+        cells_ = d_.cells();
+      }
       if (o_.congestion && p == 0) crowd_ = CongestionCost(o_.congestion(d_), o_.congestion_weight, o_.congestion_start);
       full_ = crowd_.any();
       relocate(r);
@@ -139,7 +145,10 @@ class DetailedPlacer {
 
  private:
   const Cell& cell(Id c) const { return cells_[idx(c)]; }
-  double weight(Id net) const { return idx(net) < o_.net_weight.size() ? o_.net_weight[idx(net)] : 1.0; }
+  double weight(Id net) const {
+    const double w = idx(net) < o_.net_weight.size() ? o_.net_weight[idx(net)] : 1.0;
+    return idx(net) < price_.size() ? w * (1.0 + price_[idx(net)]) : w;
+  }
 
   // --- Rows ------------------------------------------------------------------
 
@@ -1068,6 +1077,7 @@ class DetailedPlacer {
   std::vector<Id> loose_;          ///< Cells to insert; ascending.
   int nx_ = 1, ny_ = 1;
   std::vector<double> used_, most_;  ///< Cell area per bin, and its limit.
+  std::vector<double> price_;  ///< Extra per net, from timing.
   CongestionCost crowd_;
   bool full_ = false;  ///< Some GCells are nearly full: crowd_ counts.
   std::vector<Id> nets_;

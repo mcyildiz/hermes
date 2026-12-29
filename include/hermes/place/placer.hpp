@@ -8,6 +8,7 @@
 #include "hermes/place/detailed_placement.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/route/global_router.hpp"
+#include "hermes/place/timing_price.hpp"
 #include "hermes/timing/sta.hpp"
 
 namespace hermes {
@@ -120,7 +121,14 @@ struct PlacerOptions {
   double detailed_congestion_rows = 12.0;
   double detailed_congestion_weight = 0.15;
   double detailed_congestion_start = 0.8;
-  /// Options of detailed placement for the whole design, without net weights and congestion.
+  /// Detailed placement looks at slack too (needs a timing engine): before each
+  /// round the engine says which nets are critical, and their wires cost more
+  /// (net_timing_price()). Whole-design placement and legalization only.
+  bool detailed_timing = true;
+  double detailed_timing_weight = TimingPriceOptions{}.weight;
+  double detailed_timing_exponent = TimingPriceOptions{}.exponent;
+  TimingPriceOptions timing_price() const { return {detailed_timing_weight, detailed_timing_exponent}; }
+  /// Options of detailed placement for the whole design, without net weights, congestion and timing.
   DetailedPlacementOptions detailed() const;
   /// Then take cells out of places that more nets must leave than there are
   /// tracks, such as pockets between macros (hermes::fix_dense_spots()).
@@ -225,7 +233,7 @@ class MixedSizePlacer {
   int refine_after_macros(Design& design, const std::vector<double>& fillers, double lambda,
                           PlacementResult& res, RunControl* ctl);
   void legalize_cells(Design& design);
-  void detailed_place(Design& design, const GlobalRouter* router);
+  void detailed_place(Design& design, const GlobalRouter* router, StaEngine* sta);
   void clamp_to_die(Design& design, Id cell) const;
 
   PlacerOptions opts_;

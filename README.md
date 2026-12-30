@@ -978,16 +978,19 @@ ASAP7, after placement and global routing; Apple M4, 10 threads, default steps:
 | | ibex, 900 ps | | swerv_wrapper, 1300 ps | |
 |---|---|---|---|---|
 | | before | after | before | after |
-| Worst slack, routed | -95.3 | 1.9 | -39.2 | 3.7 |
-| TNS, routed | -37473 | 0 | -3160 | 0 |
-| Std cell area | 2405 um^2 | -9.2% | 14068 um^2 | -6.7% |
-| Buffers added, removed | | 217, 724 | | 4, 1959 |
-| Seconds | | 3.4 | | 6.8 |
+| Worst slack, routed | -94.7 | 3.5 | -35.0 | 3.3 |
+| TNS, routed | -37440 | 0 | -2441 | 0 |
+| Std cell area | 2405 um^2 | -9.1% | 14068 um^2 | -6.7% |
+| Buffers added, removed | | 205, 640 | | 0, 1977 |
+| Routed wires | 73.8 mm | -1.2% | 739.5 mm | -1.3% |
+| Seconds, 10 threads (1 thread) | | 1.8 (5.1) | | 5.6 (23.0) |
 
-OpenROAD reads the optimized ibex with a worst slack of 6.3 ps before routing
-and legal placement. Its own `repair_design` and `repair_timing` on the same
-placement: -2.3 ps, area +0.3%, 6 s. With a clock that cannot be met (750 ps):
-TNS -126931 against -147459, but worst slack -163.2 against -151.1.
+The times are from a machine that was busy with other work.
+
+OpenROAD reads the optimized ibex with a worst slack of 5.3 ps before routing
+and legal placement. Its own `repair_design` and `repair_timing` on a slightly
+older placement: -2.3 ps, area +0.3%, 6 s. With a clock that cannot be met
+(750 ps): TNS -127564 against -147459, but worst slack -158.7 against -151.1.
 
 Not there yet: sizing and buffering in one step, moving pins or gates of a
 path, hold fixing, inverter pairs, sizing for slew limits. `max_growth` (10%)

@@ -531,10 +531,10 @@ void test_limits() {
   }
 }
 
-/// assign_layers takes no layers that are full.
+/// assign_layers takes no layers that are full of nets that stay there.
 void test_layers_need_room() {
   Bench b(120);
-  const auto count = [&](float use) {
+  const auto count = [&](float use, bool yields = false) {
     OptOptions o;
     o.steps = {"assign_layers"};
     OptHooks h;
@@ -544,6 +544,8 @@ void test_layers_need_room() {
       auto u = std::make_shared<RouteUsage3D>(b.eng.router.route_usage(b.d));
       for (std::size_t l = 0; l < u->demand.size(); ++l)
         for (std::size_t k = 0; k < u->demand[l].size(); ++k) u->demand[l][k] = use * u->capacity[l][k];
+      u->yields.clear();
+      if (yields) u->yields = u->demand;
       return u;
     };
     Transaction undo(b.d);
@@ -552,6 +554,7 @@ void test_layers_need_room() {
   const OptStepReport full = count(0.95f);
   CHECK(full.changes == 0);
   CHECK(count(0.0f).changes > 0);
+  CHECK(count(0.95f, true).changes > 0);  // the router moves those nets away
   CHECK(full.note.find("no room") != std::string::npos);
 }
 

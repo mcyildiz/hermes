@@ -1473,39 +1473,39 @@ void test_timing_aware_routing() {
   r.detach();
 }
 
-/// Usage that others give up for a layer group is told apart in route_usage().
-void test_usage_that_yields() {
+/// RouteUsage3D::first: only nets with layers and clocks, on their layers.
+void test_first_usage() {
   Design d = make(8000);
-  GlobalRouterOptions o = opts();
-  GlobalRouter r(o);
+  GlobalRouter r(opts());
   r.route(d);
   const int top = r.graph()->num_layers() - 1;
-  const auto sum = [](const std::vector<std::vector<float>>& v) {
-    double s = 0;
-    for (const auto& l : v)
-      for (float x : l) s += x;
-    return s;
+  const auto sum = [](const std::vector<std::vector<float>>& v, int lo = 0, int hi = 255) {
+    double x = 0;
+    for (int l = lo; l <= std::min<int>(hi, static_cast<int>(v.size()) - 1); ++l) x = std::accumulate(v[static_cast<std::size_t>(l)].begin(), v[static_cast<std::size_t>(l)].end(), x);
+    return x;
   };
-  const auto check = [&](const RouteUsage3D& u) {
-    for (std::size_t l = 0; l < u.yields.size(); ++l)
-      for (std::size_t b = 0; b < u.yields[l].size(); ++b)
-        if (u.yields[l][b] < -1e-3f || u.yields[l][b] > u.demand[l][b] + 1e-3f) return false;
-    return true;
-  };
-  const RouteUsage3D all = r.route_usage(d);
-  CHECK(!all.yields.empty() && check(all));  // no groups yet: every net would make way
+  CHECK(sum(r.route_usage(d).first) == 0.0);  // whatever the others take
+  std::vector<Id> nets;
+  double edges = 0;
   for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
-    if (r.net_edges(n).size() >= 4) d.set_net_layers(n, top - 1, top);
-  GlobalRouter grouped(o);
-  grouped.route(d);
-  const RouteUsage3D u = grouped.route_usage(d);
-  CHECK(check(u));
-  std::printf("  usage that yields: %.0f without groups, %.0f with\n", sum(all.yields), sum(u.yields));
-  CHECK(sum(u.yields) < sum(all.yields));
-  o.layer_group_priority = LayerGroupPriority::Off;
-  GlobalRouter off(o);
-  off.route(d);
-  CHECK(off.route_usage(d).yields.empty());
+    if (r.net_edges(n).size() >= 4) nets.push_back(n), edges += static_cast<double>(r.net_edges(n).size());
+  // Clocks count where they are.
+  const std::set<Id> clocks(nets.begin(), nets.end());
+  const RouteUsage3D c = r.route_usage(d, [&](Id n) { return clocks.contains(n); });
+  CHECK(std::abs(sum(c.first) - edges) < 1e-3 * edges);
+  for (std::size_t l = 0; l < c.first.size(); ++l)
+    for (std::size_t b = 0; b < c.first[l].size(); ++b) CHECK(c.first[l][b] <= c.demand[l][b] + 1e-3f);
+  // Nets with layers on these layers, before the router put them there, too.
+  for (Id n : nets) d.set_net_layers(n, top - 1, top);
+  const RouteUsage3D u = r.route_usage(d);
+  CHECK(std::abs(sum(u.first, top - 1, top) - edges) < 1e-3 * edges);
+  CHECK(sum(u.first, 0, top - 2) == 0.0);
+  for (int l = 0; l < top - 1; ++l) CHECK(u.first[static_cast<std::size_t>(l)].empty());  // takes no memory
+  // And where its pins went.
+  const Id net = nets.front();
+  for (Id p : std::vector<Id>(d.net_pins(net).begin(), d.net_pins(net).end()))
+    if (const Id cell = d.pin(p).cell; cell != kInvalidId) d.move_cell(cell, {d.die().xlo, d.die().ylo});
+  CHECK(sum(r.route_usage(d).first) != sum(u.first));
 }
 
 void test_trial_rollback_restores_routes() {
@@ -2844,7 +2844,7 @@ int main(int argc, char** argv) {
       {"net_layer_range", test_net_layer_range},
       {"layer_group_priority", test_layer_group_priority},
       {"timing_aware_routing", test_timing_aware_routing},
-      {"usage_that_yields", test_usage_that_yields},
+      {"first_usage", test_first_usage},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"steiner_trees", test_steiner_trees},
       {"steiner_points_avoid_bad_gcells", test_steiner_points_avoid_bad_gcells},

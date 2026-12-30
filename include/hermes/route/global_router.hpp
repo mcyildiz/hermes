@@ -431,7 +431,8 @@ class GlobalRouter {
   /// 3-D usage of the current routes (per-layer demand/capacity in tracks,
   /// vias). Before any route, the estimate build_route_usage() on this
   /// router's grid.
-  RouteUsage3D route_usage(const Design& design) const;
+  /// `clock`: nets that count in RouteUsage3D::first besides those with layers.
+  RouteUsage3D route_usage(const Design& design, const std::function<bool(Id)>& clock = nullptr) const;
 
  public:
   struct State;  ///< Implementation (src/route/global_router.cpp).

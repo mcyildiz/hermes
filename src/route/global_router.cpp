@@ -4668,7 +4668,69 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
   return out;
 }
 
-RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
+namespace {
+/// RouteUsage3D::first, in tracks. Where a net has layers its wires count on
+/// them, also those the router has not moved there yet. Nets without a
+/// route that fits their pins: on a Steiner tree.
+std::vector<std::vector<float>> first_usage(const Design& d, const GlobalRouter::State& s, const std::function<bool(Id)>& clock) {
+  const RouteGraph& g = s.g;
+  std::vector<std::vector<float>> use(static_cast<std::size_t>(g.num_layers()));
+  const auto add = [&](int l, std::uint32_t e, float tracks) {
+    auto& u = use[static_cast<std::size_t>(l)];
+    if (u.empty()) u.assign(g.num_nodes(), 0.0f);
+    const auto [a, b] = g.ends(e);
+    u[static_cast<std::size_t>(a)] += 0.5f * tracks;
+    u[static_cast<std::size_t>(b)] += 0.5f * tracks;
+  };
+  // On all layers of the range, by their tracks.
+  const auto spread = [&](std::uint32_t e, const LayerRange& range, int other) {
+    float all = 0.0f;
+    int n = 0;
+    for (int l : g.layers_of(e))
+      if (range.has(l)) all += g.layer_cap(l, e), ++n;
+    if (n == 0) return add(other, e, 1.0f);
+    for (int l : g.layers_of(e))
+      if (range.has(l) && (all <= 0.0f || g.layer_cap(l, e) > 0.0f)) add(l, e, all > 0.0f ? g.layer_cap(l, e) / all : 1.0f / static_cast<float>(n));
+  };
+  std::vector<int> pins;
+  std::vector<TreePoint> pts;
+  for (std::size_t n = 0; n < d.num_nets(); ++n) {
+    const Id net = static_cast<Id>(n);
+    if (!net_live(d, net) || !(d.nets()[n].has_layers() || (clock && clock(net)))) continue;
+    const LayerRange range = layer_range(d, net);
+    bool routed = n < s.edges.size();
+    if (routed) {
+      pin_nodes(d, g, net, pins);
+      s.direct.drop(d, g.grid(), net, pins);
+      routed = pin_key(pins) == s.key[n];
+    }
+    if (routed) {
+      for (std::size_t k = 0; k < s.edges[n].size(); ++k) {
+        const std::uint32_t e = s.edges[n][k];
+        if (const int l = s.layers[n][k]; l != kNoLayer && range.has(l)) add(l, e, 1.0f);
+        else spread(e, range, l != kNoLayer ? l : g.layers_of(e).front());
+      }
+      continue;
+    }
+    pin_nodes(d, g, net, pins);
+    pts.clear();
+    for (int v : pins) pts.push_back({g.node_x(v), g.node_y(v)});
+    if (pts.size() < 2) continue;
+    const NetTree t = pts.size() <= 64 ? steiner_tree(pts) : spanning_tree(pts);
+    for (const auto& [i, j] : t.edges) {
+      const TreePoint a = t.pts[static_cast<std::size_t>(i)], b = t.pts[static_cast<std::size_t>(j)];
+      for (int x = std::min(a.x, b.x); x < std::max(a.x, b.x); ++x)
+        if (const auto e = g.h_edge(x, a.y); !g.layers_of(e).empty()) spread(e, range, g.layers_of(e).front());
+      for (int y = std::min(a.y, b.y); y < std::max(a.y, b.y); ++y)
+        if (const auto e = g.v_edge(b.x, y); !g.layers_of(e).empty()) spread(e, range, g.layers_of(e).front());
+    }
+  }
+  return use;
+}
+
+}  // namespace
+
+RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function<bool(Id)>& clock) const {
   const State& s = *st_;
   if (!s.routed) {
     const BinGrid g = gcell_grid(design);
@@ -4683,8 +4745,7 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
   const int nx = g.nx(), ny = g.ny();
   const std::size_t ng = g.num_nodes();
   u.demand.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
-  const bool yields = opts_.layer_group_priority != LayerGroupPriority::Off && s.prio.mode == opts_.layer_group_priority;
-  if (yields) u.yields.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
+  u.first = first_usage(design, s, clock);
   u.wirelength.assign(static_cast<std::size_t>(L), 0.0);
   // Layer use of each edge. Edges without a layer (layer assignment off)
   // count on their direction's lowest layer.
@@ -4711,7 +4772,6 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
     const bool in_h = std::find(g.h_layers().begin(), g.h_layers().end(), l) != g.h_layers().end();
     const bool in_v = std::find(g.v_layers().begin(), g.v_layers().end(), l) != g.v_layers().end();
     auto& dem = u.demand[li];
-    const auto claimed = [&](std::uint32_t e) { return s.prio.layer_use.empty() ? 0 : s.prio.layer_use[li][e]; };
     for (int y = 0; y < ny; ++y)
       for (int x = 0; x < nx; ++x) {
         double d = 0.0;
@@ -4724,11 +4784,6 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
           if (y + 1 < ny) d += use_l(l, g.v_edge(x, y));
         }
         d *= 0.5;
-        if (yields) {
-          double c = 0.0;
-          g.for_each_edge_at(l, g.node(x, y), [&](std::uint32_t e) { c += claimed(e); });
-          u.yields[li][static_cast<std::size_t>(g.node(x, y))] = static_cast<float>(d - 0.5 * c);
-        }
         if (!s.local_h.empty()) {
           const auto n = static_cast<std::size_t>(g.node(x, y));
           if (in_h && l == g.h_layers().front()) d += static_cast<double>(s.local_h[n]) / static_cast<double>(g.grid().bin_width());

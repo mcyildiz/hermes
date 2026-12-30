@@ -603,17 +603,19 @@ void Design::set_net_rule(Id net, Id rule) {
   }
 }
 
-void Design::set_net_layers(Id net, int min_layer, int max_layer) {
+void Design::set_net_layers(Id net, int min_layer, int max_layer, bool own) {
   check_net(net);
   const int n = static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(routing_layers_.size(), static_cast<std::size_t>(std::max(0, route_grid_.num_layers))), 127));
   if (min_layer < -1 || max_layer < -1 || min_layer >= n || max_layer >= n || (max_layer >= 0 && min_layer > max_layer))
     throw std::invalid_argument("set_net_layers: no such layers");
   const Net& now = nets_[static_cast<std::size_t>(net)];
-  if (now.min_layer == min_layer && now.max_layer == max_layer) return;
-  record(kNetLayers, net, kInvalidId, now.min_layer, now.max_layer);
+  own = own && (min_layer >= 0 || max_layer >= 0);
+  if (now.min_layer == min_layer && now.max_layer == max_layer && now.own_layers == own) return;
+  record(kNetLayers, net, now.own_layers ? 1 : 0, now.min_layer, now.max_layer);
   Net& e = edit_nets()[static_cast<std::size_t>(net)];
   e.min_layer = static_cast<std::int8_t>(min_layer);
   e.max_layer = static_cast<std::int8_t>(max_layer);
+  e.own_layers = own;
   pending_.net_records = true;
   if (tracking_active()) {
     pending_.nets.mark(net);
@@ -813,6 +815,7 @@ void Design::undo_one(const UndoRecord& r) {
     case kNetLayers:
       edit_nets()[r.id].min_layer = static_cast<std::int8_t>(r.a);
       edit_nets()[r.id].max_layer = static_cast<std::int8_t>(r.b);
+      edit_nets()[r.id].own_layers = r.aux == 1;
       pending_.net_records = true;
       if (track) {
         pending_.nets.mark(r.id);

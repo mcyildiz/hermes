@@ -1075,6 +1075,9 @@ PYBIND11_MODULE(_hermes, m) {
   py::class_<Net>(m, "Net")
       .def_readonly("weight", &Net::weight)
       .def_property_readonly("rule", [](const Net& n) { return opt(n.rule); })
+      .def_readonly("min_layer", &Net::min_layer)
+      .def_readonly("max_layer", &Net::max_layer)
+      .def_property_readonly("user_layers", &Net::user_layers, "The layers are from the user, not from assign_layers.")
       .def_readonly("removed", &Net::removed);
 
   py::class_<Pin>(m, "Pin")
@@ -1157,6 +1160,8 @@ PYBIND11_MODULE(_hermes, m) {
           "Non-default routing rules; Net.rule is an index into this list.")
       .def("set_net_rule", [](Design& d, Id net, std::optional<Id> rule) { d.set_net_rule(net, rule.value_or(kInvalidId)); },
            py::arg("net"), py::arg("rule"))
+      .def("set_net_layers", [](Design& d, Id net, int lo, int hi) { d.set_net_layers(net, lo, hi); }, py::arg("net"), py::arg("min_layer") = -1, py::arg("max_layer") = -1,
+           "Routing layers (indices into routing_layers) the net has to stay on, -1 = no limit. Optimization does not change them.")
       .def("set_orient", &Design::set_orient, py::arg("cell"), py::arg("orient"))
       .def("set_pin_offset", &Design::set_pin_offset, py::arg("pin"), py::arg("offset"))
       .def("set_net_weight", &Design::set_net_weight, py::arg("net"), py::arg("weight"))

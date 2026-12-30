@@ -1,6 +1,6 @@
 // assign_layers: a range of fast routing layers (Net::min_layer, max_layer)
 // for nets that need it, where the congestion map has room for them.
-// release_layers: back to any layer. And how fast each pair of layers is.
+// release_layers: those nets back to any layer; ranges from the user stay. And how fast each pair of layers is.
 
 #include <cmath>
 #include <format>
@@ -131,13 +131,13 @@ class AssignLayers : public OptOperation {
     return true;
   }
 
-  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, x.lo, x.hi); }
+  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, x.lo, x.hi, true); }
   std::string note() const override { return no_room_ ? std::format("{} nets left for buffering, no room on the layers", no_room_) : std::string(); }
 
  private:
-  /// Tracks that stay taken: nets that make way in the router do not count.
+  /// Tracks that clocks and nets with layers take. All others make way.
   static double taken(const RouteUsage3D& u, std::size_t layer, std::size_t bin) {
-    return u.demand[layer][bin] - (u.yields.empty() ? 0.0f : u.yields[layer][bin]);
+    return layer >= u.first.size() || u.first[layer].empty() ? 0.0 : u.first[layer][bin];
   }
 
   std::shared_ptr<const RouteUsage3D> map_;
@@ -153,7 +153,7 @@ class ReleaseLayers : public OptOperation {
   std::vector<Id> targets(const OptContext& c) const override {
     std::vector<Id> out;
     for (std::size_t n = 0; n < c.design.num_nets(); ++n)
-      if (const Net& x = c.design.nets()[n]; !x.removed && x.has_layers() && c.model->driver(static_cast<Id>(n)) != kInvalidId) out.push_back(static_cast<Id>(n));
+      if (const Net& x = c.design.nets()[n]; !x.removed && x.has_layers() && !x.user_layers() && c.model->driver(static_cast<Id>(n)) != kInvalidId) out.push_back(static_cast<Id>(n));
     return out;
   }
 

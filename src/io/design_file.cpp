@@ -745,6 +745,7 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
   if (std::any_of(nets.begin(), nets.end(), [](const Net& n) { return n.has_layers(); })) {
     s.push_back(out_col<std::int8_t>("net.min_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].min_layer; }));
     s.push_back(out_col<std::int8_t>("net.max_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].max_layer; }));
+    s.push_back(out_col<std::uint8_t>("net.own_layers", nets.size(), kNoFilter, [nets](std::size_t i) { return static_cast<std::uint8_t>(nets[i].own_layers); }));
   }
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
   if (const PgNetwork* pg = d.pg().get()) {
@@ -1226,6 +1227,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   sinks["net.flags"] = field_sink<std::uint8_t>(nets, nn, "net.flags", [](Net& n, std::uint8_t f) { n.removed = f & 1; });
   sinks["net.min_layer"] = field_sink<std::int8_t>(nets, nn, "net.min_layer", [](Net& n, std::int8_t l) { n.min_layer = l; }, false);
   sinks["net.max_layer"] = field_sink<std::int8_t>(nets, nn, "net.max_layer", [](Net& n, std::int8_t l) { n.max_layer = l; }, false);
+  sinks["net.own_layers"] = field_sink<std::uint8_t>(nets, nn, "net.own_layers", [](Net& n, std::uint8_t f) { n.own_layers = f != 0; }, false);
   sinks["net.rule"] = field_sink<Id>(nets, nn, "net.rule", [](Net& n, Id r) { n.rule = r; }, false);
   sinks["pin.cell"] = field_sink<Id>(pins, np, "pin.cell", [](Pin& p, Id v) { p.cell = v; });
   sinks["pin.net"] = field_sink<Id>(pins, np, "pin.net", [](Pin& p, Id v) { p.net = v; });

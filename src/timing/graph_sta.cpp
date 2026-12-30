@@ -1463,6 +1463,7 @@ struct GraphSta::State : DesignListener {
     std::span<const Buffer> buffers() const override { return s.buffers(); }
     std::size_t timing_values() const override { return s.timing_values(); }
     Id driver(Id net) const override { return s.driver_of(net); }
+    bool on_clock(Id net) const override { return net >= 0 && idx(net) < s.net_tags.size() && s.net_tags[idx(net)] >= 0; }
     std::array<float, 2> pin_cap(Id pin, Id master) const override { return s.pin_cap(pin, master); }
     Signal signal(Id pin) const override { return s.signal(pin); }
     WireClass wire_class(int min_layer, int max_layer) const override { return s.wire_class(min_layer, max_layer); }

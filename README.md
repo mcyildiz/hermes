@@ -982,11 +982,24 @@ For each pair of neighboring layers the delay per micron of a line with the
 best buffers at the best distance is computed; the fastest pair is the group
 that nets get (`opt.user.layer_group` names another one, `opt.debug.layer_groups`
 allows more than one). A net gets it if at least 95% of the GCells on its way
-have room there: `opt.user.layer_room`, 80% of the tracks, where nets that make
-way in the router (`gr.user.layer_group_priority`) do not count. Otherwise it is left for `buffer`.
+have room there: `opt.user.layer_room`, 80% of the tracks. Otherwise it is left for `buffer`.
 The range is `Net::min_layer` and `max_layer`. The router puts such nets on
 layers first, moves others out of their way, and leaves the range only for the
 way to the pins or where it would be more than one track over.
+
+There are two congestion maps (`RouteUsage3D`), in tracks per layer and GCell.
+`demand` is the wire of all nets. `first` is only that of clocks and of nets that
+have layers; the room for one more is measured against it, because the router
+makes all other nets give way. Power and ground are off the capacity of
+both. So without clocks and layers only power and ground take room.
+`first` holds a net on its layers as soon as it has them, routed there or not.
+
+Layers can also come from the user (`Design::set_net_layers`, or in Python
+`design.set_net_layers(net, min_layer, max_layer)`). They count from the start,
+and no step changes them: `release_layers` takes back only what
+`assign_layers` gave (`Net::own_layers`, saved in .hdb), and the nets behind new
+buffers get the same layers with the same mark. Layers in an .hdb file
+without that mark count as the user's.
 
 ### Your own step
 

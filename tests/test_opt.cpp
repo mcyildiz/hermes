@@ -414,7 +414,7 @@ void test_counterparts() {
   b.run({"size_up", "buffer"});
   std::size_t given = 0;
   for (std::size_t n = 0; n < b.d.num_nets(); n += 5)
-    if (!b.d.nets()[n].removed) b.d.set_net_layers(static_cast<Id>(n), 4, 5), ++given;
+    if (!b.d.nets()[n].removed) b.d.set_net_layers(static_cast<Id>(n), 4, 5, true), ++given;
   b.d.flush();
   const double area = cell_area(b.d);
   b.eng.timing = timing(100000);  // now a slow clock
@@ -531,10 +531,11 @@ void test_limits() {
   }
 }
 
-/// assign_layers takes no layers that are full of nets that stay there.
+/// assign_layers takes no layers that are full of clocks and nets with layers.
+/// All other nets make way.
 void test_layers_need_room() {
   Bench b(120);
-  const auto count = [&](float use, bool yields = false) {
+  const auto count = [&](float use, bool others = false) {
     OptOptions o;
     o.steps = {"assign_layers"};
     OptHooks h;
@@ -544,8 +545,7 @@ void test_layers_need_room() {
       auto u = std::make_shared<RouteUsage3D>(b.eng.router.route_usage(b.d));
       for (std::size_t l = 0; l < u->demand.size(); ++l)
         for (std::size_t k = 0; k < u->demand[l].size(); ++k) u->demand[l][k] = use * u->capacity[l][k];
-      u->yields.clear();
-      if (yields) u->yields = u->demand;
+      if (!others) u->first = u->demand;
       return u;
     };
     Transaction undo(b.d);
@@ -554,8 +554,44 @@ void test_layers_need_room() {
   const OptStepReport full = count(0.95f);
   CHECK(full.changes == 0);
   CHECK(count(0.0f).changes > 0);
-  CHECK(count(0.95f, true).changes > 0);  // the router moves those nets away
+  CHECK(count(0.95f, true).changes > 0);
   CHECK(full.note.find("no room") != std::string::npos);
+}
+
+/// Layers from the user stay, whatever the steps do; new nets behind buffers get them, too.
+void test_user_layers_stay() {
+  Bench b(300);
+  std::vector<Id> user;
+  for (std::size_t n = 0; n < b.d.num_nets(); n += 3)
+    if (!b.d.nets()[n].removed) b.d.set_net_layers(static_cast<Id>(n), 2, 3), user.push_back(static_cast<Id>(n));
+  b.d.flush();
+  const auto stay = [&] {
+    return std::all_of(user.begin(), user.end(), [&](Id n) {
+      const Net& x = b.d.nets()[static_cast<std::size_t>(n)];
+      return !x.removed && x.min_layer == 2 && x.max_layer == 3 && x.user_layers();
+    });
+  };
+  const auto count = [&](bool from_user) {
+    std::size_t k = 0;
+    for (const Net& x : b.d.nets()) k += !x.removed && x.has_layers() && x.user_layers() == from_user;
+    return k;
+  };
+  b.run({"buffer", "assign_layers", "size_up"});
+  CHECK(stay());
+  std::fprintf(stderr, "  %zu nets with layers from the user, %zu with buffers behind; %zu from assign_layers\n", user.size(), count(true), count(false));
+  CHECK(count(true) > user.size() && count(false) > 0);
+  b.eng.timing = timing(100000);
+  OptOptions o;
+  o.rounds = 100;
+  b.run({"release_layers", "remove_buffers", "size_down"}, o);
+  std::fprintf(stderr, "  slow clock: %zu from the user, %zu from assign_layers\n", count(true), count(false));
+  std::size_t kept = 0;
+  for (Id n : user) kept += !b.d.nets()[static_cast<std::size_t>(n)].removed;
+  CHECK(kept > 0 && std::all_of(user.begin(), user.end(), [&](Id n) {
+    const Net& x = b.d.nets()[static_cast<std::size_t>(n)];
+    return x.removed || (x.min_layer == 2 && x.max_layer == 3 && x.user_layers());
+  }));
+  CHECK(count(false) * 10 < b.d.num_nets());
 }
 
 class Mark final : public OptOperation {
@@ -626,6 +662,7 @@ int main(int argc, char** argv) {
       {"undo", test_undo},
       {"limits", test_limits},
       {"layers_need_room", test_layers_need_room},
+      {"user_layers_stay", test_user_layers_stay},
       {"plug_in_and_errors", test_plug_in_and_errors},
       {"in_the_flow", test_in_the_flow},
   };

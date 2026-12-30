@@ -135,6 +135,7 @@ class Runner {
         other(c_.options.steps[i], r);
         continue;
       }
+      if (ops[i]->needs_usage() && usage_at_ != c_.design.version()) usage();
       operate(*ops[i], c_.options.steps[i], r);
       if (cancelled()) break;
       if (c_.options.place == "step") other("place", r);
@@ -242,7 +243,9 @@ class Runner {
   }
 
   void usage() {
-    if (needs_usage_ && hooks_.usage) c_.usage = hooks_.usage();
+    if (!needs_usage_ || !hooks_.usage) return;
+    c_.usage = hooks_.usage();
+    usage_at_ = c_.design.version();
   }
 
   void find_groups() {
@@ -485,6 +488,7 @@ class Runner {
   double area_ = 0.0;
   double timing_seconds_ = 0.0;
   bool needs_usage_ = false;
+  std::uint64_t usage_at_ = 0;  // Design::version() of the map
   std::vector<Id> masters_;
   std::vector<std::uint8_t> gone_;
 };

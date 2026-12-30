@@ -804,10 +804,21 @@ void test_library_cells() {
     if (d.cell_master(c) == "NAND2" && d.cell_pins(c).size() == 3) CHECK(!d.can_swap_master(c, inv));
   // Saved and loaded again.
   d.set_net_layers(1, 0, 1);
+  d.set_net_layers(2, 1, 1, true);
+  CHECK(d.net(1).user_layers() && d.net(2).has_layers() && !d.net(2).user_layers());
+  {
+    Transaction t(d);
+    d.set_net_layers(1, 0, 1, true);  // only who gave them
+    d.set_net_layers(2, -1, -1);
+    CHECK(!d.net(1).user_layers() && !d.net(2).own_layers);
+    t.rollback();
+  }
+  CHECK(d.net(1).user_layers() && d.net(2).has_layers() && !d.net(2).user_layers());
   const auto file = (std::filesystem::temp_directory_path() / "hermes_library_test.hdb").string();
   save_design(d, file);
   const Design e = load_design(file);
   std::filesystem::remove(file);
+  CHECK(e.net(1).user_layers() && e.net(2).has_layers() && !e.net(2).user_layers());
   CHECK(e.net(1).min_layer == 0 && e.net(1).max_layer == 1 && !e.net(0).has_layers());
   CHECK(e.library() && e.library()->masters.size() == d.library()->masters.size() && e.library()->pins.size() == d.library()->pins.size());
   if (e.library())

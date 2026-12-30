@@ -121,6 +121,10 @@ struct RouteUsage3D {
   /// [layer][gcell] in tracks (gcell = grid.index(ix, iy)).
   std::vector<std::vector<float>> demand;
   std::vector<std::vector<float>> capacity;
+  /// The same for only those nets that other nets make way for: with a range
+  /// of layers (Net::min_layer), and clocks. A layer without any is left empty.
+  /// Power and ground are not in here, they are taken off the capacity.
+  std::vector<std::vector<float>> first;
   /// [cut][gcell]: vias between layer cut and cut + 1.
   std::vector<std::vector<std::uint32_t>> vias;
   std::vector<double> wirelength;         ///< [layer] DBU

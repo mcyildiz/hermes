@@ -167,6 +167,12 @@ struct GlobalRouterOptions {
   /// edge overflows if it gets longer by at most this share. Less than 0: never.
   double layer_group_detour = 0.05;
   double layer_group_aside = 0.3;   ///< Share of the other nets' congestion cost that a net of a layer group sees.
+  /// Timing-aware routing, with set_timing(): of the nets that fail, up to
+  /// timing_share of all nets, worst first, get priority like a layer group
+  /// with all layers: ways and layers as if the other nets were not there.
+  /// Their slack is that of the routes before, or an estimate.
+  bool timing = false;
+  double timing_share = 0.15;
   int max_iterations = 100;         ///< Rip-up and reroute iterations (full route).
   int maze_margin = 8;              ///< GCells added around a connection's box for the A* search.
   /// Rip up and reroute only the connections of a net (its wire between two
@@ -360,9 +366,9 @@ class GlobalRouter {
     std::size_t edges = 0, edges_outside = 0;  ///< GCell edges of these nets.
   };
   RangeStats range_stats(const Design& design) const;
-  /// Where the router learns the slack of nets, for layer_group_priority:
+  /// Where the router learns the slack of nets, for layer_group_priority and timing:
   /// `slack` returns a function from net to slack in ps that many threads can
-  /// call. Asked for only when overflow stays, during a route. Null: no timing.
+  /// call. Asked for when a route starts (timing) and when overflow stays. Null: no timing.
   void set_timing(std::function<std::function<double(Id)>()> slack);
   /// The routes match the design's pins and macros, and the options that make
   /// the grid and its capacity.
@@ -425,7 +431,8 @@ class GlobalRouter {
   /// 3-D usage of the current routes (per-layer demand/capacity in tracks,
   /// vias). Before any route, the estimate build_route_usage() on this
   /// router's grid.
-  RouteUsage3D route_usage(const Design& design) const;
+  /// `clock`: nets that count in RouteUsage3D::first besides those with layers.
+  RouteUsage3D route_usage(const Design& design, const std::function<bool(Id)>& clock = nullptr) const;
 
  public:
   struct State;  ///< Implementation (src/route/global_router.cpp).

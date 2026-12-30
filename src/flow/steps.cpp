@@ -8,6 +8,7 @@
 
 #include "hermes/db/geometry.hpp"
 #include "hermes/log/log.hpp"
+#include "hermes/timing/timing_model.hpp"
 
 namespace hermes {
 
@@ -49,7 +50,7 @@ namespace {
 class RouterTiming {
  public:
   RouterTiming(const Design& design, FlowEngines& eng) : router_(eng.router) {
-    if (eng.timing.engine == "none" || eng.router.options().layer_group_priority != LayerGroupPriority::Together) return;
+    if (eng.timing.engine == "none" || (eng.router.options().layer_group_priority != LayerGroupPriority::Together && !eng.router.options().timing)) return;
     router_.set_timing([&design, &eng]() -> std::function<double(Id)> {
       StaEngine* const sta = eng.sta(design);
       if (!sta) return nullptr;
@@ -360,7 +361,9 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
       HLOG_INFO(log_step, "no routes yet: routing the design first, for its congestion map");
       global_route_design(design, eng, RouteMode::Full, ctl);
     }
-    return std::make_shared<RouteUsage3D>(eng.router.route_usage(design));
+    StaEngine* const sta = eng.sta(design);
+    const TimingModel* const model = sta ? sta->model() : nullptr;
+    return std::make_shared<RouteUsage3D>(eng.router.route_usage(design, [model](Id net) { return model && model->on_clock(net); }));
   };
   return optimize(design, opts, h, ctl);
 }

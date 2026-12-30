@@ -1390,6 +1390,124 @@ void test_layer_group_priority() {
   if (overflow[2] > 50) CHECK(spare != never);
 }
 
+/// gr.user.timing: nets that fail come first, whatever the number of threads.
+void test_timing_aware_routing() {
+  const Design d = make(8000, 1500);  // congested, or there is nothing to come first at
+  GlobalRouterOptions o = opts();
+  GlobalRouter plain(o);
+  plain.route(d);
+  CHECK(plain.stats().total_overflow > 0);
+  const auto usual = routes(d, plain);
+  // The longest nets fail.
+  std::vector<std::pair<double, Id>> failing;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) failing.emplace_back(-static_cast<double>(plain.net_edges(n).size()), n);
+  std::sort(failing.begin(), failing.end());
+  failing.resize(failing.size() / 20);
+  std::vector<char> late(d.num_nets(), 0);
+  for (const auto& [x, n] : failing) late[static_cast<std::size_t>(n)] = 1;
+  int asked = 0;
+  const auto slack = [&]() -> std::function<double(Id)> {
+    ++asked;
+    return [&](Id n) { return late[static_cast<std::size_t>(n)] ? -50.0 : 20.0; };
+  };
+  const auto wire = [&](const GlobalRouter& r) {
+    std::size_t e = 0;
+    for (const auto& [x, n] : failing) e += r.net_edges(n).size();
+    return e;
+  };
+  // Off: timing is not asked for. On without an engine, or with no net that fails: the same routes.
+  {
+    GlobalRouter r(o);
+    r.set_timing(slack);
+    r.route(d);
+    CHECK(asked == 0);
+    CHECK(routes(d, r) == usual);
+  }
+  o.timing = true;
+  {
+    GlobalRouter r(o);
+    r.route(d);
+    CHECK(routes(d, r) == usual);
+    r.set_timing([] { return [](Id) { return std::numeric_limits<double>::infinity(); }; });
+    r.route(d);
+    CHECK(routes(d, r) == usual);
+  }
+  std::vector<std::vector<std::vector<std::uint32_t>>> by_threads;
+  for (const int threads : {1, 4}) {
+    par::set_num_threads(threads);
+    GlobalRouter r(o);
+    r.set_timing(slack);
+    r.route(d);
+    CHECK(all_connected(d, r));
+    CHECK(usage_consistent(d, r));
+    by_threads.push_back(routes(d, r));
+    std::printf("  %d threads: failing nets %zu GCell edges, %zu without timing; overflow %.0f, %.0f\n", threads, wire(r), wire(plain), r.stats().total_overflow, plain.stats().total_overflow);
+    CHECK(wire(r) < wire(plain));
+  }
+  par::set_num_threads(0);
+  CHECK(by_threads[0] == by_threads[1]);
+
+  // Incremental, and back.
+  Design e = d;
+  e.set_tracking(true);
+  GlobalRouter r(o);
+  r.set_timing(slack);
+  r.attach(e);
+  e.flush();
+  r.route(e);
+  const auto before = routes(e, r);
+  {
+    Transaction t(e);
+    r.begin_trial();
+    for (Id c = 50; c < 80; ++c) e.move_cell(c, {e.die().xhi - 40000, e.die().yhi - 40000});
+    e.flush();
+    CHECK(r.update(e).nets_rerouted > 0);
+    CHECK(all_connected(e, r));
+    CHECK(usage_consistent(e, r));
+    t.rollback();
+    e.flush();
+    r.rollback_trial();
+  }
+  CHECK(routes(e, r) == before);
+  CHECK(usage_consistent(e, r));
+  r.detach();
+}
+
+/// RouteUsage3D::first: only nets with layers and clocks, on their layers.
+void test_first_usage() {
+  Design d = make(8000);
+  GlobalRouter r(opts());
+  r.route(d);
+  const int top = r.graph()->num_layers() - 1;
+  const auto sum = [](const std::vector<std::vector<float>>& v, int lo = 0, int hi = 255) {
+    double x = 0;
+    for (int l = lo; l <= std::min<int>(hi, static_cast<int>(v.size()) - 1); ++l) x = std::accumulate(v[static_cast<std::size_t>(l)].begin(), v[static_cast<std::size_t>(l)].end(), x);
+    return x;
+  };
+  CHECK(sum(r.route_usage(d).first) == 0.0);  // whatever the others take
+  std::vector<Id> nets;
+  double edges = 0;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+    if (r.net_edges(n).size() >= 4) nets.push_back(n), edges += static_cast<double>(r.net_edges(n).size());
+  // Clocks count where they are.
+  const std::set<Id> clocks(nets.begin(), nets.end());
+  const RouteUsage3D c = r.route_usage(d, [&](Id n) { return clocks.contains(n); });
+  CHECK(std::abs(sum(c.first) - edges) < 1e-3 * edges);
+  for (std::size_t l = 0; l < c.first.size(); ++l)
+    for (std::size_t b = 0; b < c.first[l].size(); ++b) CHECK(c.first[l][b] <= c.demand[l][b] + 1e-3f);
+  // Nets with layers on these layers, before the router put them there, too.
+  for (Id n : nets) d.set_net_layers(n, top - 1, top);
+  const RouteUsage3D u = r.route_usage(d);
+  CHECK(std::abs(sum(u.first, top - 1, top) - edges) < 1e-3 * edges);
+  CHECK(sum(u.first, 0, top - 2) == 0.0);
+  for (int l = 0; l < top - 1; ++l) CHECK(u.first[static_cast<std::size_t>(l)].empty());  // takes no memory
+  // And where its pins went.
+  const Id net = nets.front();
+  for (Id p : std::vector<Id>(d.net_pins(net).begin(), d.net_pins(net).end()))
+    if (const Id cell = d.pin(p).cell; cell != kInvalidId) d.move_cell(cell, {d.die().xlo, d.die().ylo});
+  CHECK(sum(r.route_usage(d).first) != sum(u.first));
+}
+
 void test_trial_rollback_restores_routes() {
   Design d = make(8000);
   d.set_tracking(true);
@@ -2725,6 +2843,8 @@ int main(int argc, char** argv) {
       {"update_follows_design_changes", test_update_follows_design_changes},
       {"net_layer_range", test_net_layer_range},
       {"layer_group_priority", test_layer_group_priority},
+      {"timing_aware_routing", test_timing_aware_routing},
+      {"first_usage", test_first_usage},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"steiner_trees", test_steiner_trees},
       {"steiner_points_avoid_bad_gcells", test_steiner_points_avoid_bad_gcells},

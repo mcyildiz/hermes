@@ -164,7 +164,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("pg_mar_factor", o.router.pg_mar_factor).kv("routing_blockages", o.router.routing_blockages);
   j.kv("stacked_via_tracks", o.router.stacked_via_tracks);
   j.kv("direct_pin_connection_gcells", o.router.direct_pin_connection_gcells).kv("direct_pin_connection_length", o.router.direct_pin_connection_length).kv("direct_pin_connection_in_dbu", o.router.direct_pin_connection_in_dbu);
-  j.kv("layer_group_priority", o.router.layer_group_priority == LayerGroupPriority::Off ? "off" : o.router.layer_group_priority == LayerGroupPriority::First ? "first" : "together");
+  j.kv("timing", o.router.timing).kv("layer_group_priority", o.router.layer_group_priority == LayerGroupPriority::Off ? "off" : o.router.layer_group_priority == LayerGroupPriority::First ? "first" : "together");
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);
   j.kv("stall_min_gain", o.router.stall_min_gain).kv("chunk_nets", o.router.chunk_nets).kv("max_chunk_nets", o.router.max_chunk_nets).kv("nets_per_spot", o.router.nets_per_spot);
   j.end_object();

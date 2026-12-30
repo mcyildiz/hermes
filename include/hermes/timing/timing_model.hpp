@@ -71,6 +71,8 @@ class TimingModel {
   virtual double shortest_period() const = 0;  ///< Of the clocks, 0 without any.
   /// The pin that drives a net, if the net has times: no clock, no constant.
   virtual Id driver(Id net) const = 0;
+  /// Is the net part of a clock?
+  virtual bool on_clock(Id /*net*/) const { return false; }
   /// Input capacitance of a pin, or what it would be if its cell were `master`.
   virtual std::array<float, 2> pin_cap(Id pin, Id master = kInvalidId) const = 0;
   virtual Signal signal(Id pin) const = 0;

@@ -740,6 +740,15 @@ gain less than `gr.user.stall_min_gain`.
 The same holds for incremental routes and layer assignment. A design without
 layer ranges gets the same routes with each of the three.
 
+**Timing-aware routing** (`gr.user.timing`, off by default; short name
+`timing_routes`). With a timing engine on, the nets that fail their timing, worst
+slack first and at most `gr.debug.timing_share` (15%) of all nets, come first
+like a layer group with all layers: they see little of the congestion of other nets, so
+they keep to short ways, and they choose their layers before others do. The slack
+comes through `GlobalRouter::set_timing()`, from the routes there were before or else
+from estimated wires. Without an engine, or with no net that fails, the routes
+are the same as with the option off.
+
 **Shorter wires.** After that, one round (`gr.user.shorten_passes`) takes out each
 connection of the nets that are longer than the half-perimeter of their pins
 and joins the two parts again by the shortest way over free tracks, from any
@@ -977,6 +986,20 @@ have room there: `opt.user.layer_room`, 80% of the tracks. Otherwise it is left 
 The range is `Net::min_layer` and `max_layer`. The router puts such nets on
 layers first, moves others out of their way, and leaves the range only for the
 way to the pins or where it would be more than one track over.
+
+There are two congestion maps (`RouteUsage3D`), in tracks per layer and GCell.
+`demand` is the wire of all nets. `first` is only that of clocks and of nets that
+have layers; the room for one more is measured against it, because the router
+makes all other nets give way. Power and ground are off the capacity of
+both. So without clocks and layers only power and ground take room.
+`first` holds a net on its layers as soon as it has them, routed there or not.
+
+Layers can also come from the user (`Design::set_net_layers`, or in Python
+`design.set_net_layers(net, min_layer, max_layer)`). They count from the start,
+and no step changes them: `release_layers` takes back only what
+`assign_layers` gave (`Net::own_layers`, saved in .hdb), and the nets behind new
+buffers get the same layers with the same mark. Layers in an .hdb file
+without that mark count as the user's.
 
 ### Your own step
 

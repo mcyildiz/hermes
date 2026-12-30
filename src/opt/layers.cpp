@@ -1,6 +1,6 @@
 // assign_layers: a range of fast routing layers (Net::min_layer, max_layer)
 // for nets that need it, where the congestion map has room for them.
-// release_layers: back to any layer. And how fast each pair of layers is.
+// release_layers: those nets back to any layer; ranges from the user stay. And how fast each pair of layers is.
 
 #include <cmath>
 #include <format>
@@ -89,7 +89,7 @@ class AssignLayers : public OptOperation {
         const auto k = static_cast<std::size_t>(l);
         if (u.stack.layers[k].dir != dir) continue;
         cap += u.capacity[k][bin];
-        use += u.demand[k][bin] + (more_[k].empty() ? 0.0f : more_[k][bin]);
+        use += taken(u, k, bin) + (more_[k].empty() ? 0.0f : more_[k][bin]);
       }
       return use + 1.0 <= c.options.layer_room * cap;
     };
@@ -122,7 +122,7 @@ class AssignLayers : public OptOperation {
       for (int l = x.lo; l <= x.hi; ++l) {
         const auto k = static_cast<std::size_t>(l);
         if (u.stack.layers[k].dir != dir) continue;
-        const double room = u.capacity[k][bin] - u.demand[k][bin] - (more_[k].empty() ? 0.0f : more_[k][bin]);
+        const double room = u.capacity[k][bin] - taken(u, k, bin) - (more_[k].empty() ? 0.0f : more_[k][bin]);
         if (room > most) most = room, best = k;
       }
       if (more_[best].empty()) more_[best].assign(u.grid.size(), 0.0f);
@@ -131,10 +131,15 @@ class AssignLayers : public OptOperation {
     return true;
   }
 
-  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, x.lo, x.hi); }
+  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, x.lo, x.hi, true); }
   std::string note() const override { return no_room_ ? std::format("{} nets left for buffering, no room on the layers", no_room_) : std::string(); }
 
  private:
+  /// Tracks that clocks and nets with layers take. All others make way.
+  static double taken(const RouteUsage3D& u, std::size_t layer, std::size_t bin) {
+    return layer >= u.first.size() || u.first[layer].empty() ? 0.0 : u.first[layer][bin];
+  }
+
   std::shared_ptr<const RouteUsage3D> map_;
   std::vector<std::vector<float>> more_;
   std::size_t no_room_ = 0;
@@ -148,7 +153,7 @@ class ReleaseLayers : public OptOperation {
   std::vector<Id> targets(const OptContext& c) const override {
     std::vector<Id> out;
     for (std::size_t n = 0; n < c.design.num_nets(); ++n)
-      if (const Net& x = c.design.nets()[n]; !x.removed && x.has_layers() && c.model->driver(static_cast<Id>(n)) != kInvalidId) out.push_back(static_cast<Id>(n));
+      if (const Net& x = c.design.nets()[n]; !x.removed && x.has_layers() && !x.user_layers() && c.model->driver(static_cast<Id>(n)) != kInvalidId) out.push_back(static_cast<Id>(n));
     return out;
   }
 

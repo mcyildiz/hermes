@@ -49,6 +49,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
 | `optimize [steps=NAME,...] [place=never\|step\|batch] [route=never\|step\|batch]` | Timing optimization: gate sizing, buffering and layer assignment, each with a step that takes back what is not needed (see [Timing optimization](#timing-optimization)) |
+| `layer_adherence [nets=N] [net=NAME] [climb=UM]` | How well the global routes keep nets with a range of layers on them, and the delay that is lost where they do not (see Layers) |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
 | `flow` | `place` + `global_route` + `timing` + `qor` in one job |
 | `save <file.hdb\|.def\|.pl\|.aux>` | Save or write the design |
@@ -749,8 +750,9 @@ comes through `GlobalRouter::set_timing()`, from the routes there were before or
 from estimated wires. Without an engine, or with no net that fails, the routes
 are the same as with the option off.
 
-**Timing per connection** (`gr.user.pin_timing`, off by default; short name
-`timing_pins`). With a timing engine that has a `TimingModel`, every sink gets a
+**Timing per connection** (`gr.user.pin_timing`, on by default; short name
+`timing_pins`). It does nothing without a timing engine that has a `TimingModel`, such as
+`sta.user.engine = "graph"`. With one, every sink gets a
 criticality from 0 to 1: 0.8 (`gr.debug.timing_at_zero`) at slack 0, up to 1 for the
 worst one, and falling to 0 for a sink that can take a detour of
 `gr.debug.timing_reach` (20) GCells before it fails. How many ps a um costs comes
@@ -1048,9 +1050,32 @@ both. So without clocks and layers only power and ground take room.
 Layers can also come from the user (`Design::set_net_layers`, or in Python
 `design.set_net_layers(net, min_layer, max_layer)`). They count from the start,
 and no step changes them: `release_layers` takes back only what
-`assign_layers` gave (`Net::own_layers`, saved in .hdb), and the nets behind new
+`assign_layers` gave (`Net::layers_by`, saved in .hdb), and the nets behind new
 buffers get the same layers with the same mark. Layers in an .hdb file
 without that mark count as the user's.
+
+**Layer adherence.** `layer_adherence` shows how well the routes keep nets on their
+layers, per group of layers (the user's and those of hermes apart) and for the nets that
+lose the most delay; `net=NAME` shows every sink of a net:
+
+- *kept*: share of the net's wire that is on its layers.
+- *from driver*: share that the signal reaches before the first loss, and *1st loss*, how far
+  from the driver that is. A loss near the driver costs more, because all that is behind it
+  has to be charged through it.
+- per sink: the same for the way from the driver to that sink, its slack, and the *delay lost*:
+  the Elmore delay, with the driver, less that of the same route with the lost wire on the
+  layers. This is the best single number: it knows where the loss is. It needs an engine
+  with a `TimingModel`; without one the lengths are there, not the ps.
+- *access*: wire within two GCells of a pin along the route (`climb=`), and wire in a direction
+  that the range has no layer for. It cannot be avoided and is not a loss.
+
+In C++ it is `LayerAdherence::measure()` and `layer_adherence()` (`hermes/timing/layer_adherence.hpp`),
+in Python `hermes.layer_adherence(design, timing, router, net="", count=20)`.
+
+`release_layers` uses it after a route: a net that fails its timing, keeps less than
+`opt.user.keep_adherence` (90%) of its wire on the layers and would do as well
+without them loses them, so that `buffer` can work on it. `assign_layers` does not give it
+layers again until it was buffered. Nets with layers from the user are only reported.
 
 ### Your own step
 

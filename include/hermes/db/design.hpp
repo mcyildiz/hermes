@@ -55,6 +55,13 @@ struct Cell {
   bool movable() const { return !fixed && !removed; }
 };
 
+/// Who gave a net its range of layers.
+enum class LayersBy : std::uint8_t {
+  User,     ///< The user or the input: no step changes them. Also a net without layers.
+  Hermes,   ///< assign_layers. release_layers may take them back.
+  GivenUp,  ///< No layers any more: hermes gave some, but the routes did not keep to them.
+};
+
 struct Net {
   double weight = 1.0;      ///< Input weight (e.g. DEF NETS + WEIGHT). Engines
                             ///< keep their own working weights (PlacerState).
@@ -63,15 +70,13 @@ struct Net {
   /// the net's wires on, except for the way to its pins; -1 = no limit on that
   /// side. From the input or a layer assignment step.
   std::int8_t min_layer = -1, max_layer = -1;
-  /// These layers come from hermes (assign_layers), which may take them back.
-  /// False: from the user, and they stay.
-  bool own_layers = false;
+  LayersBy layers_by = LayersBy::User;
   /// Non-default routing rule (index into Design::route_rules()), or
   /// kInvalidId for the layers' default widths. Input data, like weight.
   Id rule = kInvalidId;
 
   bool has_layers() const { return min_layer >= 0 || max_layer >= 0; }
-  bool user_layers() const { return has_layers() && !own_layers; }
+  bool user_layers() const { return has_layers() && layers_by == LayersBy::User; }
 };
 static_assert(sizeof(Net) == 16);  // the layers sit in what was padding
 
@@ -307,8 +312,7 @@ class Design {
   /// Gives a net a non-default rule (kInvalidId = back to the default).
   void set_net_rule(Id net, Id rule);
   /// Layers the router has to use for the net (see Net::min_layer); -1 = no limit.
-  /// `own`: hermes chose them and may change them (see Net::own_layers).
-  void set_net_layers(Id net, int min_layer, int max_layer, bool own = false);
+  void set_net_layers(Id net, int min_layer, int max_layer, LayersBy by = LayersBy::User);
 
   /// Library cell (LEF MACRO) a cell instantiates, "" if none (e.g. Bookshelf
   /// nodes). Cold data in a side table; writers (DEF) and timing use it.
@@ -404,7 +408,7 @@ class Design {
     kPinOffset,                       // pin (a, b = old offset)
     kNetWeight,                       // net (a = bit pattern of old weight)
     kNetRule,                         // net (a = old rule)
-    kNetLayers,                       // net (a, b = old layers, aux = own_layers)
+    kNetLayers,                       // net (a, b = old layers, aux = layers_by)
     kMaster,                          // cell (a = old master)
     kPinShape,                        // pin (a = old shape)
     kAddCell, kAddNet, kAddPin,       // undo pops the object

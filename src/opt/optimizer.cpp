@@ -68,6 +68,7 @@ const OptionArea<OptOptions> kOptOptions("opt", "Timing optimization", 45, [](au
   o.user("max_growth", &T::max_growth, "Most that the std cells may grow together, as a share of their area", at_least(0));
   o.user("layer_group", &T::layer_group, "Lowest and highest layer for assign_layers; empty: the fastest pair of layers");
   o.user("layer_room", &T::layer_room, "assign_layers: fill these layers up to this share of their tracks", at_least(0));
+  o.user("keep_adherence", &T::keep_adherence, "release_layers: a net that fails and has a smaller share of its wire than this on the layers loses them if it would do as well without; 0: never", OptionRange{0, 1});
   o.debug("spend_slack", &T::spend_slack, "Share of the slack that one change of size_down, remove_buffers or release_layers may use", OptionRange{0, 1});
   o.debug("layer_groups", &T::layer_groups, "How many pairs of layers assign_layers may use, fastest first", at_least(1));
   o.debug("rounds", &T::rounds, "Most batches of one operation", at_least(1));
@@ -137,6 +138,7 @@ class Runner {
         continue;
       }
       if (ops[i]->needs_usage() && usage_at_ != c_.design.version()) usage();
+      adherence();
       operate(*ops[i], c_.options.steps[i], r);
       if (cancelled()) break;
       if (c_.options.place == "step") other("place", r);
@@ -241,6 +243,10 @@ class Runner {
     std::string text;
     for (const auto& b : c_.buffers) text += std::format("{}{}", text.empty() ? "" : ", ", names.name(b.cell.master));
     HLOG_INFO(log_opt, "std cells {:.1f} um^2, may grow by {:.1f}; buffers: {}", area_, c_.area_left, text.empty() ? "none" : text);
+  }
+
+  void adherence() {
+    c_.adherence = hooks_.adherence ? hooks_.adherence() : nullptr;
   }
 
   void usage() {

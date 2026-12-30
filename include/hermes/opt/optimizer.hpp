@@ -39,6 +39,7 @@
 #include "hermes/db/design.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/route/route_usage.hpp"
+#include "hermes/timing/layer_adherence.hpp"
 #include "hermes/timing/sta.hpp"
 #include "hermes/timing/timing_model.hpp"
 
@@ -68,6 +69,7 @@ struct OptOptions {
   std::vector<std::string> layer_group;  ///< Lowest and highest layer of the group for assign_layers; empty: the fastest pair.
   int layer_groups = 1;                  ///< How many groups assign_layers may use, fastest first.
   double layer_price = 0.02;             ///< Slack (ps) that 1 um of a net on such a group must bring.
+  double keep_adherence = 0.9;           ///< release_layers gives up failing nets that keep a smaller share of their wire on the layers.
   double layer_room = 0.8;               ///< assign_layers fills the group in a GCell up to this share.
 
   bool operator==(const OptOptions&) const = default;
@@ -86,6 +88,8 @@ struct OptHooks {
   std::function<void()> route;                       ///< Brings the routes up to date.
   std::function<StaEngine*()> timing;                ///< The engine, with the wires it should use now. Required.
   std::function<std::shared_ptr<const RouteUsage3D>()> usage;  ///< Demand and capacity per layer; null: not known.
+  /// How the routes keep to the layers of nets; null: not known.
+  std::function<std::shared_ptr<const LayerAdherence>()> adherence;
   /// Called after each operation, place or route step.
   std::function<void(const struct OptStepReport&)> on_step;
 };
@@ -107,6 +111,7 @@ struct OptChange {
   Id master = kInvalidId;    ///< Sizing.
   std::vector<NewBuffer> buffers;
   int lo = -1, hi = -1;      ///< Layers.
+  bool given_up = false;     ///< The routes do not keep to the layers: none again.
   std::vector<Id> nets;      ///< Nets whose timing it changes: no other change of the batch may.
 };
 
@@ -117,6 +122,7 @@ struct OptContext {
   const TimingModel* model = nullptr;   ///< Of the last timing update.
   const StaEngine* sta = nullptr;
   std::shared_ptr<const RouteUsage3D> usage;
+  std::shared_ptr<const LayerAdherence> adherence;  ///< Of nets whose routes fit them. Null: not known.
   double um = 0.001;                    ///< Per database unit.
   double area_left = 0.0;               ///< Growth that is still allowed, um^2.
   std::vector<LayerGroup> groups;       ///< Of the design, fastest first. assign_layers uses the first OptOptions::layer_groups.

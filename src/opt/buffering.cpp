@@ -204,6 +204,7 @@ class Buffering : public OptOperation {
   void apply(OptContext& c, const OptChange& x) override {
     Design& d = c.design;
     const Net old = d.nets()[idx(x.target)];
+    if (old.layers_by == LayersBy::GivenUp) d.set_net_layers(x.target, -1, -1);  // it is another net now
     std::vector<Id> nets;
     for (const NewBuffer& b : x.buffers) {
       const TimingModel::Buffer* cell = nullptr;
@@ -217,7 +218,7 @@ class Buffering : public OptOperation {
       const auto* m = d.library()->find(b.master);
       const Id i = d.add_library_cell(name, b.master, {b.at.x - m->width / 2, b.at.y - m->height / 2}, Orient::N);
       const Id n = d.add_net(out);
-      if (old.has_layers()) d.set_net_layers(n, old.min_layer, old.max_layer, old.own_layers);
+      if (old.has_layers()) d.set_net_layers(n, old.min_layer, old.max_layer, old.layers_by);
       nets.push_back(n);
       const std::vector<Id> pins(d.cell_pins(i).begin(), d.cell_pins(i).end());
       for (Id p : pins) {

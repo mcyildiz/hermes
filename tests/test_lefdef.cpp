@@ -804,13 +804,13 @@ void test_library_cells() {
     if (d.cell_master(c) == "NAND2" && d.cell_pins(c).size() == 3) CHECK(!d.can_swap_master(c, inv));
   // Saved and loaded again.
   d.set_net_layers(1, 0, 1);
-  d.set_net_layers(2, 1, 1, true);
+  d.set_net_layers(2, 1, 1, LayersBy::Hermes);
   CHECK(d.net(1).user_layers() && d.net(2).has_layers() && !d.net(2).user_layers());
   {
     Transaction t(d);
-    d.set_net_layers(1, 0, 1, true);  // only who gave them
-    d.set_net_layers(2, -1, -1);
-    CHECK(!d.net(1).user_layers() && !d.net(2).own_layers);
+    d.set_net_layers(1, 0, 1, LayersBy::Hermes);  // only who gave them
+    d.set_net_layers(2, -1, -1, LayersBy::GivenUp);
+    CHECK(!d.net(1).user_layers() && !d.net(2).has_layers() && d.net(2).layers_by == LayersBy::GivenUp);
     t.rollback();
   }
   CHECK(d.net(1).user_layers() && d.net(2).has_layers() && !d.net(2).user_layers());

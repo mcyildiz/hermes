@@ -680,6 +680,34 @@ CommandRegistry::CommandRegistry() {
          return ok("timing started in the background" + keep_options(c, st));
        }});
 
+  add({"layer_adherence", "[nets=N] [net=NAME] [climb=UM]",
+       "How well the global routes keep nets with a range of layers on them: per group of layers, and for the N nets (20) that lose the most delay "
+       "(without a timing engine: the most wire). kept = share of the wire on the layers; from driver = share that the signal reaches before the "
+       "first loss. net= shows every sink of one net. Wire closer than climb (two GCells) to a pin is not a loss",
+       false, [](CommandContext& c, const std::vector<std::string>& a) {
+         StepArgs st;
+         std::string why;
+         if (!parse_step(c, a, {}, {"sta"}, {"nets", "net", "climb"}, st, &why)) return fail(why);
+         LayerAdherenceStepOptions o;
+         try {
+           if (st.has("nets")) o.count = static_cast<std::size_t>(std::max(0, std::stoi(st.own["nets"])));
+           if (st.has("climb")) o.climb = std::stod(st.own["climb"]);
+         } catch (const std::exception&) {
+           return fail("nets= and climb= take a number");
+         }
+         if (st.has("net")) o.net = st.own["net"];
+         if (!c.session.start_task(
+                 "layer adherence",
+                 [cfg = st.cfg, o](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   set_timing(eng, cfg);
+                   ctl.begin_stage("layer adherence", 0.0, 1.0);
+                   out.summary = layer_adherence_design(d, eng, o, &ctl).text;
+                 },
+                 false, &why))
+           return fail(why);
+         return ok("layer adherence started in the background" + keep_options(c, st));
+       }});
+
   add({"optimize", "[steps=NAME[,NAME...]] [place=never|step|batch] [route=never|step|batch]",
        "Timing optimization of the placed design. The steps run in the order given, any number of times: size_up, size_down, buffer, "
        "remove_buffers, assign_layers (fast routing layers for a net), release_layers, and place (legal places for changed cells), route "

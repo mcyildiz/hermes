@@ -178,7 +178,7 @@ struct GlobalRouterOptions {
   /// that a longer wire costs there. A net with critical sinks connects them
   /// first, close to the driver, and cares the less about congestion the more
   /// critical a connection is.
-  bool pin_timing = false;
+  bool pin_timing = true;
   /// How much wire and overflow timing may cost, 0 to 1. A connection's cost per
   /// GCell is 1 + (1 - timing_balance * criticality) * congestion. 0: the
   /// routes without timing.

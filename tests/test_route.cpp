@@ -1531,7 +1531,9 @@ void test_pin_timing() {
   };
   int asked = 0;
   const auto timing = pin_slacks(d, late, &asked);
+  CHECK(o.pin_timing);  // The default.
   // Off, a balance of 0, no engine or nothing critical: the same routes.
+  o.pin_timing = false;
   {
     GlobalRouter r(o);
     r.set_pin_timing(timing);

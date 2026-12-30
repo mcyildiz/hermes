@@ -5,6 +5,7 @@
 #include <cmath>
 #include <format>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -109,9 +110,11 @@ struct GraphSta::State : DesignListener {
   Design* attached = nullptr;
   const Design* seen = nullptr;
   std::uint64_t signature = 0;
-  bool everything = true;            ///< All wires have to be looked at again.
+  bool everything = true;            ///< All slews and slacks have to be computed again.
+  bool all_wires = true;             ///< So do the delays of all wires.
   bool maybe_structure = true;
   std::vector<Id> dirty;             ///< Nets, may repeat.
+  std::vector<Id> wired;             ///< Per net: its driver when its wires were computed, or -1.
   std::vector<Id> swapped;           ///< Cells that got another master, may repeat.
 
   // --- Library cells, by master ---
@@ -171,16 +174,22 @@ struct GraphSta::State : DesignListener {
 
   void on_flush(const Design&, const ChangeSet& c) override {
     if (c.all) {
-      everything = maybe_structure = true;
+      everything = all_wires = maybe_structure = true;
+      dirty.clear();
       return;
     }
     if (c.structure) maybe_structure = true;
     swapped.insert(swapped.end(), c.masters.ids().begin(), c.masters.ids().end());
-    if (!everything) {
-      dirty.insert(dirty.end(), c.nets.ids().begin(), c.nets.ids().end());
-      if (dirty.size() > level.size()) everything = true;  // as good as all
+    if (all_wires) return;
+    dirty.insert(dirty.end(), c.nets.ids().begin(), c.nets.ids().end());
+    if (dirty.size() > level.size()) {
+      unique_dirty();
+      if (dirty.size() * 2 > level.size()) all_wires = true, dirty.clear();  // as good as all
     }
-    if (everything) dirty.clear();
+  }
+  void unique_dirty() {
+    std::sort(dirty.begin(), dirty.end());
+    dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
   }
 
   void prepare_library() {
@@ -331,12 +340,14 @@ struct GraphSta::State : DesignListener {
     relate();
 
     mark.assign(nn + own, 0);
+    wired.resize(nn + own);
+    std::fill(wired.begin() + static_cast<std::ptrdiff_t>(nn), wired.end(), kInvalidId);  // inner nets have other ids now
     for (Side* s : {&side[0], &side[1]}) {
       s->on = s == &side[0] || o.hold;
       if (!s->on) continue;
       const auto k = static_cast<std::size_t>(s->groups) * 2;
-      s->load.assign(nn + own, {});
-      s->elmore.assign(np * 2, 0.0f);
+      s->load.resize(nn + own);  // of nets that did not change they stay
+      s->elmore.resize(np * 2, 0.0f);
       s->slew.assign(np * 2, kNoSlew);
       const float none = s == &side[0] ? -kInf : kInf;
       s->arrival.assign(np * k, none);
@@ -1337,7 +1348,7 @@ struct GraphSta::State : DesignListener {
     thread_local NetScratch s;
     s.pins.clear();
     for (const auto& p : pins) s.pins.push_back({p.at, {p.cap[0], p.cap[1]}});
-    estimated_net(s, w, um, out.load, out.tau);
+    out.length = estimated_net(s, w, um, out.load, out.tau);
   }
   bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const {
     const Side& s = side[0];
@@ -1484,8 +1495,14 @@ struct GraphSta::State : DesignListener {
   // --- Updates -----------------------------------------------------------------------------
 
   template <class F>
+  static void run_blocks(std::span<const Id> nets, F&& f) {
+    // Waking a thread costs as much as a few dozen nets.
+    const par::ThreadLimit few(static_cast<int>(std::min<std::size_t>(nets.size() / 64 + 1, 1024)));
+    par::parallel_for(0, nets.size(), 32, f);
+  }
+  template <class F>
   static void run(std::span<const Id> nets, F&& f) {
-    par::parallel_for(0, nets.size(), 32, [&](std::size_t lo, std::size_t hi) {
+    run_blocks(nets, [&](std::size_t lo, std::size_t hi) {
       for (std::size_t i = lo; i < hi; ++i) f(i, nets[i]);
     });
   }
@@ -1508,50 +1525,57 @@ struct GraphSta::State : DesignListener {
     const std::vector<std::int32_t>& level;
     Queue(std::size_t levels, std::vector<std::uint8_t>& m, const std::vector<std::int32_t>& l) : at(levels), mark(m), level(l) {}
     void push(Id n) {
-      if (mark[idx(n)]) return;
-      mark[idx(n)] = 1;
-      at[idx(level[idx(n)])].push_back(n);
+      if (std::atomic_ref(mark[idx(n)]).exchange(1, std::memory_order_relaxed) == 0) at[idx(level[idx(n)])].push_back(n);
     }
     std::vector<Id> take(std::size_t l) {
       std::vector<Id> v = std::move(at[l]);
       for (Id n : v) mark[idx(n)] = 0;
       return v;
     }
+    /// each(net, found) for all of them in parallel; found(net) adds one. The
+    /// order in a level depends on the threads, but no result depends on that.
+    template <class F>
+    void grow(std::span<const Id> nets, F&& each) {
+      std::mutex one;
+      run_blocks(nets, [&](std::size_t lo, std::size_t hi) {
+        thread_local std::vector<Id> mine;
+        mine.clear();
+        for (std::size_t i = lo; i < hi; ++i)
+          each(nets[i], [&](Id n) {
+            auto m = std::atomic_ref(mark[idx(n)]);
+            if (m.load(std::memory_order_relaxed) == 0 && m.exchange(1, std::memory_order_relaxed) == 0) mine.push_back(n);
+          });
+        if (mine.empty()) return;
+        const std::lock_guard lock(one);
+        for (Id n : mine) at[idx(level[idx(n)])].push_back(n);
+      });
+    }
   };
 
   template <bool Early>
   std::size_t partial_side(const Design& d, std::span<const Id> nets) {
     std::vector<Id> done;
-    std::vector<std::uint8_t> changed;
     {
       Queue q(levels(), mark, level);
       for (Id n : nets) q.push(n);
       for (std::size_t l = 0; l < levels(); ++l) {
         const std::vector<Id> now = q.take(l);
-        if (now.empty()) continue;
-        changed.assign(now.size(), 0);
-        run(now, [&](std::size_t i, Id n) { changed[i] = forward<Early>(d, n); });
-        for (std::size_t i = 0; i < now.size(); ++i)
-          if (changed[i])
-            for_fanout(d, now[i], [&](Id m) {
-              if (level[idx(m)] > level[idx(now[i])]) q.push(m);
+        q.grow(now, [&](Id n, auto&& found) {
+          if (forward<Early>(d, n))
+            for_fanout(d, n, [&](Id m) {
+              if (level[idx(m)] > level[idx(n)]) found(m);
             });
+        });
         done.insert(done.end(), now.begin(), now.end());
       }
     }
     Queue q(levels(), mark, level);
-    for (Id n : done) {
-      q.push(n);
-      for_fanin(d, n, [&](Id m) { q.push(m); });  // delays of the driver's arcs
-    }
-    for (std::size_t l = levels(); l-- > 0;) {
-      const std::vector<Id> now = q.take(l);
-      if (now.empty()) continue;
-      changed.assign(now.size(), 0);
-      run(now, [&](std::size_t i, Id n) { changed[i] = backward<Early>(d, n); });
-      for (std::size_t i = 0; i < now.size(); ++i)
-        if (changed[i]) for_fanin(d, now[i], [&](Id m) { q.push(m); });
-    }
+    for (Id n : done) q.push(n);
+    q.grow(done, [&](Id n, auto&& found) { for_fanin(d, n, found); });  // delays of the driver's arcs
+    for (std::size_t l = levels(); l-- > 0;)
+      q.grow(q.take(l), [&](Id n, auto&& found) {
+        if (backward<Early>(d, n)) for_fanin(d, n, found);
+      });
     summarize(Early ? 1 : 0);
     return done.size();
   }
@@ -1584,7 +1608,7 @@ struct GraphSta::State : DesignListener {
 
   void update(const Design& d) {
     if (attached != &d) {  // nobody says what changed
-      everything = maybe_structure = true;
+      everything = all_wires = maybe_structure = true;
       dirty.clear();
       swapped.clear();
     }
@@ -1604,19 +1628,31 @@ struct GraphSta::State : DesignListener {
       }
       maybe_structure = false;
     }
+    // Wires: those of changed nets, and of nets that were not in the graph with this driver.
     std::vector<Id> nets;
-    if (!everything) {
-      std::sort(dirty.begin(), dirty.end());
-      dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+    if (all_wires) {
+      wired.assign(driver.size(), kInvalidId);
+    } else {
+      unique_dirty();
+      for (Id n : dirty) wired[idx(n)] = kInvalidId;
+    }
+    if (all_wires || stats.rebuilt) {
+      for (Id n : order)
+        if (wired[idx(n)] != driver[idx(n)]) nets.push_back(n);
+    } else {
       for (Id n : dirty)
         if (level[idx(n)] >= 0) nets.push_back(n);
-      everything = static_cast<double>(nets.size()) > o.incremental_share * static_cast<double>(order.size());
     }
     dirty.clear();
+    everything = everything || all_wires || static_cast<double>(nets.size()) > o.incremental_share * static_cast<double>(order.size());
     stats.full = everything;
     stats.levels = levels();
     stats.groups = static_cast<std::size_t>(side[0].groups + side[1].groups);
-    run(everything ? std::span<const Id>(order) : std::span<const Id>(nets), [&](std::size_t, Id n) { net_rc(d, n); });
+    run(nets, [&](std::size_t, Id n) {
+      net_rc(d, n);
+      wired[idx(n)] = driver[idx(n)];
+    });
+    all_wires = false;
     if (everything) {
       full_side<false>(d);
       if (side[1].on) full_side<true>(d);
@@ -1784,14 +1820,16 @@ std::vector<TimingPath> GraphSta::worst_paths(const Design& design, std::size_t 
 void GraphSta::set_wires(const WireSource* wires) {
   if (!wires && !st_->wires) return;
   st_->wires = wires;
-  st_->everything = true;
+  st_->everything = st_->all_wires = true;
+  st_->dirty.clear();
   if (wires && st_->seen) st_->name_layers(*st_->seen);
 }
 
 void GraphSta::attach(Design& design) {
   detach();
   st_->attached = &design;
-  st_->everything = st_->maybe_structure = true;
+  st_->everything = st_->all_wires = st_->maybe_structure = true;
+  st_->dirty.clear();
   design.subscribe(st_.get());
 }
 

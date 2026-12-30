@@ -19,6 +19,7 @@ struct Surroundings {
   std::vector<Net> pool;            ///< Its memory is used again.
   std::span<Net> nets;
   std::vector<Id> ids;
+  double target = 0.0;              ///< ps, see target_for().
 
   bool read(const OptContext& c, Id cell) {
     const Design& d = c.design;
@@ -42,6 +43,15 @@ struct Surroundings {
     nets = {pool.data(), used};
     std::stable_partition(nets.begin(), nets.end(), [](const Net& n) { return !n.out; });  // inputs first
     return std::any_of(nets.begin(), nets.end(), [](const Net& n) { return n.out; });
+  }
+
+  /// Worst slack of the pins whose slacks with() adds up, as they are.
+  double real(const OptContext& c, bool registers) const {
+    double w = std::numeric_limits<double>::infinity();
+    for (const Net& n : nets)
+      for (std::size_t i = 1; i < n.net.pins.size(); ++i)
+        if (!n.own[i] || registers) w = std::min(w, c.sta->pin_slack(n.net.pins[i]));
+    return w;
   }
 
   /// Slacks around the cell if it were `master`. False: it cannot drive its load.
@@ -69,10 +79,10 @@ struct Surroundings {
         m.at_sink(drv, &w.tau[(i - 1) * 2], at);
         const Id p = n.net.pins[i];
         if (!n.own[i]) {
-          out.add(m, p, at, c.options.target_slack);
+          out.add(m, p, at, target);
           continue;
         }
-        if (registers) out.add(m, p, at, c.options.target_slack, master);  // its own checks
+        if (registers) out.add(m, p, at, target, master);  // its own checks
         if (n.out) continue;
         kept[used] = at;
         changed.push_back({p, &kept[used++]});
@@ -125,7 +135,10 @@ class Sizing : public OptOperation {
       if (!c.usable(m) || (!up_ && grow >= 0) || !d.can_swap_master(cell, m)) continue;
       if (!ready) {
         if (!s.read(c, cell)) return false;
+        s.target = c.options.target_slack;
         s.with(c, cell, now, registers, was, true);
+        if (up_)
+          if (const double t = target_for(c, was.worst, s.real(c, registers)); t > s.target) s.target = t, s.with(c, cell, now, registers, was, true);
         if (up_ && was.negative >= 0) return false;
         ready = true;
       }
@@ -134,7 +147,7 @@ class Sizing : public OptOperation {
       double score;
       if (up_) {
         score = is.negative - was.negative - c.options.area_price * std::max(grow, 0.0);
-        if (is.worst < was.worst - 0.05f && is.worst < c.options.target_slack) continue;
+        if (is.worst < was.worst - 0.05f && is.worst < s.target) continue;
       } else {
         if (!affordable(c.options, was, is)) continue;
         score = -grow;

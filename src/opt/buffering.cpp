@@ -81,7 +81,7 @@ struct Tree {
 };
 
 /// The net with these buffers in it, by the tables. False: a buffer has too much load.
-bool with_buffers(const OptContext& c, const NetPins& net, const TimingModel::WireClass& cls, const std::vector<NewBuffer>& bufs, Slacks& out) {
+bool with_buffers(const OptContext& c, const NetPins& net, const TimingModel::WireClass& cls, const std::vector<NewBuffer>& bufs, double target, Slacks& out, double& length) {
   const TimingModel& m = *c.model;
   // Who drives each sink: index into bufs + 1.
   std::vector<int> by(net.pins.size(), 0);
@@ -99,6 +99,7 @@ bool with_buffers(const OptContext& c, const NetPins& net, const TimingModel::Wi
   TimingModel::Wires w;
   Signal drv, s;
   out = {};
+  length = 0.0;
   for (std::size_t k = 0; k <= bufs.size(); ++k) {
     const TimingModel::Buffer* cell = nullptr;
     at.clear();
@@ -121,11 +122,12 @@ bool with_buffers(const OptContext& c, const NetPins& net, const TimingModel::Wi
       }
     if (what.empty()) return false;
     m.wires(at, cls, w);
+    length += w.length;
     if (cell && std::max(w.load.total(0), w.load.total(1)) > m.max_load(cell->master)) return false;
     if (!(cell ? m.drive(*cell, in[k - 1], w.load, drv) : m.drive(net.pins[0], kInvalidId, {}, w.load, drv))) return false;
     for (std::size_t i = 0; i < what.size(); ++i) {
       m.at_sink(drv, &w.tau[i * 2], s);
-      if (what[i] >= 0) out.add(m, net.pins[static_cast<std::size_t>(what[i])], s, c.options.target_slack);
+      if (what[i] >= 0) out.add(m, net.pins[static_cast<std::size_t>(what[i])], s, target);
       else in[static_cast<std::size_t>(-1 - what[i])] = s;
     }
   }
@@ -157,7 +159,12 @@ class Buffering : public OptOperation {
     TimingModel::Wires w;
     Signal drv, s;
     Slacks was;
-    if (!as_it_is(c, net, cls, w, drv, was) || was.negative >= 0) return false;
+    if (!as_it_is(c, net, cls, w, drv, was)) return false;
+    double real = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 1; i < net.pins.size(); ++i) real = std::min(real, c.sta->pin_slack(net.pins[i]));
+    const double target = target_for(c, was.worst, real);
+    if (target > c.options.target_slack) was = sinks_of(m, net, w, drv, target);
+    if (was.negative >= 0) return false;
     std::vector<double> slack(net.pins.size(), 0.0);
     double length = 0.0;
     for (std::size_t i = 1; i < net.pins.size(); ++i) {
@@ -176,15 +183,18 @@ class Buffering : public OptOperation {
         area += c.area_of(b.master);
       }
       Slacks is;
-      if (!with_buffers(c, net, cls, bufs, is)) return;
-      if (is.worst < was.worst - 0.05f && is.worst < c.options.target_slack) return;
-      const double score = is.negative - was.negative - c.options.area_price * area - c.options.buffer_price * static_cast<double>(bufs.size());
+      double wire;
+      if (!with_buffers(c, net, cls, bufs, target, is, wire)) return;
+      wire -= w.length;
+      if (is.worst < was.worst - 0.05f && is.worst < target) return;
+      const double score = is.negative - was.negative - c.options.area_price * area - c.options.wire_price * wire - c.options.buffer_price * static_cast<double>(bufs.size());
       if (score <= best.score) return;
       best.score = score;
       best.area = area;
+      best.wire = wire;
       best.buffers = bufs;
     };
-    isolate(c, net, slack, bufs, consider);
+    isolate(c, net, slack, target, bufs, consider);
     if (net.sinks() <= static_cast<std::size_t>(std::max(1, c.options.max_fanout))) trees(c, net, cls, w, slack, drv, length, bufs, consider);
     if (best.score <= 0) return false;
     best.nets = {id};
@@ -222,14 +232,14 @@ class Buffering : public OptOperation {
  private:
   /// One buffer in front of the sinks with the most slack.
   template <class Fn>
-  static void isolate(const OptContext& c, const NetPins& net, const std::vector<double>& slack, std::vector<NewBuffer>& bufs, Fn&& consider) {
+  static void isolate(const OptContext& c, const NetPins& net, const std::vector<double>& slack, double target, std::vector<NewBuffer>& bufs, Fn&& consider) {
     const std::size_t n = net.sinks();
     if (n < 2) return;
     std::vector<std::size_t> order(n);
     for (std::size_t i = 0; i < n; ++i) order[i] = i + 1;
     std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return slack[a] != slack[b] ? slack[a] < slack[b] : a < b; });
     std::size_t fails = 0;
-    while (fails < n && slack[order[fails]] < c.options.target_slack) ++fails;
+    while (fails < n && slack[order[fails]] < target) ++fails;
     std::array<std::size_t, 5> cut{1, fails, n / 4, n / 2, 3 * n / 4};
     std::sort(cut.begin(), cut.end());
     for (std::size_t k = 0; k < cut.size(); ++k) {
@@ -428,6 +438,7 @@ class Unbuffering : public OptOperation {
     Signal drv, s;
     Slacks was;
     m.wires(a.at, cls, w);
+    double wire = -w.length;
     if (!m.drive(a.pins[0], kInvalidId, {}, w.load, drv)) return false;
     Signal at_in;
     for (std::size_t i = 1; i < a.pins.size(); ++i) {
@@ -436,6 +447,7 @@ class Unbuffering : public OptOperation {
       else was.add(m, a.pins[i], s, c.options.target_slack);
     }
     m.wires(b.at, wires_of(c, to), w);
+    wire -= w.length;
     const TimingModel::Changed changed{in, &at_in};
     if (!m.drive(b.pins[0], kInvalidId, {&changed, 1}, w.load, drv)) return false;
     const Slacks behind = sinks_of(m, b, w, drv, c.options.target_slack);
@@ -448,6 +460,7 @@ class Unbuffering : public OptOperation {
     all.pins.insert(all.pins.end(), b.pins.begin() + 1, b.pins.end());
     all.at.insert(all.at.end(), b.at.begin() + 1, b.at.end());
     m.wires(all.at, cls, w);
+    wire += w.length;
     if (const Id x = d.pin(all.pins[0]).cell; x != kInvalidId)
       if (const Id master = d.cell_master_ids()[idx(x)]; master != kInvalidId && std::max(w.load.total(0), w.load.total(1)) > m.max_load(master)) return false;
     if (!m.drive(all.pins[0], kInvalidId, {}, w.load, drv)) return false;
@@ -456,7 +469,9 @@ class Unbuffering : public OptOperation {
     const Cell& x = d.cells()[idx(cell)];
     const double area = static_cast<double>(x.width) * static_cast<double>(x.height) * c.um * c.um;
     best.area = -area;
-    best.score = area + is.negative - was.negative;
+    best.wire = wire;
+    // In um^2: the area saved less what the wire is worth.
+    best.score = area + is.negative - was.negative - (c.options.area_price > 0 ? c.options.wire_price / c.options.area_price * wire : 0.0);
     best.nets = {from, to};
     return best.score > 0;
   }

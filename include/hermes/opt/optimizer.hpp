@@ -49,7 +49,8 @@ struct OptOptions {
   /// Operations, "place" (legal places for changed cells), "route" (new routes
   /// for changed nets) and "timing" (a line in the log), in this order.
   std::vector<std::string> steps{"remove_buffers", "size_down", "assign_layers", "size_up", "buffer", "size_up", "remove_buffers",
-                                 "size_down",      "place",     "route",         "size_up", "buffer", "place",   "route"};
+                                 "size_down",      "place",     "route",         "size_up", "buffer", "place",   "route",
+                                 "size_up",        "buffer",    "place",         "route"};
   /// When to place and route besides that: "never", "step" (after each operation) or "batch" (after each batch of changes).
   std::string place = "never", route = "never";
   std::vector<std::string> dont_use;     ///< Library cells not to pick; '*' and '?' allowed.
@@ -57,6 +58,7 @@ struct OptOptions {
   double keep_slack = 10.0;              ///< ps. size_down, remove_buffers and release_layers leave this much.
   double spend_slack = 0.25;             ///< ... and take at most this share of the slack in one change.
   double area_price = 2.0;               ///< Slack (ps, summed over the nets around) that 1 um^2 must bring.
+  double wire_price = 0.05;              ///< The same for 1 um of wire. A change that saves wire gains as much.
   double buffer_price = 0.5;             ///< The same for a buffer, besides its area.
   double max_growth = 0.10;              ///< Most that all std cells together may grow, as a share of their area.
   int rounds = 20;                       ///< Most batches of one operation.
@@ -101,6 +103,7 @@ struct OptChange {
   Id target = kInvalidId;    ///< Cell or net.
   double score = 0.0;        ///< Larger is better, > 0.
   double area = 0.0;         ///< Growth, um^2.
+  double wire = 0.0;         ///< Growth of the estimated wires, um.
   Id master = kInvalidId;    ///< Sizing.
   std::vector<NewBuffer> buffers;
   int lo = -1, hi = -1;      ///< Layers.
@@ -171,6 +174,7 @@ struct OptStepReport {
   int batches = 0;
   TimingSummary before, after;
   double area = 0.0;           ///< Growth, um^2.
+  double wire = 0.0;           ///< Growth of the estimated wires by its changes, um.
   double seconds = 0.0;
   double evaluate_seconds = 0.0, timing_seconds = 0.0;
   std::string note;

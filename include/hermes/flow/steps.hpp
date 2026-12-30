@@ -65,6 +65,9 @@ struct FlowEngines {
   /// wires from the routes while they fit the design, else from the pins.
   /// Throws std::runtime_error if the engine cannot be made.
   StaEngine* sta(const Design& design);
+  /// How the routes keep to the layers of nets, for as long as this lives and
+  /// the engine does not change. `climb`: um, less than 0: two GCells.
+  std::shared_ptr<const LayerAdherence> adherence(const Design& design, double climb = -1.0);
   /// Lets the timing engine follow the changes of this design (tracking on),
   /// which must then outlive this. Else every update looks at all nets.
   void attach_timing(Design& design) { followed_ = &design; }
@@ -224,6 +227,20 @@ struct TimingStepResult {
 /// Static timing on the current placement, or on the routes if they fit it.
 /// Does nothing if timing is off.
 TimingStepResult time_design(const Design& design, FlowEngines& eng);
+
+/// Layer adherence of all nets with a range of layers, on routes that are up
+/// to date (it routes first if there are none), with timing if it is on.
+struct LayerAdherenceStepResult {
+  LayerAdherenceReport report;
+  std::string text;
+  double seconds = 0.0;
+};
+struct LayerAdherenceStepOptions {
+  std::size_t count = 20;   ///< Nets in the text.
+  std::string net;          ///< Only this net, with all its sinks.
+  double climb = -1.0;      ///< See FlowEngines::adherence().
+};
+LayerAdherenceStepResult layer_adherence_design(const Design& design, FlowEngines& eng, const LayerAdherenceStepOptions& opts = {}, RunControl* ctl = nullptr);
 
 /// QoR report. Uses the router's 3-D usage when it has routes, else the
 /// estimate on the router's GCell grid (the report says which).

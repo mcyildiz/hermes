@@ -1422,4 +1422,43 @@ PYBIND11_MODULE(_hermes, m) {
   bind_io(m);
 
   bind_log(m);
+
+  py::class_<NetAdherence::Path>(m, "PathAdherence", "One sink of a net with layers. Lengths in um, times in ps.")
+      .def_readonly("sink", &NetAdherence::Path::sink)
+      .def_readonly("length", &NetAdherence::Path::length)
+      .def_readonly("direct", &NetAdherence::Path::direct)
+      .def_readonly("kept", &NetAdherence::Path::kept)
+      .def_readonly("lost", &NetAdherence::Path::lost)
+      .def_readonly("first_loss", &NetAdherence::Path::first_loss)
+      .def_readonly("slack", &NetAdherence::Path::slack)
+      .def_readonly("delay_lost", &NetAdherence::Path::delay_lost)
+      .def_property_readonly("share", &NetAdherence::Path::share);
+  py::class_<NetAdherence>(m, "NetAdherence", "How the route of a net keeps to its layers (hermes/timing/layer_adherence.hpp).")
+      .def_readonly("net", &NetAdherence::net)
+      .def_readonly("min_layer", &NetAdherence::lo)
+      .def_readonly("max_layer", &NetAdherence::hi)
+      .def_readonly("user", &NetAdherence::user)
+      .def_readonly("timed", &NetAdherence::timed)
+      .def_readonly("length", &NetAdherence::length)
+      .def_readonly("kept", &NetAdherence::kept)
+      .def_readonly("lost", &NetAdherence::lost)
+      .def_readonly("first_loss", &NetAdherence::first_loss)
+      .def_readonly("slack", &NetAdherence::slack)
+      .def_readonly("paths", &NetAdherence::paths)
+      .def_property_readonly("access", &NetAdherence::access)
+      .def_property_readonly("share", &NetAdherence::share)
+      .def_property_readonly("driver_share", &NetAdherence::driver_share)
+      .def_property_readonly("delay_lost", &NetAdherence::delay_lost);
+  py::class_<LayerAdherenceStepResult>(m, "LayerAdherence")
+      .def_property_readonly("nets", [](const LayerAdherenceStepResult& r) { return r.report.nets; }, "Largest delay (else wire) lost first.")
+      .def("__str__", [](const LayerAdherenceStepResult& r) { return r.text; });
+  m.def("layer_adherence", [](const Design& d, const TimingOptions& t, const GlobalRouterOptions& o, const std::string& net, std::size_t count) {
+        FlowEngines eng(o);
+        eng.timing = t;
+        LayerAdherenceStepOptions s;
+        s.net = net;
+        s.count = count;
+        return layer_adherence_design(d, eng, s);
+      }, py::arg("design"), py::arg("timing") = TimingOptions{}, py::arg("router") = GlobalRouterOptions{}, py::arg("net") = "", py::arg("count") = 20, py::call_guard<py::gil_scoped_release>(),
+      "Routes the design and measures how nets with a range of layers keep to it; net: only this one.");
 }

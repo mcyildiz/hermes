@@ -1,6 +1,7 @@
 // assign_layers: a range of fast routing layers (Net::min_layer, max_layer)
 // for nets that need it, where the congestion map has room for them.
-// release_layers: those nets back to any layer; ranges from the user stay. And how fast each pair of layers is.
+// release_layers: those nets back to any layer, if they do not need them or
+// if their routes do not keep to them; ranges from the user stay. And how fast each pair of layers is.
 
 #include <cmath>
 #include <format>
@@ -25,7 +26,7 @@ class AssignLayers : public OptOperation {
     if (!c.usage || c.groups.empty()) return out;
     for (std::size_t n = 0; n < c.design.num_nets(); ++n) {
       const Net& x = c.design.nets()[n];
-      if (!x.removed && !x.has_layers() && c.model->driver(static_cast<Id>(n)) != kInvalidId && c.sta->net_slack(static_cast<Id>(n)) < c.options.target_slack &&
+      if (!x.removed && !x.has_layers() && x.layers_by != LayersBy::GivenUp && c.model->driver(static_cast<Id>(n)) != kInvalidId && c.sta->net_slack(static_cast<Id>(n)) < c.options.target_slack &&
           c.design.net_pins(static_cast<Id>(n)).size() <= 1000)
         out.push_back(static_cast<Id>(n));
     }
@@ -131,7 +132,7 @@ class AssignLayers : public OptOperation {
     return true;
   }
 
-  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, x.lo, x.hi, true); }
+  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, x.lo, x.hi, LayersBy::Hermes); }
   std::string note() const override { return no_room_ ? std::format("{} nets left for buffering, no room on the layers", no_room_) : std::string(); }
 
  private:
@@ -165,8 +166,10 @@ class ReleaseLayers : public OptOperation {
     Slacks was, is;
     // A net that no constraint is on, or that goes nowhere, needs no layers.
     if (net.sinks() > 0 && as_it_is(c, net, wires_of(c, id), w, drv, was) && was.worst < std::numeric_limits<float>::infinity() &&
-        (!as_it_is(c, net, c.model->wire_class(), w, drv, is) || !affordable(c.options, was, is)))
-      return false;
+        (!as_it_is(c, net, c.model->wire_class(), w, drv, is) || !affordable(c.options, was, is))) {
+      if (!lost(c, net, id, is)) return false;
+      best.given_up = true;
+    }
     // The tracks it gives back.
     best.score = 1.0;
     for (const auto& p : net.at) best.score = std::max(best.score, static_cast<double>(std::abs(p.at.x - net.at[0].at.x) + std::abs(p.at.y - net.at[0].at.y)) * c.um);
@@ -174,7 +177,19 @@ class ReleaseLayers : public OptOperation {
     return true;
   }
 
-  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, -1, -1); }
+  void apply(OptContext& c, const OptChange& x) override { c.design.set_net_layers(x.target, -1, -1, x.given_up ? LayersBy::GivenUp : LayersBy::User); }
+
+ private:
+  /// Fails, and the router did not keep the net on its layers: with the wire it
+  /// has it is no faster than any net (`free`) can be. Better a buffer.
+  static bool lost(const OptContext& c, const NetPins& net, Id id, const Slacks& free) {
+    if (!c.adherence || !(c.options.keep_adherence > 0)) return false;
+    thread_local NetAdherence a;
+    if (!c.adherence->measure(id, a) || a.share() >= c.options.keep_adherence) return false;
+    Slacks real;
+    for (std::size_t i = 1; i < net.pins.size(); ++i) real.add(static_cast<float>(c.sta->pin_slack(net.pins[i])), c.options.target_slack);
+    return real.negative < 0 && free.negative >= real.negative && free.worst >= real.worst;
+  }
 };
 
 }  // namespace

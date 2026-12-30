@@ -94,6 +94,38 @@ StaEngine* FlowEngines::sta(const Design& design) {
   return sta_.get();
 }
 
+std::shared_ptr<const LayerAdherence> FlowEngines::adherence(const Design& design, double climb) {
+  if (climb < 0) {
+    const BinGrid g = router.gcell_grid(design);
+    climb = 2.0 * static_cast<double>(std::max(g.bin_width(), g.bin_height())) / std::max(1.0, design.dbu_per_micron());
+  }
+  return std::make_shared<LayerAdherence>(design, *wires_, sta(design), climb);
+}
+
+LayerAdherenceStepResult layer_adherence_design(const Design& design, FlowEngines& eng, const LayerAdherenceStepOptions& opts, RunControl* ctl) {
+  const auto t0 = std::chrono::steady_clock::now();
+  LayerAdherenceStepResult r;
+  if (!eng.router.complete()) {
+    HLOG_INFO(log_step, "no routes yet: routing the design first");
+    global_route_design(design, eng, RouteMode::Full, ctl);
+  }
+  if (StaEngine* const sta = eng.sta(design)) sta->update(design);
+  const auto meter = eng.adherence(design, opts.climb);
+  if (opts.net.empty()) {
+    r.report = layer_adherence(design, *meter);
+    r.text = layer_adherence_text(design, r.report, opts.count);
+  } else {
+    const Id net = design.find_net(opts.net);
+    if (net == kInvalidId) throw std::invalid_argument("no net '" + opts.net + "'");
+    NetAdherence a;
+    if (meter->measure(net, a)) r.report.nets.push_back(a);
+    r.report.climb = meter->climb();
+    r.text = layer_adherence_text(design, a);
+  }
+  r.seconds = seconds_since(t0);
+  return r;
+}
+
 PlacementResult place_design(Design& design, FlowEngines& eng, const PlacerOptions& opts, RunControl* ctl) {
   eng.clear_routes();  // Placement moves (nearly) everything: the old routes say nothing.
   StaEngine* sta = eng.sta(design);
@@ -365,6 +397,7 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
     const TimingModel* const model = sta ? sta->model() : nullptr;
     return std::make_shared<RouteUsage3D>(eng.router.route_usage(design, [model](Id net) { return model && model->on_clock(net); }));
   };
+  h.adherence = [&]() -> std::shared_ptr<const LayerAdherence> { return eng.router.complete() ? eng.adherence(design) : nullptr; };
   return optimize(design, opts, h, ctl);
 }
 

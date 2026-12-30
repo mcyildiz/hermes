@@ -414,7 +414,7 @@ void test_counterparts() {
   b.run({"size_up", "buffer"});
   std::size_t given = 0;
   for (std::size_t n = 0; n < b.d.num_nets(); n += 5)
-    if (!b.d.nets()[n].removed) b.d.set_net_layers(static_cast<Id>(n), 4, 5, true), ++given;
+    if (!b.d.nets()[n].removed) b.d.set_net_layers(static_cast<Id>(n), 4, 5, LayersBy::Hermes), ++given;
   b.d.flush();
   const double area = cell_area(b.d);
   b.eng.timing = timing(100000);  // now a slow clock
@@ -609,6 +609,149 @@ void test_user_layers_stay() {
   CHECK(count(false) * 10 < b.d.num_nets());
 }
 
+/// Straight wires given by hand.
+class HandWires final : public WireSource {
+ public:
+  std::vector<WireSegment> w;
+  std::vector<ViaShape> v;
+  bool net_wires(const Design&, Id, std::vector<WireSegment>& wires, std::vector<ViaShape>& vias) const override {
+    wires = w, vias = v;
+    return !w.empty();
+  }
+  std::string_view layer_name(int l) const override {
+    static const std::array<std::string, 6> names{"M1", "M2", "M3", "M4", "M5", "M6"};
+    return l >= 0 && l < 6 ? std::string_view(names[static_cast<std::size_t>(l)]) : std::string_view();
+  }
+};
+
+/// Driver at x = 0, on M5 (horizontal) to 40 um, 30 um on M3, on M5 to a sink
+/// at 100 um; another sink on a branch at 20 um.
+void test_layer_adherence() {
+  Bench b(300);
+  Design& d = b.d;
+  const auto layers = d.routing_layers();
+  CHECK(layers.size() == 6 && layers[4].dir == LayerDir::Horizontal && layers[2].dir == LayerDir::Horizontal);
+  Id net = kInvalidId;
+  StaEngine* sta = b.eng.sta(d);
+  sta->update(d);
+  for (std::size_t n = 0; n < d.num_nets() && net == kInvalidId; ++n)
+    if (const Id p = sta->model()->driver(static_cast<Id>(n)); p != kInvalidId && d.pin(p).cell != kInvalidId && d.net_pins(static_cast<Id>(n)).size() == 3) net = static_cast<Id>(n);
+  CHECK(net != kInvalidId);
+  const Id from = sta->model()->driver(net);
+  std::vector<Id> sinks;
+  for (Id p : d.net_pins(net))
+    if (p != from) sinks.push_back(p);
+  std::sort(sinks.begin(), sinks.end());
+  const auto put = [&](Id pin, Dbu x) {
+    const Id c = d.pin(pin).cell;
+    const Point at = pin_location(d, pin);
+    d.move_cell(c, {d.cell(c).loc.x + x - at.x, d.cell(c).loc.y + 5000 - at.y});
+  };
+  // Both sinks on other cells than the driver, or there is nothing to test.
+  std::set<Id> cells{d.pin(from).cell, d.pin(sinks[0]).cell, d.pin(sinks[1]).cell};
+  CHECK(cells.size() == 3 && !cells.contains(kInvalidId));
+  if (g_failures) return;
+  const Dbu um = 1000;
+  put(from, 0), put(sinks[0], 100 * um), put(sinks[1], 20 * um);
+  HandWires w;
+  const auto wire = [&](Dbu x0, Dbu x1, int l) { w.w.push_back({{x0 * um, 5000}, {x1 * um, 5000}, l, 100}); };
+  const auto via = [&](Dbu x, int l0, int l1) { w.v.push_back({{x * um, 5000}, l0, l1}); };
+  wire(0, 40, 4), wire(40, 70, 2), wire(70, 100, 4);
+  via(20, 3, 4), via(40, 2, 4), via(70, 2, 4);
+  NetAdherence a;
+  CHECK(!LayerAdherence(d, w, nullptr, 0).measure(net, a));  // no layers
+  d.set_net_layers(net, 4, 5);
+  d.flush();
+  sta->update(d);
+  const auto near = [](double x, double y) { return std::abs(x - y) < 1e-6 * (1 + std::abs(y)); };
+  CHECK(LayerAdherence(d, w, nullptr, 2.0).measure(net, a));
+  CHECK(a.user && !a.timed && near(a.length, 100) && near(a.kept, 70) && near(a.lost, 30) && near(a.access(), 0));
+  CHECK(near(a.from_driver, 40) && near(a.first_loss, 40) && near(a.share(), 0.7) && near(a.driver_share(), 0.4));
+  CHECK(a.paths.size() == 2 && a.worst == 0);
+  CHECK(near(a.paths[0].length, 100) && near(a.paths[0].lost, 30) && near(a.paths[0].first_loss, 40) && near(a.paths[0].direct, 100));
+  CHECK(near(a.paths[1].length, 20) && a.paths[1].lost == 0 && a.paths[1].share() == 1.0 && a.paths[1].first_loss == NetAdherence::kNever);
+  // Close to a pin it is access: up to 45 um from the driver, 25 um from the sink at 20 and 45 from the one at 100.
+  CHECK(LayerAdherence(d, w, nullptr, 45.0).measure(net, a));
+  CHECK(near(a.lost, 0) && near(a.access(), 30));
+  CHECK(LayerAdherence(d, w, nullptr, 35.0).measure(net, a));  // reaches 55 and 65
+  CHECK(near(a.lost, 10) && near(a.first_loss, 55));
+  // The delay by hand: 30 um on the other layer, seen by the driver and by what is behind.
+  CHECK(LayerAdherence(d, w, sta, 2.0).measure(net, a));
+  const TimingModel& m = *sta->model();
+  const auto lost = m.wire_class(2, 2), kept = m.wire_class(4, 4);
+  const double drive = m.drive_resistance(d.cell_master_ids()[static_cast<std::size_t>(d.pin(from).cell)]);
+  const auto cap = m.pin_cap(sinks[0]);
+  const double behind = 30 * kept.cap + 0.5 * (cap[0] + cap[1]), more = 30 * (lost.cap - kept.cap);
+  // Vias carry the more load, too, those down to M3.
+  const double cut = m.wire_class(4, 4).pin_res - m.wire_class(2, 2).pin_res;
+  const double wires = drive * more + 40 * kept.res * more + 30 * lost.res * (behind + 15 * lost.cap) - 30 * kept.res * (behind + 15 * kept.cap) + cut * more;
+  std::fprintf(stderr, "  delay lost %.3f ps, by hand %.3f\n", a.paths[0].delay_lost, 0.69 * wires);
+  CHECK(a.timed && lost.res > kept.res && std::abs(a.paths[0].delay_lost - 0.69 * wires) < 1e-3 * wires);
+  CHECK(std::abs(a.paths[1].delay_lost - 0.69 * more * (drive + 20 * kept.res)) < 1e-3);
+  CHECK(layer_adherence_text(d, a).find("70.0% kept, 40.0% from the driver") != std::string::npos);
+  const LayerAdherenceReport r = layer_adherence(d, LayerAdherence(d, w, sta, 2.0));
+  CHECK(r.groups.size() == 1 && r.nets.size() == 1 && r.groups[0].user && r.groups[0].below_90 == 1 && r.groups[0].below_50 == 0);
+  // One horizontal layer: vertical wire has nowhere to go and is no loss.
+  w.w.push_back({{20 * um, 5000}, {20 * um, 5000 + 10 * um}, 3, 100});
+  d.set_net_layers(net, 4, 4);
+  CHECK(LayerAdherence(d, w, nullptr, 0.0).measure(net, a));
+  CHECK(near(a.length, 110) && near(a.lost, 30) && near(a.access(), 10));
+}
+
+/// Nets whose routes do not keep to their layers lose them if they fail, for good, unless they are the user's.
+void test_layers_given_up() {
+  Bench b(120);
+  std::vector<Id> nets;
+  global_route_design(b.d, b.eng);
+  for (std::size_t n = 0; n < b.d.num_nets(); ++n)
+    if (!b.d.nets()[n].removed && b.eng.router.net_edges(static_cast<Id>(n)).size() >= 4) nets.push_back(static_cast<Id>(n));
+  for (std::size_t i = 0; i < nets.size(); ++i) b.d.set_net_layers(nets[i], 4, 5, i % 4 ? LayersBy::Hermes : LayersBy::User);
+  b.d.flush();
+  global_route_design(b.d, b.eng);
+  // Wires two layers lower than the net has to be: none is kept.
+  class Low final : public WireSource {
+   public:
+    const FlowEngines& e;
+    explicit Low(const FlowEngines& x) : e(x) {}
+    bool net_wires(const Design& d, Id n, std::vector<WireSegment>& w, std::vector<ViaShape>& v) const override {
+      if (!e.router.route_is_current(d, n)) return false;
+      e.router.net_shapes(d, n, w, &v);
+      for (WireSegment& x : w) x.layer = x.layer >= 4 ? x.layer - 2 : x.layer;
+      for (ViaShape& x : v) x.to = std::max(x.from + 1, std::min(x.to, 3));
+      return !w.empty();
+    }
+    std::string_view layer_name(int l) const override { return HandWires().layer_name(l); }
+  } low(b.eng);
+  const auto run = [&](const char* step, double keep) {
+    OptOptions o;
+    o.steps = {step};
+    o.keep_adherence = keep;
+    OptHooks h;
+    h.timing = [&] {
+      StaEngine* s = b.eng.sta(b.d);
+      s->set_wires(&low);
+      return s;
+    };
+    h.adherence = [&] { return std::make_shared<LayerAdherence>(b.d, low, b.eng.sta(b.d), 0.0); };
+    h.usage = [&] { return std::make_shared<RouteUsage3D>(b.eng.router.route_usage(b.d)); };
+    return optimize(b.d, o, h).steps[0];
+  };
+  const auto given_up = [&] {
+    std::size_t k = 0;
+    for (const Net& x : b.d.nets()) k += x.layers_by == LayersBy::GivenUp;
+    return k;
+  };
+  run("release_layers", 0.0);
+  CHECK(given_up() == 0);
+  const OptStepReport r = run("release_layers", 0.9);
+  std::fprintf(stderr, "  %zu nets with layers, %zu given up\n", nets.size(), given_up());
+  CHECK(given_up() > 0 && r.after.tns >= r.before.tns - 1.0);
+  for (std::size_t i = 0; i < nets.size(); i += 4) CHECK(b.d.net(nets[i]).user_layers());
+  const std::size_t k = given_up();
+  run("assign_layers", 0.9);
+  CHECK(given_up() == k);  // they do not get layers again
+}
+
 class Mark final : public OptOperation {
  public:
   bool for_timing() const override { return false; }
@@ -679,6 +822,8 @@ int main(int argc, char** argv) {
       {"limits", test_limits},
       {"layers_need_room", test_layers_need_room},
       {"user_layers_stay", test_user_layers_stay},
+      {"layer_adherence", test_layer_adherence},
+      {"layers_given_up", test_layers_given_up},
       {"plug_in_and_errors", test_plug_in_and_errors},
       {"in_the_flow", test_in_the_flow},
   };

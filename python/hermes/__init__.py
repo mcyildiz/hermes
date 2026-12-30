@@ -52,6 +52,7 @@ from ._hermes import (  # noqa: F401
     OptOptions,
     OptResult,
     opt_operations,
+    layer_adherence,
     optimize_design,
     timing_engines,
     track,

@@ -178,3 +178,24 @@ def test_timing_engines(tmp_path):
     o.sdc = str(tmp_path / "none.sdc")
     with pytest.raises(RuntimeError, match="none.sdc"):
         hermes.time_design(d, o)
+
+
+def test_layer_adherence():
+    d = build_design()
+    layers = []
+    for i in range(4):
+        direction = hermes.LayerDir.Vertical if i % 2 else hermes.LayerDir.Horizontal
+        layers.append(hermes.RoutingLayer(f"M{i + 1}", direction, 20, 10, 10))
+    d.routing_layers = layers
+    assert "no net has a range" in str(hermes.layer_adherence(d))
+    n = d.find_net("n0")
+    d.set_net_layers(n, 2, 3)
+    assert (d.net(n).min_layer, d.net(n).max_layer, d.net(n).user_layers) == (2, 3, True)
+    r = hermes.layer_adherence(d)
+    assert [a.net for a in r.nets] == [n]
+    a = r.nets[0]
+    assert a.user and not a.timed and a.share > 0.5
+    assert abs(a.kept + a.lost + a.access - a.length) < 1e-6
+    assert len(a.paths) == 1 and a.paths[0].length > 0
+    d.set_net_layers(n)
+    assert not d.net(n).user_layers

@@ -56,6 +56,7 @@ add_library(hermes_core
   src/timing/sta.cpp
   src/timing/wire_delay_sta.cpp
   src/timing/graph_sta.cpp
+  src/timing/layer_adherence.cpp
   src/timing/net_delay.cpp
   src/timing/liberty.cpp
   src/timing/sdc.cpp

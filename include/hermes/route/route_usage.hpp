@@ -121,6 +121,9 @@ struct RouteUsage3D {
   /// [layer][gcell] in tracks (gcell = grid.index(ix, iy)).
   std::vector<std::vector<float>> demand;
   std::vector<std::vector<float>> capacity;
+  /// The part of the demand that makes way for a net that gets a range of
+  /// layers (GlobalRouterOptions::layer_group_priority). Empty: none does.
+  std::vector<std::vector<float>> yields;
   /// [cut][gcell]: vias between layer cut and cut + 1.
   std::vector<std::vector<std::uint32_t>> vias;
   std::vector<double> wirelength;         ///< [layer] DBU

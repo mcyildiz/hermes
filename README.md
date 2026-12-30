@@ -973,7 +973,8 @@ For each pair of neighboring layers the delay per micron of a line with the
 best buffers at the best distance is computed; the fastest pair is the group
 that nets get (`opt.user.layer_group` names another one, `opt.debug.layer_groups`
 allows more than one). A net gets it if at least 95% of the GCells on its way
-have room there: `opt.user.layer_room`, 80% of the tracks. Otherwise it is left for `buffer`.
+have room there: `opt.user.layer_room`, 80% of the tracks, where nets that make
+way in the router (`gr.user.layer_group_priority`) do not count. Otherwise it is left for `buffer`.
 The range is `Net::min_layer` and `max_layer`. The router puts such nets on
 layers first, moves others out of their way, and leaves the range only for the
 way to the pins or where it would be more than one track over.

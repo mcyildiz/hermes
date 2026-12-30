@@ -4648,6 +4648,8 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
   const int nx = g.nx(), ny = g.ny();
   const std::size_t ng = g.num_nodes();
   u.demand.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
+  const bool yields = opts_.layer_group_priority != LayerGroupPriority::Off && s.prio.mode == opts_.layer_group_priority;
+  if (yields) u.yields.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
   u.wirelength.assign(static_cast<std::size_t>(L), 0.0);
   // Layer use of each edge. Edges without a layer (layer assignment off)
   // count on their direction's lowest layer.
@@ -4674,6 +4676,7 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
     const bool in_h = std::find(g.h_layers().begin(), g.h_layers().end(), l) != g.h_layers().end();
     const bool in_v = std::find(g.v_layers().begin(), g.v_layers().end(), l) != g.v_layers().end();
     auto& dem = u.demand[li];
+    const auto claimed = [&](std::uint32_t e) { return s.prio.layer_use.empty() ? 0 : s.prio.layer_use[li][e]; };
     for (int y = 0; y < ny; ++y)
       for (int x = 0; x < nx; ++x) {
         double d = 0.0;
@@ -4686,6 +4689,11 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design) const {
           if (y + 1 < ny) d += use_l(l, g.v_edge(x, y));
         }
         d *= 0.5;
+        if (yields) {
+          double c = 0.0;
+          g.for_each_edge_at(l, g.node(x, y), [&](std::uint32_t e) { c += claimed(e); });
+          u.yields[li][static_cast<std::size_t>(g.node(x, y))] = static_cast<float>(d - 0.5 * c);
+        }
         if (!s.local_h.empty()) {
           const auto n = static_cast<std::size_t>(g.node(x, y));
           if (in_h && l == g.h_layers().front()) d += static_cast<double>(s.local_h[n]) / static_cast<double>(g.grid().bin_width());

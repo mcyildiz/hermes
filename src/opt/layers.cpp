@@ -89,7 +89,7 @@ class AssignLayers : public OptOperation {
         const auto k = static_cast<std::size_t>(l);
         if (u.stack.layers[k].dir != dir) continue;
         cap += u.capacity[k][bin];
-        use += u.demand[k][bin] + (more_[k].empty() ? 0.0f : more_[k][bin]);
+        use += taken(u, k, bin) + (more_[k].empty() ? 0.0f : more_[k][bin]);
       }
       return use + 1.0 <= c.options.layer_room * cap;
     };
@@ -122,7 +122,7 @@ class AssignLayers : public OptOperation {
       for (int l = x.lo; l <= x.hi; ++l) {
         const auto k = static_cast<std::size_t>(l);
         if (u.stack.layers[k].dir != dir) continue;
-        const double room = u.capacity[k][bin] - u.demand[k][bin] - (more_[k].empty() ? 0.0f : more_[k][bin]);
+        const double room = u.capacity[k][bin] - taken(u, k, bin) - (more_[k].empty() ? 0.0f : more_[k][bin]);
         if (room > most) most = room, best = k;
       }
       if (more_[best].empty()) more_[best].assign(u.grid.size(), 0.0f);
@@ -135,6 +135,11 @@ class AssignLayers : public OptOperation {
   std::string note() const override { return no_room_ ? std::format("{} nets left for buffering, no room on the layers", no_room_) : std::string(); }
 
  private:
+  /// Tracks that stay taken: nets that make way in the router do not count.
+  static double taken(const RouteUsage3D& u, std::size_t layer, std::size_t bin) {
+    return u.demand[layer][bin] - (u.yields.empty() ? 0.0f : u.yields[layer][bin]);
+  }
+
   std::shared_ptr<const RouteUsage3D> map_;
   std::vector<std::vector<float>> more_;
   std::size_t no_room_ = 0;

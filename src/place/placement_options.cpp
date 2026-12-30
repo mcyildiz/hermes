@@ -61,6 +61,7 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.user("legalize_cells", &PlacementOptions::legalize_cells, "legalize: move std cells to legal places").shorts({"cells"});
   o.user("detailed_placement", &P::detailed_placement, "Shorten wires after legalization by swapping, moving and reordering cells (place, flow and legalize)").shorts({"dp", "wirelength"});
   o.user("detailed_congestion", &P::detailed_congestion, "Detailed placement weighs shorter wires against routing congestion (one quick routing pass, no rip-up); false = wire length alone").shorts({"dp_congestion"});
+  o.user("detailed_timing", &P::detailed_timing, "Detailed placement also shortens the nets with little slack first, if a timing engine is on (sta.user.engine)").shorts({"dp_timing"});
   o.user("fix_dense_spots", &P::fix_dense_spots, "After legalization, take cells out of places that more nets must leave than there are tracks").shorts({"spots"});
   o.debug("log_interval", &P::log_interval, "Iterations between progress messages (log channel place.gp)", at_least(0));
   o.debug("bins_x", &P::bins_x, "Density bins across; 0 = automatic", at_least(0));
@@ -76,6 +77,8 @@ const OptionArea<PlacementOptions> kPlacementOptions("pl", "Placement", 10, [](a
   o.priv("detailed_min_gain", &P::detailed_min_gain, "Detailed placement ends after a round that shortens the wires by less than this share", at_least(0));
   o.priv("detailed_congestion_weight", &P::detailed_congestion_weight, "Extra cost of a wire in a GCell with no track left, as a share of its length", at_least(0));
   o.priv("detailed_congestion_start", &P::detailed_congestion_start, "Share of a GCell's tracks in use where that cost starts", OptionRange{0, 0.99});
+  o.priv("detailed_timing_weight", &P::detailed_timing_weight, "Extra cost of a wire on the worst path, as a share of its length", at_least(0));
+  o.priv("detailed_timing_exponent", &P::detailed_timing_exponent, "That cost goes with criticality ^ this", at_least(0));
   o.priv("initial_density_penalty", &P::initial_density_penalty, "First density penalty, relative to the wirelength gradient", above(0));
   o.priv("max_backtracks", &P::max_backtracks, "Step size tries per Nesterov step", at_least(0));
   o.priv("timing_exponent", &P::timing_exponent, "Net weight = 1 + timing_weight * criticality ^ this", at_least(0));

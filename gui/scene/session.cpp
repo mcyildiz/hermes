@@ -126,7 +126,8 @@ int Session::job_threads() const {
   return std::max(1, par::hardware_threads() - 1);
 }
 
-bool Session::check_free(std::string* why) const {
+bool Session::check_free(std::string* why) {
+  poll();  // A job that ended since the last poll: take its result before the next one starts.
   if (busy()) {
     if (why) *why = "a job is running (" + job_kind_ + "); wait for it or cancel it";
     return false;

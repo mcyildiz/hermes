@@ -1023,7 +1023,7 @@ PlacementResult MixedSizePlacer::run(Design& design, StaEngine* sta,
   if (opts_.legalize && opts_.detailed_placement) {
     report(0.97, "detailed placement");
     clock.stage("detailed placement");
-    detailed_place(design, router);
+    detailed_place(design, router, sta);
     design.flush();
   }
   const bool fix = opts_.legalize && opts_.fix_dense_spots;
@@ -1355,9 +1355,17 @@ DetailedPlacementOptions PlacerOptions::detailed() const {
   return o;
 }
 
-void MixedSizePlacer::detailed_place(Design& design, const GlobalRouter* router) {
+void MixedSizePlacer::detailed_place(Design& design, const GlobalRouter* router, StaEngine* sta) {
   DetailedPlacementOptions o = opts_.detailed();
   o.net_weight = state_.net_weight;
+  std::vector<double> plain;
+  if (sta && opts_.detailed_timing) {
+    // Prices from the slack as it is now, not the weights of the last iterations.
+    plain.reserve(design.num_nets());
+    for (const Net& n : design.nets()) plain.push_back(n.weight);
+    o.net_weight = plain;
+    o.timing = [&](Design& d) { return net_timing_price(d, *sta, opts_.timing_price()); };
+  }
   if (router && opts_.detailed_congestion)
     o.congestion = [&](const Design& d) { return router->pattern_demand(d, opts_.detailed_congestion_rows); };
   detailed_result_ = detailed_placement(design, o);

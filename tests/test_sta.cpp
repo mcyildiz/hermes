@@ -599,6 +599,19 @@ void test_engines() {
   CHECK(!none.timing.ran && none.final_wns_ps == 0 && none.placement.wns_ps == 0);
   const auto [wire, at3] = run("wire");
   CHECK(wire.timing.ran && !wire.timing.model.empty());
+  // Legalization asks the engine as well, unless it is told not to.
+  FlowEngines eng;
+  eng.timing.engine = "counting";
+  Design d = n.d;
+  d.set_row_height(1000);
+  CountingSta::updates = 0;
+  LegalizeStepOptions lo;
+  legalize_design(d, eng, lo);
+  CHECK(CountingSta::updates > 0);
+  CountingSta::updates = 0;
+  lo.detailed_timing = false;
+  legalize_design(d, eng, lo);
+  CHECK(CountingSta::updates == 0);
   // Without timing: exactly the placement of a flow that does not look at it.
   f.placer.timing_interval = 0;
   CHECK(run("wire").second == at2);

@@ -135,7 +135,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("routability_start_overflow", p.routability_start_overflow).kv("legalize", p.legalize);
   j.kv("detailed_passes", p.detailed_passes).kv("detailed_max_growth", p.detailed_max_growth).kv("detailed_min_gain", p.detailed_min_gain);
   j.kv("fix_dense_spots", p.fix_dense_spots).kv("dense_spot_rounds", p.dense_spot_rounds).kv("dense_spot_usable", p.dense_spot_usable);
-  j.kv("detailed_placement", p.detailed_placement).kv("detailed_congestion", p.detailed_congestion).kv("keep_placed", p.keep_placed);
+  j.kv("detailed_placement", p.detailed_placement).kv("detailed_congestion", p.detailed_congestion).kv("detailed_timing", p.detailed_timing).kv("keep_placed", p.keep_placed);
   j.kv("padding_sites", p.padding_sites).kv("hard_blockages", p.hard_blockages);
   j.kv("pin_density", p.pin_density).kv("pin_density_start_overflow", p.pin_density_start_overflow);
   j.kv("pin_density_interval", p.pin_density_interval).kv("pin_density_rounds", p.pin_density_rounds);
@@ -224,6 +224,8 @@ LegalizeStepOptions legalize_options(const Config& cfg) {
   o.hard_blockages = pl.hard_blockages;
   o.detailed_placement = pl.detailed_placement;
   o.detailed = pl.detailed();
+  o.detailed_timing = pl.detailed_timing;
+  o.timing_price = pl.timing_price();
   if (pl.detailed_congestion)
     o.detailed.congestion = [router = cfg.of<GlobalRouterOptions>(), rows = pl.detailed_congestion_rows](const Design& d) { return GlobalRouter(router).pattern_demand(d, rows); };
   return o;

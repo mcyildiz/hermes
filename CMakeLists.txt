@@ -71,6 +71,7 @@ add_library(hermes_core
   src/place/placer.cpp
   src/place/placement_options.cpp
   src/place/legalizer.cpp
+  src/place/timing_price.cpp
   src/place/detailed_placement.cpp
   src/place/incremental_placer.cpp
   src/route/global_router.cpp

@@ -188,6 +188,7 @@ include/hermes/
   timing/sdc.hpp            SDC reader
   place/congestion.hpp      CongestionMap, RUDY estimate, macro blockages
   place/placer.hpp          MixedSizePlacer (timing + routability feedback)
+  place/timing_price.hpp    Slack as the price of a net in detailed placement
   place/region_placer.hpp   place_region(): the same engine inside one region
   route/global_router.hpp   GlobalRouter (congestion oracle + router)
   route/detailed_router.hpp DetailedRouter
@@ -339,6 +340,15 @@ the same wire length; 0.5 s more on adaptec2 and 0.8 s on newblue2 (10 threads).
 `pl.debug.detailed_congestion_rows` is the GCell size of the quick pass,
 `pl.private.detailed_congestion_weight` the surcharge. Regions and incremental
 placement go by length alone.
+
+With a timing engine on (`sta.user.engine`), it looks at slack too: before each
+round the engine updates the slack, and wire of a net costs up to 9 times as
+much, by criticality squared (`net_timing_price()`). So critical nets get
+shorter at the cost of others; numbers are under [Timing](#timing). Without an
+engine, or once no endpoint fails, it makes no difference.
+`pl.user.detailed_timing = false` (`dp_timing=0`) turns it off,
+`pl.private.detailed_timing_weight` and `_exponent` set the price. Regions and
+incremental placement do not use it.
 
 Places that more nets must leave than there are tracks, mostly small pockets
 between macros, cannot be routed whatever the router does. `fix_dense_spots()`
@@ -887,7 +897,18 @@ routed; slack by `graph` on the global routes:
 | | `wire` | -174 ps | -84.7 ns | 800 | 737062 um | 0.02 s |
 | | `graph` | -37 ps | -2.8 ns | 208 | 739335 um | 2.5 s of 20.9 s |
 
-3 threads. `hermes_sta_bench` measures the engine alone.
+3 threads, detailed placement without slack in its cost. With it
+(`pl.user.detailed_timing`, on by default), `graph` in placement, average of 3 seeds:
+
+| | Detailed placement | Worst slack | TNS | Failing endpoints | Routed wirelength |
+|---|---|---|---|---|---|
+| ibex | without slack | -94.9 ps | -38.0 ns | 884 | 73735 um |
+| | with slack | -93.1 ps | -37.1 ns | 888 | 73936 um |
+| swerv_wrapper | without slack | -42.4 ps | -4.0 ns | 267 | 739333 um |
+| | with slack | -34.0 ps | -2.2 ns | 156 | 739429 um |
+
+It takes 0.2 to 0.3 s more on swerv_wrapper (114k cells, 10 threads).
+`hermes_sta_bench` measures the engine alone.
 
 ## Timing optimization
 

@@ -721,6 +721,25 @@ iteration in which it overflows. Routing stops at zero overflow, after
 `gr.user.max_iterations` (100), or when `gr.user.stall_iterations` iterations
 gain less than `gr.user.stall_min_gain`.
 
+**Layer groups.** Nets with a layer range (`Net::min_layer`, for example from
+`assign_layers`) come first on their layers (`gr.user.layer_group_priority`):
+
+- `together` (default): all nets are routed at once. A net of a group sees the
+  tracks of its own layers, taken only by nets with a claim to the same layers.
+  All other nets see the whole edge and have to leave when it overflows. A net
+  of a group also moves aside, on its own layers, where that makes it at most 5%
+  longer (`gr.private.layer_group_detour`). It gives way by any detour only
+  for timing: where a net that fails its timing stays on an overflowed edge for
+  `gr.debug.layer_group_patience` iterations, nets of groups with more than
+  `gr.debug.layer_group_spare_slack` ps of slack leave it. The slack comes from the
+  timing engine through `GlobalRouter::set_timing()`, and only when it is needed; without
+  an engine this does not happen.
+- `first`: the groups are routed in a pass of their own, and never move for others.
+- `off`: no priority; the groups only choose their layers first.
+
+The same holds for incremental routes and layer assignment. A design without
+layer ranges gets the same routes with each of the three.
+
 **Shorter wires.** After that, one round (`gr.user.shorten_passes`) takes out each
 connection of the nets that are longer than the half-perimeter of their pins
 and joins the two parts again by the shortest way over free tracks, from any

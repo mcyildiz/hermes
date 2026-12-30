@@ -42,6 +42,30 @@ class FlowEngines::RouteWires final : public WireSource {
   const GlobalRouter& router_;
 };
 
+namespace {
+/// While it lives, the router can ask the timing engine (if one is on) for
+/// the slack of nets. It does where layer groups and other nets compete for
+/// tracks; nothing is computed before.
+class RouterTiming {
+ public:
+  RouterTiming(const Design& design, FlowEngines& eng) : router_(eng.router) {
+    if (eng.timing.engine == "none" || eng.router.options().layer_group_priority != LayerGroupPriority::Together) return;
+    router_.set_timing([&design, &eng]() -> std::function<double(Id)> {
+      StaEngine* const sta = eng.sta(design);
+      if (!sta) return nullptr;
+      sta->update(design);
+      return [sta](Id net) { return sta->net_slack(net); };
+    });
+  }
+  ~RouterTiming() { router_.set_timing(nullptr); }
+  RouterTiming(const RouterTiming&) = delete;
+  RouterTiming& operator=(const RouterTiming&) = delete;
+
+ private:
+  GlobalRouter& router_;
+};
+}  // namespace
+
 FlowEngines::FlowEngines(GlobalRouterOptions router_opts) : router(router_opts), wires_(std::make_unique<RouteWires>(router)) {}
 FlowEngines::~FlowEngines() = default;
 
@@ -250,6 +274,7 @@ DenseSpotStepResult fix_dense_spots_design(Design& design, FlowEngines& eng, con
 RouteStepResult global_route_design(const Design& design, FlowEngines& eng, RouteMode mode, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
+  const RouterTiming timing(design, eng);
   const bool have = eng.router.complete();
   if (mode == RouteMode::Full || !have) {
     r.stats = eng.router.route(design, ctl);
@@ -273,6 +298,7 @@ RouteStepResult global_route_design(const Design& design, FlowEngines& eng, Rout
 RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng, RouteStage stage, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
+  const RouterTiming timing(design, eng);
   r.stage = stage;
   r.stats = eng.router.run_stage(design, stage, ctl);
   eng.routes_changed();
@@ -298,6 +324,7 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
     }
   }
   r.incremental = true;
+  const RouterTiming timing(design, eng);
   par::StageClock clock("region reroute");
   r.reroute = eng.router.reroute_region(design, area, true, ctl, true);
   eng.routes_changed();
@@ -323,6 +350,7 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
       global_route_design(design, eng, RouteMode::Full, ctl);
       return;
     }
+    const RouterTiming timing(design, eng);
     const RerouteResult r = eng.router.update(design, ctl);
     eng.routes_changed();
     if (!r.cancelled) eng.routed_version = design.version();

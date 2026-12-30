@@ -8,6 +8,9 @@
 //                              [--full-only] [--iters N] [--stall N]
 //                              [--first-layer L]   (higher = fewer tracks, a more congested case)
 //                              [--overlap W]   (choose L shapes together; W = weight of congestion, default 0; -1 = one by one)
+//                              [--layer-group PERCENT] (this share of the nets, evenly among those over 8 GCells
+//                                              long, has to stay on the two highest layers)
+//                              [--group-priority off|first|together]
 //                              [--steiner]     (the full route's steps on Steiner trees)
 //
 // <input> is anything hermes reads (Bookshelf dir/.aux, LEF/DEF dir, .hdb).
@@ -275,6 +278,31 @@ void sample_changes(Design& d, GlobalRouter& r, unsigned seed, int samples) {
     }
 }
 
+struct GridBox {
+  int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
+  void add(std::pair<int, int> p) {
+    x0 = std::min(x0, p.first), x1 = std::max(x1, p.first);
+    y0 = std::min(y0, p.second), y1 = std::max(y1, p.second);
+  }
+  int length() const { return x1 - x0 + y1 - y0; }
+};
+
+/// Whether nets with a layer range got their layers, and what it cost them and the others.
+void report_groups(const Design& d, const GlobalRouter& r) {
+  const auto s = r.range_stats(d);
+  if (s.nets == 0) return;
+  double edges[2] = {}, boxes[2] = {};
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    if (d.net(n).removed || r.net_edges(n).empty()) continue;
+    GridBox b;
+    for (Id p : d.net_pins(n)) b.add(r.graph()->grid().bin_of(pin_location(d, p)));
+    edges[d.nets()[static_cast<std::size_t>(n)].has_layers()] += static_cast<double>(r.net_edges(n).size());
+    boxes[d.nets()[static_cast<std::size_t>(n)].has_layers()] += b.length();
+  }
+  std::printf("  layer group: %zu of %zu nets with wire elsewhere, %.3f%% of their wire; length / half-perimeter: group %.4f, others %.4f\n", s.nets_outside, s.nets,
+              100.0 * static_cast<double>(s.edges_outside) / static_cast<double>(std::max<std::size_t>(1, s.edges)), edges[1] / boxes[1], edges[0] / boxes[0]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -283,7 +311,7 @@ int main(int argc, char** argv) {
                  "usage: %s <input> [--place] [--save out.hdb] [--gcell-rows R] [--threads 1,4,0] [--seed S]\n"
                  "       [--inc-penalty P] [--repair-iters N] [--skip-sweep] [--samples N]\n"
                  "       [--full-only] [--iters N] [--stall N] [--first-layer L]\n"
-                 "       [--overlap W] [--steiner]\n",
+                 "       [--overlap W] [--steiner] [--layer-group PERCENT] [--group-priority off|first|together]\n",
                  argv[0]);
     return 2;
   }
@@ -299,6 +327,8 @@ int main(int argc, char** argv) {
   int repair_iters = -1;
   double overlap = 0.0;
   bool steiner = false;
+  double layer_group = 0.0;
+  std::string group_priority = "together";
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--place")) place = true;
     else if (!std::strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
@@ -310,6 +340,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--skip-sweep")) skip_sweep = true;
     else if (!std::strcmp(argv[i], "--samples") && i + 1 < argc) samples = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--overlap") && i + 1 < argc) overlap = std::atof(argv[++i]);
+    else if (!std::strcmp(argv[i], "--layer-group") && i + 1 < argc) layer_group = std::atof(argv[++i]);
+    else if (!std::strcmp(argv[i], "--group-priority") && i + 1 < argc) group_priority = argv[++i];
     else if (!std::strcmp(argv[i], "--steiner")) steiner = true;
     else if (!std::strcmp(argv[i], "--full-only")) full_only = true;
     else if (!std::strcmp(argv[i], "--iters") && i + 1 < argc) iters = std::atoi(argv[++i]);
@@ -351,6 +383,26 @@ int main(int argc, char** argv) {
   if (stall >= 0) ro.stall_iterations = stall;
   if (first_layer >= 0) ro.bottom_routing_layer = std::to_string(first_layer + 1);
 
+  ro.layer_group_priority = group_priority == "off" ? LayerGroupPriority::Off : group_priority == "first" ? LayerGroupPriority::First : LayerGroupPriority::Together;
+  if (layer_group > 0) {
+    const GlobalRouter probe(ro);
+    const RouteGraph g = probe.empty_graph(d);
+    const int top = std::max(g.h_layers().back(), g.v_layers().back());
+    std::vector<Id> longer;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+      if (d.net(n).removed || d.net_pins(n).size() < 2) continue;
+      GridBox b;
+      for (Id p : d.net_pins(n)) b.add(g.grid().bin_of(pin_location(d, p)));
+      if (b.length() >= 8) longer.push_back(n);
+    }
+    const double want = std::min(static_cast<double>(longer.size()), layer_group / 100.0 * static_cast<double>(d.num_nets()));
+    std::shuffle(longer.begin(), longer.end(), std::mt19937(seed));
+    longer.resize(static_cast<std::size_t>(want));
+    for (Id n : longer) d.set_net_layers(n, top - 1, top);
+    d.flush();
+    std::printf("layer group: %zu nets on the two highest layers, priority %s\n", longer.size(), group_priority.c_str());
+  }
+
   // --- Full route: threads -------------------------------------------------------
   std::printf("full route, %.1f rows per GCell\n", gcell_rows);
   std::printf("%8s %8s %10s %10s %10s %8s %12s %10s %5s  %s\n", "threads", "grid", "total ms", "pattern", "rrr", "pins", "wirelength",
@@ -384,6 +436,7 @@ int main(int argc, char** argv) {
                 r.graph()->nx(), r.graph()->ny(), ms, sec("pattern route"), sec("rip-up and reroute"), sec("pin connections"), res.wirelength,
                 res.total_overflow, res.iterations, static_cast<unsigned long long>(res.vias), res.layer_overflow,
                 static_cast<unsigned long long>(route_hash(d, r)));
+    report_groups(d, r);
     if (t == threads.back()) best = std::move(r);
   }
   report_tracks(d, best);

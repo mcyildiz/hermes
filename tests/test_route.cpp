@@ -1289,6 +1289,107 @@ void test_net_layer_range() {
   r.detach();
 }
 
+/// Layer groups in a congested design: they get their layers, the other nets
+/// make way; and the same after an update, a release and a rollback.
+void test_layer_group_priority() {
+  Design base = make(8000);
+  GlobalRouterOptions o = opts();
+  std::vector<Id> nets;
+  int top = 0;
+  {
+    // Every net over some length: more than the two highest layers easily hold.
+    GlobalRouter r(o);
+    r.route(base);
+    top = r.graph()->num_layers() - 1;
+    for (Id n = 0; n < static_cast<Id>(base.num_nets()); ++n)
+      if (r.net_edges(n).size() >= 4) nets.push_back(n);
+    std::printf("  %zu nets in the group, %d layers\n", nets.size(), top + 1);
+  }
+  Design d = base;
+  for (Id n : nets) d.set_net_layers(n, top - 1, top);
+  double outside[3] = {}, overflow[3] = {};
+  const LayerGroupPriority modes[3] = {LayerGroupPriority::Off, LayerGroupPriority::First, LayerGroupPriority::Together};
+  for (int m = 0; m < 3; ++m) {
+    o.layer_group_priority = modes[m];
+    GlobalRouter r(o);
+    r.route(d);
+    const auto s = r.range_stats(d);
+    CHECK(s.nets == nets.size());
+    outside[m] = static_cast<double>(s.edges_outside) / static_cast<double>(s.edges);
+    overflow[m] = r.stats().total_overflow;
+    CHECK(all_connected(d, r));
+    CHECK(usage_consistent(d, r));
+    // Without layer ranges the option changes nothing.
+    GlobalRouter plain(o);
+    plain.route(base);
+    static std::vector<std::vector<std::uint32_t>> none;
+    std::vector<std::vector<std::uint32_t>> now;
+    for (Id n = 0; n < static_cast<Id>(base.num_nets()); ++n) now.emplace_back(plain.net_edges(n).begin(), plain.net_edges(n).end());
+    if (m == 0) none = now;
+    CHECK(now == none);
+  }
+  std::printf("  layer group: %.2f / %.2f / %.2f %% of its wire elsewhere, overflow %.0f / %.0f / %.0f (off / first / together)\n", 100 * outside[0], 100 * outside[1],
+              100 * outside[2], overflow[0], overflow[1], overflow[2]);
+  CHECK(outside[0] > 0.005);
+  CHECK(outside[1] <= 0.2 * outside[0]);
+  CHECK(outside[2] <= 0.2 * outside[0]);
+  CHECK(overflow[2] <= overflow[1] + 1.0);
+
+  double updated = 0.0;  // off
+  for (const LayerGroupPriority mode : modes) {
+    o.layer_group_priority = mode;
+    Design e = base;
+    e.set_tracking(true);
+    GlobalRouter r(o);
+    r.attach(e);
+    e.flush();
+    r.route(e);
+    const auto before = routes(e, r);
+    r.begin_trial();
+    for (Id n : nets) e.set_net_layers(n, top - 1, top);
+    e.flush();
+    CHECK(r.update(e).nets_rerouted == nets.size());
+    const auto s = r.range_stats(e);
+    std::printf("  after an update: %zu of %zu edges elsewhere, overflow %.0f\n", s.edges_outside, s.edges, r.stats().total_overflow);
+    const double share = static_cast<double>(s.edges_outside) / static_cast<double>(s.edges);
+    if (mode == LayerGroupPriority::Off) updated = share;
+    else CHECK(share <= 0.5 * updated);
+    CHECK(all_connected(e, r));
+    CHECK(usage_consistent(e, r));
+    r.rollback_trial();
+    CHECK(routes(e, r) == before);
+    CHECK(usage_consistent(e, r));
+    for (Id n : nets) e.set_net_layers(n, -1, -1);
+    e.flush();
+    r.update(e);
+    CHECK(r.range_stats(e).nets == 0);
+    CHECK(usage_consistent(e, r));
+    r.detach();
+  }
+
+  // Timing is asked for only where overflow stays, and nets with slack to
+  // spare then make way for nets that fail.
+  o.layer_group_priority = LayerGroupPriority::Together;
+  o.layer_group_patience = 1;
+  const auto with = [&](double group_slack) {
+    GlobalRouter r(o);
+    int asked = 0;
+    r.set_timing([&]() -> std::function<double(Id)> {
+      ++asked;
+      return [&, group_slack](Id n) { return d.nets()[static_cast<std::size_t>(n)].has_layers() ? group_slack : -10.0; };
+    });
+    r.route(d);
+    CHECK(asked <= 2);
+    CHECK(usage_consistent(d, r));
+    return routes(d, r);
+  };
+  const auto tight = with(0.0), spare = with(1000.0);
+  o.layer_group_patience = 0;
+  const auto never = with(1000.0);
+  CHECK(tight == never);
+  if (overflow[2] > 50) CHECK(spare != never);
+}
+
 void test_trial_rollback_restores_routes() {
   Design d = make(8000);
   d.set_tracking(true);
@@ -2623,6 +2724,7 @@ int main(int argc, char** argv) {
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},
       {"update_follows_design_changes", test_update_follows_design_changes},
       {"net_layer_range", test_net_layer_range},
+      {"layer_group_priority", test_layer_group_priority},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"steiner_trees", test_steiner_trees},
       {"steiner_points_avoid_bad_gcells", test_steiner_points_avoid_bad_gcells},

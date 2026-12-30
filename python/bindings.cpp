@@ -268,6 +268,8 @@ void bind_timing(py::module_& m) {
       .def_readwrite("liberty", &TimingOptions::liberty, "Liberty files (assign a list; wildcards allowed).")
       .def_readwrite("sdc", &TimingOptions::sdc)
       .def_readwrite("wire_rc", &TimingOptions::wire_rc, "File with set_layer_rc and set_wire_rc lines.")
+      .def_readwrite("extraction_rules", &TimingOptions::extraction_rules, "OpenRCX rules file: capacitance by the distance to other wires.")
+      .def_readwrite("coupling", &TimingOptions::coupling, "With extraction_rules: routed wires get the capacitance that fits how full the tracks around them are.")
       .def_readwrite("wire_res_kohm_per_um", &TimingOptions::wire_res_kohm_per_um)
       .def_readwrite("wire_cap_ff_per_um", &TimingOptions::wire_cap_ff_per_um)
       .def_readwrite("routed_wires", &TimingOptions::routed_wires)

@@ -32,6 +32,16 @@ struct ViaShape {
   int from = 0, to = 0;  ///< Layers (from < to): one via per cut in between.
 };
 
+/// How full the tracks of each layer are.
+struct TrackFill {
+  BinGrid grid;
+  /// [layer of the wires][GCell] in 1/255 of the tracks: wires together with
+  /// power/ground metal and what else blocks tracks, and the wires alone.
+  /// Empty: no wires of the router there.
+  std::vector<std::vector<std::uint8_t>> share, wires;
+  std::vector<double> tracks;  ///< [layer] of one GCell.
+};
+
 class RouteShapes {
  public:
   /// A straight wire, in DBU from the lower left corner of grid().region().

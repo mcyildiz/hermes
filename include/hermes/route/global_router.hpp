@@ -477,6 +477,9 @@ class GlobalRouter {
   /// router's grid.
   /// `clock`: nets that count in RouteUsage3D::first besides those with layers.
   RouteUsage3D route_usage(const Design& design, const std::function<bool(Id)>& clock = nullptr) const;
+  /// How full the tracks of each layer are with wires, vias and what blocks
+  /// them, for the timing engine. Null before a route.
+  std::shared_ptr<const TrackFill> track_fill() const;
 
  public:
   struct State;  ///< Implementation (src/route/global_router.cpp).

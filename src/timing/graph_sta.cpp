@@ -7,10 +7,12 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
 #include "hermes/db/geometry.hpp"
+#include "hermes/io/common.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/timing/timing_model.hpp"
@@ -102,6 +104,7 @@ struct GraphSta::State : DesignListener {
   bool sdc_is_text = false;
   Sdc sdc;
   WireRc rc;
+  WireRc file_rc;                    ///< As the files have it; rc follows cap_map.
   double um = 0.001;
   const WireSource* wires = nullptr;
   std::vector<int> wire_layer;
@@ -111,6 +114,9 @@ struct GraphSta::State : DesignListener {
   const Design* seen = nullptr;
   std::uint64_t signature = 0;
   bool everything = true;            ///< All slews and slacks have to be computed again.
+  WireCapTables cap_tables;          ///< Of o.extraction_rules, once they are needed.
+  std::optional<WireCapMap> cap_map; ///< Around the wires of `wires`.
+  bool fresh_map = false;
   bool all_wires = true;             ///< So do the delays of all wires.
   bool maybe_structure = true;
   std::vector<Id> dirty;             ///< Nets, may repeat.
@@ -256,7 +262,7 @@ struct GraphSta::State : DesignListener {
   void rebuild(const Design& d) {
     const std::size_t np = d.num_pins(), nc = d.num_cells(), nn = d.num_nets();
     um = d.dbu_per_micron() > 0 ? 1.0 / d.dbu_per_micron() : 0.001;
-    rc = read_wire_rc(o, d, *lib);
+    file_rc = read_wire_rc(o, d, *lib);
     sdc = sdc_is_text ? read_sdc_text(sdc_text, "sdc", d, *lib) : read_sdc(o.sdc, d, *lib);
 
     // Library cells, and which pin is which.
@@ -356,6 +362,7 @@ struct GraphSta::State : DesignListener {
       s->slack.assign(endpoints.size(), kInf);
     }
     if (wires) name_layers(d);
+    use_means();
   }
 
   /// Some cells (adders) have arcs from one output to another. Where the first
@@ -953,6 +960,29 @@ struct GraphSta::State : DesignListener {
     }
   }
 
+  /// What is around the wires, from their source. Between two set_wires() it
+  /// stays the same, so an update of some nets gives what one of all would.
+  void look_around(const Design& d) {
+    fresh_map = true;
+    cap_map.reset();
+    rc = file_rc;
+    if (!wires || !o.routed_wires || !o.coupling || o.extraction_rules.empty()) return;
+    const auto fill = wires->track_fill();
+    if (!fill) return;
+    if (cap_tables.empty()) cap_tables = WireCapTables(io::InputFile(o.extraction_rules).text(), o.extraction_rules, d);
+    cap_map.emplace(cap_tables, *fill, wire_layer);
+    use_means();
+  }
+  const WireCapMap* near() const { return cap_map ? &*cap_map : nullptr; }
+  /// Wires that are not routed yet: as those that are.
+  void use_means() {
+    rc = file_rc;
+    if (!cap_map) return;
+    for (std::size_t l = 0; l < wire_layer.size(); ++l)
+      if (const double c = cap_map->mean(static_cast<int>(l)); c > 0 && wire_layer[l] >= 0) rc.layer_cap[static_cast<std::size_t>(wire_layer[l])] = c;
+    if (cap_map->mean() > 0 && o.wire_cap_ff_per_um <= 0) rc.cap = cap_map->mean();
+  }
+
   void net_rc(const Design& d, Id net) {
     thread_local NetScratch s;
     thread_local std::vector<float> tau;
@@ -987,7 +1017,7 @@ struct GraphSta::State : DesignListener {
         }
       }
       DriverLoad& l = side.load[idx(net)];
-      if (!routed || !routed_net(s, rc, wire_layer, um, l, tau)) estimated_net(s, est, um, l, tau);
+      if (!routed || !routed_net(s, rc, wire_layer, near(), um, l, tau)) estimated_net(s, est, near(), um, l, tau);
       i = 0;
       for (Id p : pins) {
         if (p == drv) continue;
@@ -1348,7 +1378,7 @@ struct GraphSta::State : DesignListener {
     thread_local NetScratch s;
     s.pins.clear();
     for (const auto& p : pins) s.pins.push_back({p.at, {p.cap[0], p.cap[1]}});
-    out.length = estimated_net(s, w, um, out.load, out.tau);
+    out.length = estimated_net(s, w, near(), um, out.load, out.tau);
   }
   bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const {
     const Side& s = side[0];
@@ -1628,6 +1658,7 @@ struct GraphSta::State : DesignListener {
       }
       maybe_structure = false;
     }
+    if (!fresh_map) look_around(d);
     // Wires: those of changed nets, and of nets that were not in the graph with this driver.
     std::vector<Id> nets;
     if (all_wires) {
@@ -1820,6 +1851,7 @@ std::vector<TimingPath> GraphSta::worst_paths(const Design& design, std::size_t 
 void GraphSta::set_wires(const WireSource* wires) {
   if (!wires && !st_->wires) return;
   st_->wires = wires;
+  st_->fresh_map = false;
   st_->everything = st_->all_wires = true;
   st_->dirty.clear();
   if (wires && st_->seen) st_->name_layers(*st_->seen);
@@ -1842,15 +1874,15 @@ std::string GraphSta::description() const {
   std::string clocks;
   for (const SdcClock& c : st_->sdc.clocks)
     if (!c.sources.empty()) clocks += std::format("{}{} {:g} ps", clocks.empty() ? "" : ", ", c.name, c.period);
-  return std::format("clock {}; Liberty cells, {} wires, ideal clocks", clocks.empty() ? "none" : clocks,
-                     st_->wires && st_->o.routed_wires ? "routed" : "estimated");
+  return std::format("clock {}; Liberty cells, {} wires{}, ideal clocks", clocks.empty() ? "none" : clocks,
+                     st_->wires && st_->o.routed_wires ? "routed" : "estimated", st_->cap_map ? " with coupling by congestion" : "");
 }
 
 std::size_t GraphSta::memory_bytes() const {
   const State& s = *st_;
   return bytes(s.cell_lib) + bytes(s.pin_base) + bytes(s.arc_base) + bytes(s.pin_of) + bytes(s.lib_pin) + bytes(s.role) + bytes(s.driver) +
          bytes(s.level) + bytes(s.order) + bytes(s.net_tags) + bytes(s.fixed_net) + bytes(s.cell_off) + bytes(s.endpoints) + bytes(s.mark) +
-         s.side[0].memory() + s.side[1].memory() + s.lib->memory_bytes();
+         s.side[0].memory() + s.side[1].memory() + s.lib->memory_bytes() + (s.cap_map ? s.cap_map->memory_bytes() : 0);
 }
 
 double GraphSta::pin_slew(Id pin, bool rise) const {

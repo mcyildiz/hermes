@@ -90,6 +90,8 @@ const OptionArea<TimingOptions> kTimingOptions("sta", "Timing", 40, [](auto& o) 
   o.user("liberty", &T::liberty, "graph: Liberty files (.lib, .lib.gz; * and ? allowed)");
   o.user("sdc", &T::sdc, "graph: SDC file with the clocks and constraints");
   o.user("wire_rc", &T::wire_rc, "graph: file with set_layer_rc and set_wire_rc lines; without it the RC of the LEF counts");
+  o.user("extraction_rules", &T::extraction_rules, "graph: file with capacitance by the distance between wires (OpenRCX rules); without it a layer has one capacitance per um");
+  o.user("coupling", &T::coupling, "graph: with extraction_rules, the capacitance of routed wires follows how full the tracks around them are; off: as without the file").shorts({"coupling"});
   o.user("wire_res_kohm_per_um", &T::wire_res_kohm_per_um, "graph: wire resistance before routing, instead of the files; 0 = from the files", at_least(0));
   o.user("wire_cap_ff_per_um", &T::wire_cap_ff_per_um, "graph: wire capacitance before routing, instead of the files; 0 = from the files", at_least(0));
   o.user("routed_wires", &T::routed_wires, "graph: use the global routes once there are any, not estimated wires");

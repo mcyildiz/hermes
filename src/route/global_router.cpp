@@ -5073,28 +5073,19 @@ std::vector<std::vector<float>> first_usage(const Design& d, const GlobalRouter:
 
 }  // namespace
 
-RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function<bool(Id)>& clock) const {
-  const State& s = *st_;
-  if (!s.routed) {
-    const BinGrid g = gcell_grid(design);
-    return build_route_usage(design, usage_options(opts_, g));
-  }
+namespace {
+bool has_unassigned(const GlobalRouter::State& s) {
+  return std::any_of(s.layers.begin(), s.layers.end(), [](const auto& v) { return std::find(v.begin(), v.end(), kNoLayer) != v.end(); });
+}
+
+/// Tracks that the routes take on each layer and GCell, from the state of the
+/// router alone. Layers without wires are left empty.
+std::vector<std::vector<float>> gcell_demand(const GlobalRouter::State& s) {
   const RouteGraph& g = s.g;
-  RouteUsage3D u;
-  u.grid = g.grid();
-  u.stack = g.stack();
-  u.capacity = g.gcell_capacity();
-  const int L = g.num_layers();
-  const int nx = g.nx(), ny = g.ny();
-  const std::size_t ng = g.num_nodes();
-  u.demand.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
-  u.first = first_usage(design, s, clock);
-  u.wirelength.assign(static_cast<std::size_t>(L), 0.0);
+  const int L = g.num_layers(), nx = g.nx(), ny = g.ny();
   // Layer use of each edge. Edges without a layer (layer assignment off)
   // count on their direction's lowest layer.
-  const bool any_unassigned = std::any_of(s.layers.begin(), s.layers.end(), [](const auto& v) {
-    return std::find(v.begin(), v.end(), kNoLayer) != v.end();
-  });
+  const bool any_unassigned = has_unassigned(s);
   std::vector<std::vector<std::int32_t>> extra;
   if (any_unassigned) {
     extra.assign(static_cast<std::size_t>(L), std::vector<std::int32_t>(g.num_edges(), 0));
@@ -5108,13 +5099,15 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function
   auto use_l = [&](int l, std::uint32_t e) -> double {
     return any_unassigned ? extra[static_cast<std::size_t>(l)][e] : g.layer_use(l, e);
   };
+  std::vector<std::vector<float>> demand(static_cast<std::size_t>(L));
   par::parallel_for_each(0, static_cast<std::size_t>(L), [&](std::size_t li) {
     const int l = static_cast<int>(li);
     const LayerInfo& inf = g.stack().layers[li];
     if (!inf.routable) return;
     const bool in_h = std::find(g.h_layers().begin(), g.h_layers().end(), l) != g.h_layers().end();
     const bool in_v = std::find(g.v_layers().begin(), g.v_layers().end(), l) != g.v_layers().end();
-    auto& dem = u.demand[li];
+    auto& dem = demand[li];
+    dem.assign(g.num_nodes(), 0.0f);
     for (int y = 0; y < ny; ++y)
       for (int x = 0; x < nx; ++x) {
         double d = 0.0;
@@ -5136,6 +5129,57 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function
         dem[g.node(x, y)] = static_cast<float>(d);
       }
   });
+  return demand;
+}
+}  // namespace
+
+std::shared_ptr<const TrackFill> GlobalRouter::track_fill() const {
+  const State& s = *st_;
+  if (!s.routed) return nullptr;
+  const RouteGraph& g = s.g;
+  auto out = std::make_shared<TrackFill>();
+  out->grid = g.grid();
+  const std::vector<std::vector<float>> demand = gcell_demand(s);
+  out->share.resize(demand.size());
+  out->wires.resize(demand.size());
+  out->tracks.resize(demand.size());
+  par::parallel_for_each(0, demand.size(), [&](std::size_t l) {
+    if (demand[l].empty()) return;
+    const LayerInfo& li = g.stack().layers[l];
+    const double all = static_cast<double>(li.dir == LayerDir::Horizontal ? g.grid().bin_height() : g.grid().bin_width()) / li.pitch;
+    out->tracks[l] = all;
+    auto &share = out->share[l], &wires = out->wires[l];
+    share.resize(demand[l].size());
+    wires.resize(demand[l].size());
+    const auto part = [&](double tracks) { return static_cast<std::uint8_t>(std::lround(255.0 * std::clamp(tracks / all, 0.0, 1.0))); };
+    for (std::size_t i = 0; i < share.size(); ++i) {
+      const double blocked = std::max(0.0, all - static_cast<double>(g.gcell_capacity()[l][i]));
+      wires[i] = part(static_cast<double>(demand[l][i]));
+      share[i] = part(blocked + static_cast<double>(demand[l][i]));
+    }
+  });
+  return out;
+}
+
+RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function<bool(Id)>& clock) const {
+  const State& s = *st_;
+  if (!s.routed) {
+    const BinGrid g = gcell_grid(design);
+    return build_route_usage(design, usage_options(opts_, g));
+  }
+  const RouteGraph& g = s.g;
+  RouteUsage3D u;
+  u.grid = g.grid();
+  u.stack = g.stack();
+  u.capacity = g.gcell_capacity();
+  const int L = g.num_layers();
+  const std::size_t ng = g.num_nodes();
+  u.demand.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
+  u.first = first_usage(design, s, clock);
+  u.wirelength.assign(static_cast<std::size_t>(L), 0.0);
+  std::vector<std::vector<float>> demand = gcell_demand(s);
+  for (std::size_t l = 0; l < demand.size(); ++l)
+    if (!demand[l].empty()) u.demand[l] = std::move(demand[l]);
   // Vias per cut and GCell.
   const int ncut = std::max(0, L - 1);
   u.vias.assign(static_cast<std::size_t>(ncut), std::vector<std::uint32_t>(ng, 0));
@@ -5166,7 +5210,7 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function
   u.via_count = std::move(vc);
   u.num_segments = nedges.load();
   u.source = "hermes global router (pattern + negotiated A* rip-up and reroute, greedy layer assignment)";
-  u.layers_estimated = any_unassigned;
+  u.layers_estimated = has_unassigned(s);
   return u;
 }
 

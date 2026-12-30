@@ -40,6 +40,8 @@ class FlowEngines::RouteWires final : public WireSource {
                                                                                          : std::string_view();
   }
 
+  std::shared_ptr<const TrackFill> track_fill() const override { return draft ? nullptr : router_.track_fill(); }
+
   bool draft = false;  ///< During a route: the routes as they are.
 
  private:

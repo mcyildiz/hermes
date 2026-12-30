@@ -503,7 +503,7 @@ InputPlan read_manifest(const std::string& path, const Registry& reg) {
     } else if (key == "option") {
       plan.options.set(rest);
     } else {
-      auto& items = key == "lib" || key == "sdc" || key == "rc" ? plan.timing : plan.items;
+      auto& items = key == "lib" || key == "sdc" || key == "rc" || key == "rcx" ? plan.timing : plan.items;
       const fs::path rel(std::string{rest});
       const fs::path full = rel.is_absolute() ? rel : dir / rel;
       const std::string fname = full.filename().string();

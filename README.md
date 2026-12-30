@@ -879,6 +879,7 @@ In the option file, or in the design's `hermes.inputs` (the option file wins):
 sta.user.liberty = ["lib/*.lib.gz", "ram.lib"]     lib lib/*.lib.gz
 sta.user.sdc = "design.sdc"                        sdc design.sdc
 sta.user.wire_rc = "setRC.tcl"                     rc  setRC.tcl
+sta.user.extraction_rules = "rcx_patterns.rules"   rcx rcx_patterns.rules
 ```
 
 `wire_rc` has `set_layer_rc` and `set_wire_rc` lines as in OpenROAD's platform
@@ -886,6 +887,27 @@ files. Without it the resistance and capacitance of the LEF layers count;
 `sta.user.wire_res_kohm_per_um` and `wire_cap_ff_per_um` give one value for all
 wires that are not routed yet. In the manifest these files do not turn timing
 on; that is `sta.user.engine`.
+
+### Capacitance by congestion
+
+A layer has one capacitance per um in `wire_rc` and in the LEF, but most of it
+is coupling to the wires next to it. With `sta.user.extraction_rules`, a rules
+file of OpenROAD's extractor (OpenRCX), the capacitance of a wire follows how
+full the tracks around it are:
+
+* The file has the capacitance per layer by the distance to the next wire, with
+  metal on the layers below and above.
+* The congestion map of the routes says which share u of the tracks is taken in
+  each GCell. The nearest wire on a side is k tracks away with probability
+  u (1 - u)^(k - 1); a layer below or above is there with probability u.
+* Nets without a route yet get the mean of the layers, more or less of it by
+  where they are, so an optimizer does not plan with too little.
+
+`sta.user.coupling = false` turns it off. Without a rules file, before a route,
+and for layers the file does not have, everything is as before: one capacitance
+per um. Resistance does not change. Widths of non-default rules get the
+capacitance of the default width. The map stays as it is until the routes
+change, so an incremental update still gives what a full one gives.
 
 ### Model
 

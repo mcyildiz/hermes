@@ -1473,6 +1473,188 @@ void test_timing_aware_routing() {
   r.detach();
 }
 
+/// Made-up timing: the first pin drives, the last sink of each net in `late` fails.
+std::function<NetTimings(bool)> pin_slacks(const Design& d, const std::vector<char>& late, int* asked = nullptr) {
+  return [&d, &late, asked](bool) -> NetTimings {
+    if (asked) ++*asked;
+    return [&](Id n, NetTiming& t) {
+      const auto pins = d.net_pins(n);
+      t = {};
+      t.driver = pins[0];
+      t.load_ps = 0.5;
+      t.load_off = 1.0;
+      t.path_off = 1.5;
+      for (std::size_t i = 1; i < pins.size(); ++i) t.sinks.push_back({pins[i], late[static_cast<std::size_t>(n)] && i + 1 == pins.size() ? -50.0 : 1e12, 0.5});
+      return true;
+    };
+  };
+}
+/// GCell edges between the driver of a net and its last pin.
+std::size_t way_to_last(const Design& d, const GlobalRouter& r, Id net) {
+  const RouteGraph& g = *r.graph();
+  const auto node = [&](Id p) {
+    const auto [x, y] = g.grid().bin_of(pin_location(d, p));
+    return g.node(x, y);
+  };
+  const int from = node(d.net_pins(net).front()), to = node(d.net_pins(net).back());
+  std::map<int, std::vector<int>> next;
+  for (std::uint32_t e : r.net_edges(net)) {
+    const auto [a, b] = g.ends(e);
+    next[a].push_back(b);
+    next[b].push_back(a);
+  }
+  std::map<int, std::size_t> far{{from, 0}};
+  std::vector<int> queue{from};
+  for (std::size_t i = 0; i < queue.size(); ++i)
+    for (int m : next[queue[i]])
+      if (far.emplace(m, far[queue[i]] + 1).second) queue.push_back(m);
+  CHECK(far.count(to) == 1);
+  return far[to];
+}
+
+/// gr.user.pin_timing: short ways to critical sinks, whatever the number of threads.
+void test_pin_timing() {
+  const Design d = make(8000, 1500);
+  GlobalRouterOptions o = opts_no_m1();
+  GlobalRouter plain(o);
+  plain.route(d);
+  CHECK(plain.stats().total_overflow > 0);
+  const auto usual = routes(d, plain);
+  std::vector<char> late(d.num_nets(), 0);
+  std::vector<Id> critical;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+    if (n % 5 == 0 && d.net_pins(n).size() >= 3 && plain.net_edges(n).size() >= 4) late[static_cast<std::size_t>(n)] = 1, critical.push_back(n);
+  const auto ways = [&](const GlobalRouter& r) {
+    std::size_t sum = 0;
+    for (Id n : critical) sum += way_to_last(d, r, n);
+    return sum;
+  };
+  int asked = 0;
+  const auto timing = pin_slacks(d, late, &asked);
+  // Off, a balance of 0, no engine or nothing critical: the same routes.
+  {
+    GlobalRouter r(o);
+    r.set_pin_timing(timing);
+    r.route(d);
+    CHECK(asked == 0);
+    CHECK(routes(d, r) == usual);
+  }
+  o.pin_timing = true;
+  {
+    GlobalRouterOptions zero = o;
+    zero.timing_balance = 0.0;
+    GlobalRouter r(zero);
+    r.route(d);
+    CHECK(routes(d, r) == usual);
+    r.set_pin_timing(timing);
+    r.route(d);
+    CHECK(routes(d, r) == usual);
+    const std::vector<char> none(d.num_nets(), 0);
+    GlobalRouter q(o);
+    q.set_pin_timing(pin_slacks(d, none));
+    q.route(d);
+    CHECK(routes(d, q) == usual);
+    q.set_pin_timing([](bool) { return NetTimings(); });
+    q.route(d);
+    CHECK(routes(d, q) == usual);
+  }
+  std::vector<std::vector<std::vector<std::uint32_t>>> by_threads;
+  for (const int threads : {1, 4}) {
+    par::set_num_threads(threads);
+    GlobalRouter r(o);
+    r.set_pin_timing(timing);
+    asked = 0;
+    r.route(d);
+    CHECK(asked >= 2 && asked <= 1 + o.timing_updates);
+    CHECK(all_connected(d, r));
+    CHECK(usage_consistent(d, r));
+    by_threads.push_back(routes(d, r));
+    const auto a = r.stats(), b = plain.stats();
+    std::printf("  %d threads: %zu critical nets, %zu GCells to their critical sinks, %zu without timing; wire %+.2f %%, overflow %.0f, %.0f\n", threads, critical.size(), ways(r), ways(plain),
+                100.0 * (a.wirelength / b.wirelength - 1.0), a.total_overflow, b.total_overflow);
+    CHECK(static_cast<double>(ways(r)) < 0.95 * static_cast<double>(ways(plain)));
+    CHECK(a.wirelength < 1.03 * b.wirelength);
+  }
+  par::set_num_threads(0);
+  CHECK(by_threads[0] == by_threads[1]);
+
+  // Incremental, and back.
+  Design e = d;
+  e.set_tracking(true);
+  GlobalRouter r(o);
+  r.set_pin_timing(pin_slacks(e, late));
+  r.attach(e);
+  e.flush();
+  r.route(e);
+  const auto before = routes(e, r);
+  for (int round = 0; round < 2; ++round) {
+    Transaction t(e);
+    r.begin_trial();
+    for (Id c = 50; c < 80; ++c) e.move_cell(c, {e.die().xhi - 40000, e.die().yhi - 40000});
+    e.flush();
+    CHECK(r.update(e).nets_rerouted > 0);
+    CHECK(all_connected(e, r));
+    CHECK(usage_consistent(e, r));
+    t.rollback();
+    e.flush();
+    r.rollback_trial();
+    CHECK(routes(e, r) == before);
+    CHECK(usage_consistent(e, r));
+  }
+  r.detach();
+}
+
+/// More nets on two layers than fit: critical ones take others if that is faster.
+void test_pin_timing_layer_choice() {
+  Design d = make(8000);
+  GlobalRouterOptions o = opts_no_m1();
+  std::vector<char> late(d.num_nets(), 0);
+  std::vector<Id> nets;
+  {
+    GlobalRouter r(o);
+    r.route(d);
+    const int top = r.graph()->num_layers() - 1;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+      if (r.net_edges(n).size() >= 3) nets.push_back(n);
+    for (Id n : nets) d.set_net_layers(n, top - 1, top), late[static_cast<std::size_t>(n)] = 1;
+  }
+  o.pin_timing = true;
+  std::size_t way[2] = {}, outside[2] = {};
+  std::vector<std::vector<std::uint32_t>> one;
+  for (const int k : {0, 1, 2}) {
+    o.timing_layer_choice = k > 0;
+    par::set_num_threads(k == 2 ? 1 : 4);
+    GlobalRouter r(o);
+    r.set_pin_timing(pin_slacks(d, late));
+    r.route(d);
+    CHECK(all_connected(d, r));
+    CHECK(usage_consistent(d, r));
+    if (k == 2) {
+      CHECK(routes(d, r) == one);
+      break;
+    }
+    one = routes(d, r);
+    for (Id n : nets) way[k] += way_to_last(d, r, n);
+    outside[k] = r.range_stats(d).edges_outside;
+    std::printf("  %s: %zu GCells to %zu critical sinks, %zu GCell edges on other layers, overflow %.0f\n", k ? "faster of both" : "its layers only", way[k], nets.size(), outside[k], r.stats().total_overflow);
+  }
+  par::set_num_threads(0);
+  CHECK(outside[1] > outside[0]);
+  CHECK(way[1] < way[0]);
+  // With short wires on M1, some pins are on no GCell edge.
+  o.direct_pin_connection_gcells = opts().direct_pin_connection_gcells;
+  for (const int threads : {1, 4}) {
+    par::set_num_threads(threads);
+    GlobalRouter r(o);
+    r.set_pin_timing(pin_slacks(d, late));
+    r.route(d);
+    CHECK(usage_consistent(d, r));
+    if (threads == 1) one = routes(d, r);
+    else CHECK(routes(d, r) == one);
+  }
+  par::set_num_threads(0);
+}
+
 /// RouteUsage3D::first: only nets with layers and clocks, on their layers.
 void test_first_usage() {
   Design d = make(8000);
@@ -2844,6 +3026,8 @@ int main(int argc, char** argv) {
       {"net_layer_range", test_net_layer_range},
       {"layer_group_priority", test_layer_group_priority},
       {"timing_aware_routing", test_timing_aware_routing},
+      {"pin_timing", test_pin_timing},
+      {"pin_timing_layer_choice", test_pin_timing_layer_choice},
       {"first_usage", test_first_usage},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"steiner_trees", test_steiner_trees},

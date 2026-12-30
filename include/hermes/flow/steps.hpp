@@ -65,6 +65,9 @@ struct FlowEngines {
   /// wires from the routes while they fit the design, else from the pins.
   /// Throws std::runtime_error if the engine cannot be made.
   StaEngine* sta(const Design& design);
+  /// The same, up to date with the routes as they are in the middle of a route.
+  /// For the router; the next sta() takes the wires as usual.
+  StaEngine* draft_sta(const Design& design);
   /// Lets the timing engine follow the changes of this design (tracking on),
   /// which must then outlive this. Else every update looks at all nets.
   void attach_timing(Design& design) { followed_ = &design; }

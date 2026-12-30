@@ -29,36 +29,95 @@ class FlowEngines::RouteWires final : public WireSource {
  public:
   explicit RouteWires(const GlobalRouter& r) : router_(r) {}
   bool net_wires(const Design& design, Id net, std::vector<WireSegment>& wires, std::vector<ViaShape>& vias) const override {
-    if (!router_.route_is_current(design, net)) return false;
+    if (!draft && !router_.route_is_current(design, net)) return false;
     router_.net_shapes(design, net, wires, &vias);
     return !wires.empty() || !vias.empty();
   }
   std::string_view layer_name(int layer) const override {
+    if (draft) return {};  // no layers yet: the engine takes the average
     const RouteGraph* g = router_.graph();
     return g && layer >= 0 && static_cast<std::size_t>(layer) < g->stack().layers.size() ? std::string_view(g->stack().layers[static_cast<std::size_t>(layer)].name)
                                                                                          : std::string_view();
   }
 
+  bool draft = false;  ///< During a route: the routes as they are.
+
  private:
   const GlobalRouter& router_;
 };
 
+StaEngine* FlowEngines::draft_sta(const Design& design) {
+  StaEngine* const sta = this->sta(design);
+  if (!sta) return nullptr;
+  wires_->draft = true;
+  sta->set_wires(wires_.get());
+  sta->update(design);
+  wires_->draft = false;
+  wires_serial_ = ~std::uint64_t{0};  // not for anyone else
+  return sta;
+}
+
 namespace {
+/// The timing of a net for the router. Delays grow with the wire by the
+/// resistance of the driver times the capacitance of the wire, and on the way
+/// to a sink by the resistance of the wire times what is behind it.
+bool net_timing(const Design& d, const StaEngine& sta, const TimingModel& m, Id net, NetTiming& out) {
+  out.driver = m.driver(net);
+  out.sinks.clear();
+  if (out.driver == kInvalidId) return false;
+  const Net& x = d.nets()[static_cast<std::size_t>(net)];
+  const TimingModel::WireClass w = m.wire_class(x.min_layer, x.max_layer);
+  const Id cell = d.pin(out.driver).cell;
+  const auto masters = d.cell_master_ids();
+  const double r = cell == kInvalidId || static_cast<std::size_t>(cell) >= masters.size() ? 0.0 : static_cast<double>(m.drive_resistance(masters[static_cast<std::size_t>(cell)]));
+  out.load_ps = r * w.cap;
+  out.load_off = out.path_off = 1.0;
+  if (x.has_layers()) {
+    const TimingModel::WireClass any = m.wire_class();
+    if (w.cap > 0.0) out.load_off = any.cap / w.cap;
+    if (w.res > 0.0) out.path_off = any.res / w.res;
+  }
+  const Point from = pin_location(d, out.driver);
+  const double um = 1.0 / std::max(1.0, d.dbu_per_micron());
+  for (Id p : d.net_pins(net)) {
+    if (p == out.driver) continue;
+    const double slack = sta.pin_slack(p);
+    if (!(slack < std::numeric_limits<double>::infinity())) continue;
+    const Point to = pin_location(d, p);
+    const auto c = m.pin_cap(p);
+    const double len = static_cast<double>(std::abs(to.x - from.x) + std::abs(to.y - from.y)) * um;
+    out.sinks.push_back({p, slack, w.res * (std::max(c[0], c[1]) + w.cap * len)});
+  }
+  return !out.sinks.empty();
+}
+
 /// While it lives, the router can ask the timing engine (if one is on) for
 /// the slack of nets. It does where layer groups and other nets compete for
 /// tracks; nothing is computed before.
 class RouterTiming {
  public:
   RouterTiming(const Design& design, FlowEngines& eng) : router_(eng.router) {
-    if (eng.timing.engine == "none" || (eng.router.options().layer_group_priority != LayerGroupPriority::Together && !eng.router.options().timing)) return;
+    if (eng.timing.engine == "none" || (eng.router.options().layer_group_priority != LayerGroupPriority::Together && !eng.router.options().timing && !eng.router.options().pin_timing)) return;
     router_.set_timing([&design, &eng]() -> std::function<double(Id)> {
       StaEngine* const sta = eng.sta(design);
       if (!sta) return nullptr;
       sta->update(design);
       return [sta](Id net) { return sta->net_slack(net); };
     });
+    if (!eng.router.options().pin_timing) return;
+    router_.set_pin_timing([&design, &eng](bool draft) -> NetTimings {
+      StaEngine* const sta = draft ? eng.draft_sta(design) : eng.sta(design);
+      if (!sta) return nullptr;
+      if (!draft) sta->update(design);
+      const TimingModel* const model = sta->model();
+      if (!model) return nullptr;
+      return [&design, sta, model](Id net, NetTiming& out) { return net_timing(design, *sta, *model, net, out); };
+    });
   }
-  ~RouterTiming() { router_.set_timing(nullptr); }
+  ~RouterTiming() {
+    router_.set_timing(nullptr);
+    router_.set_pin_timing(nullptr);
+  }
   RouterTiming(const RouterTiming&) = delete;
   RouterTiming& operator=(const RouterTiming&) = delete;
 

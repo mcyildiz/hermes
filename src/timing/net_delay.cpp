@@ -383,7 +383,7 @@ void finish(NetScratch& s, const TimingModel::WireClass& rc, std::vector<float>&
 
 }  // namespace
 
-double estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um, DriverLoad& load, std::vector<float>& elmore) {
+double estimated_net(NetScratch& s, const TimingModel::WireClass& rc, const WireCapMap* near, double um, DriverLoad& load, std::vector<float>& elmore) {
   // Tree coordinates are 32 bits wide, from the driver.
   const Point o = s.pins[0].at;
   thread_local std::vector<TreePoint> pts;
@@ -415,6 +415,10 @@ double estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um,
     }
   }
   s.tree.clear();
+  const auto cap = [&](double l, TreePoint a, TreePoint b) {
+    const double c = l * rc.cap;
+    return static_cast<float>(near ? c * near->factor({o.x + a.x, o.y + a.y}, {o.x + b.x, o.y + b.y}) : c);
+  };
   double length = 0.0;
   if (pts.size() == 1) {
     s.tree.add_node();
@@ -422,7 +426,7 @@ double estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um,
     s.tree.add_node();
     s.tree.add_node();
     const double l = length = tree_dist(pts[0], pts[1]) * um;
-    s.tree.add_wire(0, 1, static_cast<float>(l * rc.res), static_cast<float>(l * rc.cap));
+    s.tree.add_wire(0, 1, static_cast<float>(l * rc.res), cap(l, pts[0], pts[1]));
   } else {
     // An optimizer asks for the same few nets again and again with other pins'
     // capacitances: each thread keeps its last trees.
@@ -447,9 +451,10 @@ double estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um,
     const NetTree& t = k.tree;
     for (std::size_t i = 0; i < t.pts.size(); ++i) s.tree.add_node();
     for (const auto& [a, b] : t.edges) {
-      const double l = tree_dist(t.pts[static_cast<std::size_t>(a)], t.pts[static_cast<std::size_t>(b)]) * um;
+      const TreePoint p = t.pts[static_cast<std::size_t>(a)], q = t.pts[static_cast<std::size_t>(b)];
+      const double l = tree_dist(p, q) * um;
       length += l;
-      s.tree.add_wire(a, b, static_cast<float>(l * rc.res), static_cast<float>(l * rc.cap));
+      s.tree.add_wire(a, b, static_cast<float>(l * rc.res), cap(l, p, q));
     }
   }
   for (std::size_t i = 1; i < s.pins.size(); ++i) s.tree.add_cap(s.node[i], s.pins[i].cap[0], s.pins[i].cap[1]);
@@ -458,7 +463,7 @@ double estimated_net(NetScratch& s, const TimingModel::WireClass& rc, double um,
   return length;
 }
 
-bool routed_net(NetScratch& s, const WireRc& rc, std::span<const int> layer, double um, DriverLoad& load, std::vector<float>& elmore) {
+bool routed_net(NetScratch& s, const WireRc& rc, std::span<const int> layer, const WireCapMap* near, double um, DriverLoad& load, std::vector<float>& elmore) {
   // Nodes: ends of wires and vias. A wire is cut at every node that lies on it.
   struct Node {
     int layer;
@@ -530,7 +535,8 @@ bool routed_net(NetScratch& s, const WireRc& rc, std::span<const int> layer, dou
     const auto join = [&](int a, int b) {
       const Node &p = nodes[static_cast<std::size_t>(a)], &q = nodes[static_cast<std::size_t>(b)];
       const auto l = static_cast<double>(std::abs(p.x - q.x) + std::abs(p.y - q.y));
-      s.tree.add_wire(id(a), id(b), static_cast<float>(l * r), static_cast<float>(l * c));
+      const double known = near ? near->wire(w.layer, {p.x, p.y}, {q.x, q.y}, um) : -1.0;
+      s.tree.add_wire(id(a), id(b), static_cast<float>(l * r), static_cast<float>(known >= 0.0 ? known : l * c));
     };
     if (horizontal) {
       const Dbu lo = std::min(w.a.x, w.b.x), hi = std::max(w.a.x, w.b.x);

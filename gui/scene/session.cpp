@@ -41,7 +41,7 @@ namespace {
 void use_timing_files(Config& cfg, const std::vector<io::InputItem>& files) {
   static constexpr std::string_view kFrom = "the input's manifest";
   static constexpr std::pair<std::string_view, std::string_view> kOptions[] = {
-      {"lib", "sta.user.liberty"}, {"sdc", "sta.user.sdc"}, {"rc", "sta.user.wire_rc"}};
+      {"lib", "sta.user.liberty"}, {"sdc", "sta.user.sdc"}, {"rc", "sta.user.wire_rc"}, {"rcx", "sta.user.extraction_rules"}};
   for (const auto& [role, name] : kOptions) {
     const std::string origin = cfg.origin(name);
     if (!origin.empty() && origin != kFrom) continue;

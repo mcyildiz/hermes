@@ -145,6 +145,7 @@ struct Scratch {
   std::vector<std::uint32_t> near;    // es, es + 1: border of a dense spot the current net must leave (mark_near())
   std::vector<std::uint32_t> mstamp;  // node -> local id valid
   std::vector<int> local;
+  std::vector<float> depth;           // way from the driver, GCells: of the nodes of a tree with NetCrit
   std::vector<std::int8_t> lmin, lmax;  // via computation
   std::vector<std::uint32_t> lmask;     // a net's layers per GCell
   std::uint32_t ns = 0, es = 0xffffffffu, ms = 0;
@@ -158,6 +159,7 @@ struct Scratch {
       prev.assign(nodes, -1);
       mstamp.assign(nodes, 0);
       local.assign(nodes, -1);
+      depth.assign(nodes, 0.0f);
       lmin.assign(nodes, 0);
       lmax.assign(nodes, 0);
       lmask.assign(nodes, 0);
@@ -332,6 +334,28 @@ struct Priority {
   }
 };
 
+/// The timing of a net for the search (GlobalRouterOptions::pin_timing). All
+/// weights are shares of the cost of a GCell of wire, 0 to 1: timing_balance *
+/// criticality, split into the part that all wire of the net has, because the
+/// driver sees it as load, and the part of the way to one sink.
+struct NetCrit {
+  int driver = -1;  // GCell
+  float load = 0.0f, top = 0.0f;  // `top`: the largest way
+  float load_off = 1.0f, way_off = 1.0f;  // times as much on layers outside its range
+  std::vector<std::pair<int, float>> way;  // per GCell with sinks, sorted
+
+  float of(int node) const {
+    const auto it = std::lower_bound(way.begin(), way.end(), std::pair(node, -1.0f));
+    return it != way.end() && it->first == node ? it->second : 0.0f;
+  }
+  /// Share of the congestion that a connection sees.
+  float mix(float w) const { return std::max(0.0f, 1.0f - load - w); }
+};
+/// Below this, the way to a sink is as good as any other.
+constexpr float kDirect = 0.05f;
+/// A way to a sink that costs this many GCells more than the straight one is worth another try.
+constexpr float kDetour = 2.0f;
+
 /// The wires of a net inside one GCell: where, and how long (DBU).
 struct LocalWires {
   int node = -1;
@@ -349,6 +373,7 @@ struct Saved {
   LocalWires local;
   std::vector<std::uint32_t> stacks;
   std::uint8_t group;
+  std::shared_ptr<const NetCrit> crit;
 };
 
 /// Per net, the places where its vias pass through a layer without a wire of
@@ -452,6 +477,11 @@ struct GlobalRouter::State {
   Crowds crowds;
   Priority prio;
   std::function<std::function<double(Id)>()> ask_slack;  // GlobalRouter::set_timing()
+  std::function<NetTimings(bool)> ask_pins;              // GlobalRouter::set_pin_timing()
+  // With pin_timing, per net with critical sinks; empty without any.
+  std::vector<std::shared_ptr<const NetCrit>> crit;
+  double worst_slack = 0.0;  // of all sinks, when crit was made
+  const NetCrit* crit_of(Id net) const { return crit.empty() ? nullptr : crit[static_cast<std::size_t>(net)].get(); }
   std::vector<std::uint8_t> oflag;  // scratch: overflowed edge in the current window
   std::vector<std::uint8_t> mask;   // scratch: repair region GCells
   std::vector<float> cost;          // scratch: edge costs during a speculative reroute
@@ -487,7 +517,7 @@ struct GlobalRouter::State {
   State() { listener.s = this; }
   State(const State& o)
       : g(o.g), tracks(o.tracks), direct(o.direct), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
-        macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), prio(o.prio), layered(o.layered), made_with(o.made_with), trees(o.trees) {
+        macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), prio(o.prio), crit(o.crit), worst_slack(o.worst_slack), layered(o.layered), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
   ~State() {
@@ -535,6 +565,7 @@ struct GlobalRouter::State {
     length.resize(n, 0);
     if (!local_h.empty()) local.resize(n);
     if (!prio.of.empty()) prio.of.resize(n, 0);
+    if (!crit.empty()) crit.resize(n);
   }
   void recompute_box(Id net, std::span<const int> pins) {
     GBox b;
@@ -551,12 +582,12 @@ struct GlobalRouter::State {
     if (trial && !trial_set.test(net)) {
       trial_set.mark(net);
       saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i], local.empty() ? LocalWires{} : local[i],
-                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1)});
+                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1), crit.empty() ? nullptr : crit[i]});
     }
     if (undo_on && !undo_set.test(net)) {
       undo_set.mark(net);
       undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i], local.empty() ? LocalWires{} : local[i],
-                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1)});
+                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1), crit.empty() ? nullptr : crit[i]});
     }
   }
 };
@@ -579,6 +610,8 @@ struct Ctx {
   const Priority* prio = nullptr;  ///< Of a net that comes first on its layers:
   int group = -1;                  ///< its group,
   float aside = 0.0f;              ///< and how much it cares about the other nets, 0 to 1 (as much as they do).
+  const NetCrit* crit = nullptr;   ///< Timing of the net, if any sink is critical.
+  float mix = 1.0f;                ///< Share of the congestion that the connection sees (NetCrit::mix()).
 };
 
 /// How full an edge would be, 0 to 1, with `over` tracks more than it has
@@ -617,9 +650,8 @@ float group_cost(const Ctx& c, std::uint32_t e, bool counted) {
   if (c.aside > 0.0f) cost += c.aside * (present_cost(c.g, c.pen, e, others) - 1.0f);
   return cost;
 }
-inline float edge_cost(const Ctx& c, std::uint32_t e) {
-  const std::uint32_t own = c.sc.estamp[e] - c.sc.es;
-  if (own == 0) return 0.0f;                                             // already part of this net
+/// Cost of an edge that the net does not have yet; `own`: 1 if it is being ripped up there.
+inline float new_edge_cost(const Ctx& c, std::uint32_t e, std::uint32_t own) {
   if (c.group >= 0) [[unlikely]] return group_cost(c, e, own == 1);
   if (c.near && c.sc.near[e] - c.sc.es < 2) {
     const float over = static_cast<float>(c.g.use(e) - (own == 1) + 1) - c.g.cap(e);
@@ -628,6 +660,12 @@ inline float edge_cost(const Ctx& c, std::uint32_t e) {
   if (own == 1 && c.plain) return plain_cost(c.g, e, c.g.use(e) - 1);
   if (own == 1) return present_cost(c.g, c.pen, e, c.g.use(e) - 1);      // still counted, but being ripped up
   return c.cost ? c.cost[e] : present_cost(c.g, c.pen, e, c.g.use(e));
+}
+inline float edge_cost(const Ctx& c, std::uint32_t e) {
+  const std::uint32_t own = c.sc.estamp[e] - c.sc.es;
+  if (own == 0) return 0.0f;  // already part of this net
+  const float cost = new_edge_cost(c, e, own);
+  return c.mix < 1.0f ? 1.0f + c.mix * (cost - 1.0f) : cost;
 }
 
 float hrun(const Ctx& c, int y, int xa, int xb) {
@@ -714,9 +752,10 @@ void pattern_route(const Ctx& c, int u, int v, std::vector<std::uint32_t>& out) 
 }
 
 /// A* from `sources` to `target` inside window w. Appends the path's new
-/// edges (marking them own) and its nodes. False if unreachable.
+/// edges (marking them own) and its nodes. False if unreachable. With `way`, a
+/// source costs that much per GCell between it and the driver (Scratch::depth).
 bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const int> sources, int target,
-                std::vector<std::uint32_t>& out, std::vector<int>* path_nodes) {
+                std::vector<std::uint32_t>& out, std::vector<int>* path_nodes, float way = 0.0f) {
   Scratch& sc = c.sc;
   const RouteGraph& g = c.g;
   sc.next_search();
@@ -729,9 +768,10 @@ bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const in
     if (!w.contains(g.node_x(s), g.node_y(s)) || !F.contains(g.node_x(s), g.node_y(s))) continue;
     if (sc.nstamp[static_cast<std::size_t>(s)] == sc.ns) continue;
     sc.nstamp[static_cast<std::size_t>(s)] = sc.ns;
-    sc.dist[static_cast<std::size_t>(s)] = 0.0f;
+    const float at = way > 0.0f ? way * sc.depth[static_cast<std::size_t>(s)] : 0.0f;
+    sc.dist[static_cast<std::size_t>(s)] = at;
     sc.prev[static_cast<std::size_t>(s)] = -1;
-    heap.push(h(s), s);
+    heap.push(at + h(s), s);
   }
   bool found = false;
   while (!heap.empty()) {
@@ -774,7 +814,59 @@ bool maze_route(const Ctx& c, const GBox& w, const Region& F, std::span<const in
     if (path_nodes) path_nodes->push_back(p);
   }
   if (path_nodes) path_nodes->push_back(target);
+  if (c.crit) {
+    thread_local std::vector<int> path;
+    path.clear();
+    for (int n = target; n >= 0; n = sc.prev[static_cast<std::size_t>(n)]) path.push_back(n);
+    for (std::size_t i = path.size() - 1; i-- > 0;) sc.depth[static_cast<std::size_t>(path[i])] = sc.depth[static_cast<std::size_t>(path[i + 1])] + 1.0f;
+  }
   return true;
+}
+
+/// Way from the driver to the nodes of a net's tree (Scratch::depth), and the
+/// nodes reached, in `out`.
+void set_depths(const RouteGraph& g, Scratch& sc, int driver, std::span<const std::uint32_t> a, std::span<const std::uint32_t> b, std::vector<int>& out) {
+  thread_local std::vector<std::pair<int, int>> next;  // node, neighbour
+  next.clear();
+  for (const auto es : {a, b})
+    for (std::uint32_t e : es) {
+      const auto [p, q] = g.ends(e);
+      next.push_back({p, q});
+      next.push_back({q, p});
+    }
+  std::sort(next.begin(), next.end());
+  out.clear();
+  sc.next_search();
+  sc.nstamp[static_cast<std::size_t>(driver)] = sc.ns;
+  sc.depth[static_cast<std::size_t>(driver)] = 0.0f;
+  out.push_back(driver);
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const int n = out[i];
+    for (auto it = std::lower_bound(next.begin(), next.end(), std::pair(n, -1)); it != next.end() && it->first == n; ++it) {
+      const auto m = static_cast<std::size_t>(it->second);
+      if (sc.nstamp[m] == sc.ns) continue;
+      sc.nstamp[m] = sc.ns;
+      sc.depth[m] = sc.depth[static_cast<std::size_t>(n)] + 1.0f;
+      out.push_back(it->second);
+    }
+  }
+}
+
+/// What the ways to the critical sinks cost beyond the straight ones, in GCells,
+/// weighted; and how much of that is the worst sink's.
+float way_cost(const RouteGraph& g, Scratch& sc, const NetCrit& q, std::span<const std::uint32_t> es, float* worst = nullptr) {
+  thread_local std::vector<int> reached;
+  set_depths(g, sc, q.driver, es, {}, reached);
+  float sum = 0.0f, most = 0.0f;
+  for (const auto& [n, w] : q.way) {
+    if (sc.nstamp[static_cast<std::size_t>(n)] != sc.ns) continue;
+    const auto straight = static_cast<float>(std::abs(g.node_x(n) - g.node_x(q.driver)) + std::abs(g.node_y(n) - g.node_y(q.driver)));
+    const float more = sc.depth[static_cast<std::size_t>(n)] - straight;
+    sum += w * more;
+    most = std::max(most, (w + q.load) * more);
+  }
+  if (worst) *worst = most;
+  return sum;
 }
 
 enum class Mode { Pattern, Maze };
@@ -841,17 +933,37 @@ bool connect_net(const Ctx& c, std::span<const int> pins, std::span<const std::u
   };
   std::vector<int> tree;  // nodes of the connected tree (maze sources)
   const bool use_tree = pins.size() <= static_cast<std::size_t>(c.o.big_net_pins);
-  in[0] = 1;
-  tree.push_back(nodes[static_cast<std::size_t>(term[0])]);
-  for (std::size_t j = 1; j < T; ++j) {
-    best[j] = dist(0, j);
-    parent[j] = 0;
+  // With critical sinks: from the driver, those first, each where its way
+  // from the driver costs least; then the others where it takes least wire.
+  std::size_t first = 0;
+  std::vector<float> way;  // weight of the way to each terminal
+  Ctx cc = c;
+  std::vector<float> depth;  // as Scratch::depth, per terminal
+  if (c.crit) {
+    way.resize(T);
+    depth.assign(T, 0.0f);
+    for (std::size_t j = 0; j < T; ++j) {
+      const int n = nodes[static_cast<std::size_t>(term[j])];
+      way[j] = c.crit->of(n);
+      if (n == c.crit->driver) first = j;
+    }
+    sc.depth[static_cast<std::size_t>(nodes[static_cast<std::size_t>(term[first])])] = 0.0f;
+  }
+  std::vector<float> key;  // of the best parent: distance and way, if there is a way to count
+  if (c.crit) key.assign(T, std::numeric_limits<float>::max());
+  in[first] = 1;
+  tree.push_back(nodes[static_cast<std::size_t>(term[first])]);
+  for (std::size_t j = 0; j < T; ++j) {
+    if (j == first) continue;
+    best[j] = dist(first, j);
+    parent[j] = static_cast<int>(first);
+    if (c.crit) key[j] = static_cast<float>(best[j]);
   }
   std::vector<int> srcs;
   for (std::size_t step = 1; step < T; ++step) {
     std::size_t v = T;
     for (std::size_t j = 0; j < T; ++j)
-      if (!in[j] && (v == T || best[j] < best[v])) v = j;
+      if (!in[j] && (v == T || (c.crit && std::max(way[j], kDirect) != std::max(way[v], kDirect) ? way[j] > way[v] : best[j] < best[v]))) v = j;
     in[v] = 1;
     const std::size_t u = static_cast<std::size_t>(parent[v]);
     const int un = nodes[static_cast<std::size_t>(term[u])], vn = nodes[static_cast<std::size_t>(term[v])];
@@ -869,25 +981,39 @@ bool connect_net(const Ctx& c, std::span<const int> pins, std::span<const std::u
         if (use_tree)
           for (int t : tree)
             if (w.contains(g.node_x(t), g.node_y(t))) srcs.push_back(t);
-        ok = maze_route(c, w, F, srcs, vn, added, use_tree ? &tree : nullptr);
+        if (c.crit) cc.mix = c.crit->mix(way[v]);
+        ok = maze_route(cc, w, F, srcs, vn, added, use_tree ? &tree : nullptr, c.crit && way[v] > kDirect ? way[v] : 0.0f);
       }
       if (!ok && F.mask) return false;  // no path inside the region
       if (!ok) {
-        pattern_route(c, un, vn, added);
+        if (c.crit) sc.depth[static_cast<std::size_t>(vn)] = sc.depth[static_cast<std::size_t>(un)] + static_cast<float>(std::abs(g.node_x(un) - g.node_x(vn)) + std::abs(g.node_y(un) - g.node_y(vn)));
+        pattern_route(cc, un, vn, added);
         if (use_tree)
           for (std::size_t k = before; k < added.size(); ++k) {
             const auto [a, b] = g.ends(added[k]);
             tree.push_back(a);
             tree.push_back(b);
+            if (c.crit)
+              for (int q : {a, b}) sc.depth[static_cast<std::size_t>(q)] = sc.depth[static_cast<std::size_t>(un)] + static_cast<float>(std::abs(g.node_x(un) - g.node_x(q)) + std::abs(g.node_y(un) - g.node_y(q)));
           }
       }
       sc.uf[static_cast<std::size_t>(std::max(ru, rv))] = std::min(ru, rv);
+    }
+    if (c.crit) {
+      if (ru == rv) sc.depth[static_cast<std::size_t>(vn)] = sc.depth[static_cast<std::size_t>(un)] + static_cast<float>(std::abs(g.node_x(un) - g.node_x(vn)) + std::abs(g.node_y(un) - g.node_y(vn)));
+      depth[v] = sc.depth[static_cast<std::size_t>(vn)];
     }
     if (use_tree) tree.push_back(vn);
     for (std::size_t j = 0; j < T; ++j)
       if (!in[j]) {
         const int dj = dist(v, j);
-        if (dj < best[j]) {
+        if (c.crit) {
+          const float k = static_cast<float>(dj) + (way[j] > kDirect ? way[j] * depth[v] : 0.0f);
+          if (k >= key[j]) continue;
+          key[j] = k;
+          best[j] = dj;
+          parent[j] = static_cast<int>(v);
+        } else if (dj < best[j]) {
           best[j] = dj;
           parent[j] = static_cast<int>(v);
         }
@@ -983,7 +1109,8 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
   const RouteGraph& g = c.g;
   Scratch& sc = c.sc;
   added.clear();
-  thread_local std::vector<int> nodes, comp, size, dt;
+  thread_local std::vector<int> nodes, comp, size, dt, reached;
+  Ctx cc = c;
   nodes.clear();
   sc.uf.clear();
   sc.next_marks();
@@ -1020,6 +1147,28 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
         if (src < 0 || size[i] < size[static_cast<std::size_t>(src)]) src = static_cast<int>(i);
       }
     if (parts <= 1) break;
+    // With critical sinks: from the driver's part, whose GCells cost their way
+    // from the driver, to the nearest other part.
+    float way = 0.0f;
+    if (c.crit) {
+      const auto d = static_cast<std::size_t>(c.crit->driver);
+      if (sc.mstamp[d] == sc.ms) {
+        const int part = sc.find(sc.local[d]);
+        bool inside = false;
+        for (std::size_t i = 0; i < nodes.size() && !inside; ++i) inside = sc.find(static_cast<int>(i)) == part && F.contains(g.node_x(nodes[i]), g.node_y(nodes[i]));
+        if (inside) {
+          for (const auto& [n, w] : c.crit->way)
+            if (sc.mstamp[static_cast<std::size_t>(n)] == sc.ms && sc.find(sc.local[static_cast<std::size_t>(n)]) != part) way = std::max(way, w);
+          cc.mix = c.crit->mix(way);
+          if (way > kDirect) {
+            src = part;
+            set_depths(g, sc, c.crit->driver, kept, added, reached);
+          } else {
+            way = 0.0f;
+          }
+        }
+      }
+    }
     // Distance to the nearest GCell of another part.
     dt.assign(static_cast<std::size_t>(W) * H, kFar);
     bool any = false;
@@ -1054,9 +1203,9 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
       const int n = nodes[i], x = g.node_x(n), y = g.node_y(n);
       if (!F.contains(x, y)) continue;
       stamp[n] = ns;
-      dist[n] = 0.0f;
+      dist[n] = way > 0.0f ? way * sc.depth[static_cast<std::size_t>(n)] : 0.0f;
       prev[n] = -1;
-      if (h(x, y) < limit) heap.push(h(x, y), n);
+      if (dist[n] + h(x, y) < limit) heap.push(dist[n] + h(x, y), n);
     }
     int goal = -1;
     const float bend = static_cast<float>(c.o.maze_bend_cost);
@@ -1076,7 +1225,7 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
         if (stamp[m] == ns && dist[m] <= dn) return;
         const int p = prev[n];  // a turn needs a via, as in maze_route()
         const bool turn = p >= 0 && (p == n - 1 || p == n + 1) != (m == n - 1 || m == n + 1);
-        const float d = dn + edge_cost(c, e) + (turn ? bend : 0.0f);
+        const float d = dn + edge_cost(cc, e) + (turn ? bend : 0.0f);
         if (stamp[m] != ns || d < dist[m]) {
           stamp[m] = ns;
           dist[m] = d;
@@ -1247,6 +1396,38 @@ std::vector<TreePoint> tree_points(const RouteGraph& g, std::span<const int> nod
   p.reserve(nodes.size());
   for (int n : nodes) p.push_back({g.node_x(n), g.node_y(n)});
   return p;
+}
+
+/// spanning_tree() from the driver: critical sinks first, each where wire and
+/// way from the driver together cost least, then the others where it takes least wire.
+NetTree timing_tree(const RouteGraph& g, std::span<const int> nodes, const NetCrit& q) {
+  NetTree t;
+  t.pts = tree_points(g, nodes);
+  t.pins = static_cast<int>(nodes.size());
+  const std::size_t n = nodes.size();
+  std::vector<float> way(n), key(n, std::numeric_limits<float>::max()), depth(n, 0.0f);
+  std::vector<int> parent(n, 0), dist(n, std::numeric_limits<int>::max());
+  std::vector<char> in(n, 0);
+  std::size_t v = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    way[i] = std::max(q.of(nodes[i]), kDirect);
+    if (nodes[i] == q.driver) v = i;
+  }
+  for (std::size_t step = 1; step < n; ++step) {
+    in[v] = 1;
+    std::size_t next = n;
+    for (std::size_t j = 0; j < n; ++j) {
+      if (in[j]) continue;
+      const int d = tree_dist(t.pts[v], t.pts[j]);
+      const float k = static_cast<float>(d) + (way[j] > kDirect ? way[j] * depth[v] : 0.0f);
+      if (k < key[j]) key[j] = k, dist[j] = d, parent[j] = static_cast<int>(v);
+      if (next == n || way[j] > way[next] || (way[j] == way[next] && dist[j] < dist[next])) next = j;
+    }
+    v = next;
+    depth[v] = depth[static_cast<std::size_t>(parent[v])] + static_cast<float>(dist[v]);
+    t.edges.push_back({parent[v], static_cast<int>(v)});
+  }
+  return t;
 }
 
 /// The layers (as bits) of the pins in a net's pin GCell i (pin_masks()).
@@ -2107,11 +2288,91 @@ void set_group(GlobalRouter::State& s, const Design& d, Id net, const std::funct
   all(1);
 }
 
+/// What a sink with this slack is worth, 0 to 1. `per_um`: ps that a um more costs it.
+double criticality(const GlobalRouterOptions& o, double slack, double per_um, double um_per_gcell, double worst) {
+  const double at0 = o.timing_at_zero;
+  if (slack >= 0.0) return at0 * std::max(0.0, 1.0 - slack / std::max(1e-9, per_um * um_per_gcell * o.timing_reach));
+  return at0 + (1.0 - at0) * std::min(1.0, worst < 0.0 ? slack / worst : 0.0);
+}
+/// NetCrit of a net, null if no sink is critical.
+std::shared_ptr<const NetCrit> make_crit(const GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, Id net, const NetTiming& t) {
+  if (t.driver == kInvalidId || t.sinks.empty()) return nullptr;
+  const auto node = [&](Id p) {
+    const auto [x, y] = s.g.grid().bin_of(pin_location(d, p));
+    return s.g.node(x, y);
+  };
+  const double um = static_cast<double>(s.g.grid().bin_width() + s.g.grid().bin_height()) / 2.0 / std::max(1.0, d.dbu_per_micron());
+  NetCrit q;
+  q.driver = node(t.driver);
+  bool leaves = false;
+  double most = 0.0;
+  for (const auto& x : t.sinks) {
+    const double per_um = t.load_ps + x.path_ps;
+    if (!(x.slack < std::numeric_limits<double>::infinity()) || per_um <= 0.0) continue;
+    const double c = o.timing_balance * criticality(o, x.slack, per_um, um, s.worst_slack);
+    if (c < 0.01) continue;
+    const int n = node(x.pin);
+    leaves = leaves || n != q.driver;
+    most = std::max(most, c * t.load_ps / per_um);
+    q.way.push_back({n, static_cast<float>(c * x.path_ps / per_um)});
+  }
+  if (q.way.empty() || (!leaves && s.g.num_nodes() > 0 && d.net_pins(net).size() < 3)) return nullptr;
+  std::sort(q.way.begin(), q.way.end());
+  std::size_t w = 0;
+  for (std::size_t i = 0; i < q.way.size(); ++i) {  // the largest of each GCell
+    if (i + 1 < q.way.size() && q.way[i + 1].first == q.way[i].first) continue;
+    q.way[w++] = q.way[i];
+    q.top = std::max(q.top, q.way[i].second);
+  }
+  q.way.resize(w);
+  q.load = static_cast<float>(most);
+  q.load_off = static_cast<float>(t.load_off);
+  q.way_off = static_cast<float>(t.path_off);
+  return std::make_shared<const NetCrit>(std::move(q));
+}
+/// The criticality of all nets.
+void set_crit(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, const NetTimings& timing) {
+  s.crit.clear();
+  s.worst_slack = 0.0;
+  if (!timing) return;
+  const std::size_t nn = std::min(s.edges.size(), d.num_nets());
+  std::vector<double> worst(par::block_count(nn, 1024), 0.0);
+  const std::size_t bs = worst.empty() ? 0 : (nn + worst.size() - 1) / worst.size();
+  std::vector<NetTiming> all(nn);
+  std::vector<std::uint8_t> has(nn, 0);
+  par::parallel_for_each(0, worst.size(), [&](std::size_t b) {
+    for (std::size_t n = b * bs; n < std::min(nn, (b + 1) * bs); ++n) {
+      if (!net_live(d, static_cast<Id>(n)) || d.net_pins(static_cast<Id>(n)).size() < 2 || !timing(static_cast<Id>(n), all[n])) continue;
+      has[n] = 1;
+      for (const auto& x : all[n].sinks) worst[b] = std::min(worst[b], x.slack);
+    }
+  });
+  for (double x : worst) s.worst_slack = std::min(s.worst_slack, x);
+  s.crit.resize(s.edges.size());
+  par::parallel_for(0, nn, 1024, [&](std::size_t lo, std::size_t hi) {
+    for (std::size_t n = lo; n < hi; ++n)
+      if (has[n]) s.crit[n] = make_crit(s, d, o, static_cast<Id>(n), all[n]);
+  });
+}
+
+/// The net is one like the others from now on.
+void leave_group(GlobalRouter::State& s, Id net) {
+  const auto n = static_cast<std::size_t>(net);
+  const int k = s.prio.group(net);
+  if (k < 0) return;
+  for (std::size_t i = 0; i < s.edges[n].size(); ++i) {
+    --s.prio.groups[static_cast<std::size_t>(k)].use[s.edges[n][i]];
+    if (s.layers[n][i] != kNoLayer) --s.prio.layer_use[s.layers[n][i]][s.edges[n][i]];
+  }
+  s.prio.of[n] = 0;
+}
+
 /// Puts saved routes back.
 void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
   for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
     rip(s, it->net);
     if (!s.prio.of.empty()) s.prio.of[static_cast<std::size_t>(it->net)] = it->group;
+    if (!s.crit.empty()) s.crit[static_cast<std::size_t>(it->net)] = it->crit;
     add(s, it->net, it->edges, it->layers.data());
     const std::size_t i = static_cast<std::size_t>(it->net);
     s.key[i] = it->key;
@@ -2569,6 +2830,7 @@ struct SpecNet {
   std::uint32_t k = 0;
   int tries = 0;
   bool valid = false;  // the old route connects the current pins
+  bool leaves = false;  // its layer group: on other layers it is faster
   enum { Failed, Resolved, Routed } state = Failed;
   GBox box;
   std::vector<std::uint32_t> added, old;
@@ -2601,7 +2863,7 @@ struct Repair {
   Region fence;                                   // change only edges inside
   std::span<const int> margin;                    // per net: GCells searched around the ripped connections; -1: whole region
   const std::vector<float>* base = nullptr;       // as Scope::base
-  enum : std::uint8_t { Stays, StepsAside, Gives };
+  enum : std::uint8_t { Stays, StepsAside, Gives, Again };  // Again: any net, whole, overflow or not
   std::span<const std::uint8_t> giving;           // per net of a layer group, whether it leaves tracks to others: no, by a way hardly longer, or by any way (Priority::asked). Empty: none
   std::span<const std::uint32_t> ends;            // where each chunk ends in the nets (spread_spots()); empty: chunk_nets each
 };
@@ -2650,6 +2912,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   const auto gives = [&](std::uint32_t k) { return repair && !repair->giving.empty() ? repair->giving[k] : std::uint8_t{Repair::Stays}; };
   // Reason to rip up a net: overflow, for a net with priority only among its like.
   const auto leave = [&](int group, std::uint8_t giving, std::uint32_t e) {
+    if (giving == Repair::Again) return true;
     if (group < 0) return bad(e);
     return s.prio.bad(g, group, e, based) || (giving && bad(e) && (giving == Repair::StepsAside || s.prio.wanted(e)));
   };
@@ -2739,7 +3002,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       const int group = s.prio.group(net);
       const std::uint8_t giving = gives(w.k);
       const bool near = crowds && group < 0 && mark_near(g, sc, s.crowds, pins, E);
-      const auto must_fix = [&](std::uint32_t e) { return leave(group, giving, e) && !(near && sc.near[e] == sc.es); };
+      const auto must_fix = [&](std::uint32_t e) { return leave(group, giving, e) && (giving == Repair::Again || !(near && sc.near[e] == sc.es)); };
       w.near.clear();
       if (margin >= 0) {
         pick_connections(
@@ -2754,7 +3017,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       w.valid = !only_overflowed && s.key[static_cast<std::size_t>(net)] == pin_key(pins);
       sc.next_marks();
       for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
-      const Ctx c{g, sc, o, pen, cost, false, near, &s.crowds.share, &s.prio, group, giving ? 1.0f : static_cast<float>(o.layer_group_aside)};
+      const Ctx c{g, sc, o, pen, cost, false, near, &s.crowds.share, &s.prio, group, giving == Repair::StepsAside || giving == Repair::Gives ? 1.0f : static_cast<float>(o.layer_group_aside), s.crit_of(net)};
       bool ok = false;
       if (margin >= 0) {
         const GBox around = box.expanded(margin, g.nx(), g.ny()).intersect(repair->fence.b);
@@ -2762,9 +3025,34 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       } else {
         ok = connect_net(c, pins, kept, F, Mode::Maze, w.added);
       }
+      w.leaves = false;
+      if (ok && o.timing_layer_choice && c.crit && group >= 0 && margin >= 0 && !based && !layer_range(d, net).open() &&
+          (w.added.size() > w.old.size() || std::any_of(w.added.begin(), w.added.end(), [&](std::uint32_t e) { return s.prio.over(g, group, e, sc.estamp[e] == sc.es + 1 ? 0 : 1) > 1e-4f; }))) {
+        // The tracks of its layers are taken: a detour there, or the straight way
+        // on other layers, whichever is faster for its most critical sink.
+        thread_local std::vector<std::uint32_t> other;
+        thread_local std::vector<int> reached;
+        const auto delay = [&](const std::vector<std::uint32_t>& es, float load, float way) {
+          set_depths(g, sc, c.crit->driver, kept, es, reached);
+          float most = 0.0f;
+          for (const auto& [n, x] : c.crit->way)
+            if (sc.nstamp[static_cast<std::size_t>(n)] == sc.ns) most = std::max(most, x * sc.depth[static_cast<std::size_t>(n)]);
+          return load * c.crit->load * static_cast<float>(kept.size() + es.size()) + way * most;
+        };
+        sc.next_net();
+        for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
+        const Ctx c2{g, sc, o, pen, cost, false, false, nullptr, &s.prio, -1, 0.0f, c.crit};
+        const GBox around = box.expanded(margin, g.nx(), g.ny()).intersect(repair->fence.b);
+        if (connect_parts(c2, pins, kept, Region(around, repair->fence.mask, g.nx()), other) &&
+            std::none_of(other.begin(), other.end(), [&](std::uint32_t e) { return static_cast<float>(use[e] + (sc.estamp[e] == sc.es + 1 ? 0 : 1)) > g.cap(e) + 1e-4f; }) &&
+            delay(other, c.crit->load_off, c.crit->way_off) < delay(w.added, 1.0f, 1.0f)) {
+          w.added = other;
+          w.leaves = true;
+        }
+      }
       w.state = ok ? SpecNet::Routed : SpecNet::Failed;
       if (w.state == SpecNet::Failed) return;
-      if (giving == Repair::StepsAside && static_cast<double>(w.added.size()) > static_cast<double>(w.old.size()) + o.layer_group_detour * static_cast<double>(E.size()) &&
+      if (giving == Repair::StepsAside && !w.leaves && static_cast<double>(w.added.size()) > static_cast<double>(w.old.size()) + o.layer_group_detour * static_cast<double>(E.size()) &&
           std::none_of(w.old.begin(), w.old.end(), [&](std::uint32_t e) { return s.prio.bad(g, group, e, based); })) {
         w.state = SpecNet::Resolved;  // too long: the others have to go
         return;
@@ -2795,7 +3083,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       const int group = s.prio.group(net);
       const auto near = [&](std::uint32_t e) { return !w.near.empty() && std::binary_search(w.near.begin(), w.near.end(), e); };
       if (w.state == SpecNet::Routed && only_overflowed &&
-          std::none_of(w.old.begin(), w.old.end(), [&](std::uint32_t e) { return leave(group, gives(w.k), e) && !near(e); }))
+          std::none_of(w.old.begin(), w.old.end(), [&](std::uint32_t e) { return leave(group, gives(w.k), e) && (gives(w.k) == Repair::Again || !near(e)); }))
         w.state = SpecNet::Resolved;
       if (w.state == SpecNet::Resolved) {
         ++st.resolved;
@@ -2814,7 +3102,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
           while (q < w.old.size() && w.old[q] < e) ++q;
           if (q < w.old.size() && w.old[q] == e) continue;
           if (s.grown[e] <= 0) continue;
-          if (group >= 0 ? s.prio.over(g, group, e, 1) > 1e-4f || (gives(w.k) && static_cast<float>(use[e]) + 1.0f - g.cap(e) > 1e-4f)
+          if (group >= 0 && !w.leaves ? s.prio.over(g, group, e, 1) > 1e-4f || ((gives(w.k) == Repair::StepsAside || gives(w.k) == Repair::Gives) && static_cast<float>(use[e]) + 1.0f - g.cap(e) > 1e-4f)
                          : static_cast<float>(use[e]) + 1.0f - g.cap(e) > 1e-4f && !near(e)) {
             conflict = true;
             break;
@@ -2848,6 +3136,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         had_layers = s.layers[at];
         had_stacks.assign(s.stacks.of(net).begin(), s.stacks.of(net).end());
       }
+      if (w.leaves) leave_group(s, net);
       rip(s, net, w.old);
       // Earlier nets of the chunk may have filled a layer.
       bool layered = la && w.layers.size() == w.added.size();
@@ -3010,6 +3299,10 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
   // some iterations, nets of layer groups that have slack to spare leave, too.
   const bool together = s.prio.any() && s.prio.mode != LayerGroupPriority::First;
   const bool may_ask = together && s.ask_slack && o.layer_group_patience > 0;
+  // The slack changes with the routes, and all nets of a path share it: look
+  // again after 2, 5, 11, 23 ... iterations of a full route.
+  const bool look = o.pin_timing && s.ask_pins && !sc.base && !sc.la;
+  int looks = 0, next_look = 2;
   std::vector<std::uint8_t> age(may_ask ? s.g.num_edges() : 0, 0);
   struct Forget {
     Priority& p;
@@ -3058,6 +3351,12 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
                     it, of, patience, best[best.size() - 1 - patience], best.back());
       break;
     }
+    const bool looked = look && looks < o.timing_updates && it >= next_look;
+    if (looked) {
+      ++looks;
+      next_look = 2 * it + 1;
+      set_crit(s, d, o, s.ask_pins(true));
+    }
     // Nets that use an overflowed edge. With local_rrr, each of their
     // connections that overflows is rerouted, within a margin that grows with
     // the times the net was tried: a net must be able to leave a full area,
@@ -3105,7 +3404,18 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
       std::vector<int> pins;
       for (std::size_t n = b * bs; n < std::min(nn, (b + 1) * bs); ++n) {
-        if (s.edges[n].empty() || !any_marked(s.box[n])) continue;
+        if (s.edges[n].empty()) continue;
+        if (looked && sc.who == Scope::All)
+          if (const NetCrit* const q = s.crit_of(static_cast<Id>(n))) {
+            float worst = 0.0f;
+            way_cost(s.g, scratch(s.g), *q, s.edges[n], &worst);
+            if (worst > kDetour) {
+              // A detour that is not worth it any more: the whole net again.
+              parts[b].push_back({static_cast<Id>(n), s.box[n].expanded(o.maze_margin, s.g.nx(), s.g.ny()).intersect(sc.fence.b), -1, s.box[n], Repair::Again});
+              continue;
+            }
+          }
+        if (!any_marked(s.box[n])) continue;
         bool have_pins = false;
         const auto left_alone = [&](std::uint32_t e) {
           if (!crowds || !settled_edge(s.crowds, e)) return false;
@@ -3150,6 +3460,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
       }
     });
     for (std::uint32_t e : marked) s.oflag[e] = 0;
+    const bool timed = !s.crit.empty();
     if (!waiting && std::all_of(parts.begin(), parts.end(), [](const auto& p) { return p.empty(); })) break;  // only at pins
     std::vector<Cand> cs;
     for (auto& p : parts) cs.insert(cs.end(), p.begin(), p.end());
@@ -3166,12 +3477,12 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     std::vector<Id> cand(cs.size());
     std::vector<GBox> wins(cs.size());
     std::vector<int> margins(cs.size());
-    std::vector<std::uint8_t> giving(together ? cs.size() : 0);
+    std::vector<std::uint8_t> giving(together || timed ? cs.size() : 0);
     for (std::size_t k = 0; k < cs.size(); ++k) {
       cand[k] = cs[k].net;
       wins[k] = cs[k].w;
       margins[k] = cs[k].margin;
-      if (together) giving[k] = cs[k].giving;
+      if (!giving.empty()) giving[k] = cs[k].giving;
     }
     const Repair repair{sc.fence, margins, sc.base, giving, ends};
     st.given += static_cast<std::size_t>(std::count(giving.begin(), giving.end(), Repair::Gives));
@@ -3220,6 +3531,8 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   // Before the routes there are go: their timing is better than an estimate.
   std::function<double(Id)> slack;
   if (!quick && o.timing && s.ask_slack) slack = s.ask_slack();
+  NetTimings timing;
+  if (!quick && o.pin_timing && s.ask_pins) timing = s.ask_pins(false);
   if (!quick) warn_grid_options(design, o, grid);
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
@@ -3240,6 +3553,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.stacks.clear();
   if (quick) s.prio = {};
   else set_groups(s, design, o, slack);
+  set_crit(s, design, o, timing);
   s.macro_key = macro_key(design);
   s.obs_key = obs_key(design, s.g.stack());
   s.trial = false;
@@ -3339,7 +3653,8 @@ void pattern_stage(GlobalRouter::State& s, const Design& design, const GlobalRou
         const std::size_t n = static_cast<std::size_t>(order[k]);
         pin_nodes(s, design, order[k], pins);
         sc.next_net();
-        const Ctx c{s.g, sc, o, pen0, nullptr, false, false, nullptr, &s.prio, s.prio.group(order[k]), 1.0f};
+        const NetCrit* const crit = s.crit_of(order[k]);
+        const Ctx c{s.g, sc, o, pen0, nullptr, false, false, nullptr, &s.prio, s.prio.group(order[k]), 1.0f, crit, crit ? crit->mix(crit->top) : 1.0f};
         auto& E = s.edges[n];
         if (steiner) {
           NetTree t = known && n < s.trees.key.size() && s.trees.key[n] == s.key[n]
@@ -3351,7 +3666,7 @@ void pattern_stage(GlobalRouter::State& s, const Design& design, const GlobalRou
           np += static_cast<std::size_t>(t.steiner_points());
           pattern_route_tree(c, pins, t, E);
         } else if (o.pattern_overlap) {
-          pattern_route_tree(c, pins, spanning_tree(tree_points(s.g, pins)), E);
+          pattern_route_tree(c, pins, crit && crit->top > kDirect ? timing_tree(s.g, pins, *crit) : spanning_tree(tree_points(s.g, pins)), E);
         } else {
           connect_net(c, pins, {}, Region(s.full()), Mode::Pattern, E);
         }
@@ -3464,6 +3779,10 @@ std::size_t shorten_stage(GlobalRouter::State& s, const Design& d, const GlobalR
         }
         if (!changed) return;
         const auto& E = s.edges[n];
+        // Less wire, but not for longer ways to critical sinks.
+        if (const NetCrit* const q = s.crit_of(nets[lo + i]);
+            q && q->top > kDirect && way_cost(g, sc, *q, route) - way_cost(g, sc, *q, E) > static_cast<float>(E.size() - route.size()))
+          return;
         std::set_difference(E.begin(), E.end(), route.begin(), route.end(), std::back_inserter(w.old));
         std::set_difference(route.begin(), route.end(), E.begin(), E.end(), std::back_inserter(w.added));
       });
@@ -3499,6 +3818,15 @@ std::size_t shorten_stage(GlobalRouter::State& s, const Design& d, const GlobalR
   return saved;
 }
 
+/// Critical nets choose their layers before the others that may go anywhere (GlobalRouterOptions::timing_layers).
+void layers_by_crit(const GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, std::vector<Id>& order) {
+  if (s.crit.empty() || o.timing_layers <= 0.0) return;
+  std::stable_partition(order.begin(), order.end(), [&](Id a) {
+    const NetCrit* const q = s.crit_of(a);
+    return !layer_range(d, a).open() || s.prio.group(a) >= 0 || (q && q->load + q->top >= o.timing_layers * o.timing_balance);
+  });
+}
+
 /// Puts all routes on layers. Nets that gain most from the low layers, with
 /// many pins for little wire, choose first. Then layer_passes more rounds, in
 /// which each net chooses again next to all others. Nets go in chunks: those
@@ -3523,6 +3851,7 @@ void layer_stage(GlobalRouter::State& s, const Design& d, const GlobalRouterOpti
   std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) { return score[static_cast<std::size_t>(a)] < score[static_cast<std::size_t>(b)]; });
   // Those that have to stay on some layers go before all others.
   std::stable_partition(order.begin(), order.end(), [&](Id a) { return !layer_range(d, a).open() || s.prio.group(a) >= 0; });
+  layers_by_crit(s, d, o, order);
   std::vector<std::vector<std::uint8_t>> out(kChunk);
   std::vector<std::vector<std::uint32_t>> through(kChunk);  // the net's stacks with those layers
   const bool stacked = counts_stacks(g);
@@ -4216,6 +4545,19 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
 
   // Only now, for a net that joins a group: the overflow kept above is that of the group without it.
   for (Id n : nets) set_group(s, design, n, slack);
+  if (!opts_.pin_timing || !s.ask_pins) s.crit.clear();
+  else if (!nets.empty()) {
+    const NetTimings timing = s.ask_pins(false);
+    if (!timing) s.crit.clear();
+    else if (s.crit.empty()) set_crit(s, design, opts_, timing);
+    else
+      par::parallel_for(0, nets.size(), 256, [&](std::size_t lo, std::size_t hi) {
+        for (std::size_t k = lo; k < hi; ++k) {
+          NetTiming t;
+          s.crit[static_cast<std::size_t>(nets[k])] = timing(nets[k], t) ? make_crit(s, design, opts_, nets[k], t) : nullptr;
+        }
+      });
+  }
   if (s.prio.any()) std::stable_partition(nets.begin(), nets.end(), [&](Id n) { return s.prio.group(n) >= 0; });
 
   // Reroute the selected nets (maze, layers inline).
@@ -4341,6 +4683,7 @@ RerouteResult GlobalRouter::reroute_region(const Design& design, const Rect& are
 }
 
 void GlobalRouter::set_timing(std::function<std::function<double(Id)>()> slack) { st_->ask_slack = std::move(slack); }
+void GlobalRouter::set_pin_timing(std::function<NetTimings(bool)> ask) { st_->ask_pins = std::move(ask); }
 
 bool GlobalRouter::route_is_current(const Design& design, Id net) const {
   const State& s = *st_;
@@ -4730,28 +5073,19 @@ std::vector<std::vector<float>> first_usage(const Design& d, const GlobalRouter:
 
 }  // namespace
 
-RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function<bool(Id)>& clock) const {
-  const State& s = *st_;
-  if (!s.routed) {
-    const BinGrid g = gcell_grid(design);
-    return build_route_usage(design, usage_options(opts_, g));
-  }
+namespace {
+bool has_unassigned(const GlobalRouter::State& s) {
+  return std::any_of(s.layers.begin(), s.layers.end(), [](const auto& v) { return std::find(v.begin(), v.end(), kNoLayer) != v.end(); });
+}
+
+/// Tracks that the routes take on each layer and GCell, from the state of the
+/// router alone. Layers without wires are left empty.
+std::vector<std::vector<float>> gcell_demand(const GlobalRouter::State& s) {
   const RouteGraph& g = s.g;
-  RouteUsage3D u;
-  u.grid = g.grid();
-  u.stack = g.stack();
-  u.capacity = g.gcell_capacity();
-  const int L = g.num_layers();
-  const int nx = g.nx(), ny = g.ny();
-  const std::size_t ng = g.num_nodes();
-  u.demand.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
-  u.first = first_usage(design, s, clock);
-  u.wirelength.assign(static_cast<std::size_t>(L), 0.0);
+  const int L = g.num_layers(), nx = g.nx(), ny = g.ny();
   // Layer use of each edge. Edges without a layer (layer assignment off)
   // count on their direction's lowest layer.
-  const bool any_unassigned = std::any_of(s.layers.begin(), s.layers.end(), [](const auto& v) {
-    return std::find(v.begin(), v.end(), kNoLayer) != v.end();
-  });
+  const bool any_unassigned = has_unassigned(s);
   std::vector<std::vector<std::int32_t>> extra;
   if (any_unassigned) {
     extra.assign(static_cast<std::size_t>(L), std::vector<std::int32_t>(g.num_edges(), 0));
@@ -4765,13 +5099,15 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function
   auto use_l = [&](int l, std::uint32_t e) -> double {
     return any_unassigned ? extra[static_cast<std::size_t>(l)][e] : g.layer_use(l, e);
   };
+  std::vector<std::vector<float>> demand(static_cast<std::size_t>(L));
   par::parallel_for_each(0, static_cast<std::size_t>(L), [&](std::size_t li) {
     const int l = static_cast<int>(li);
     const LayerInfo& inf = g.stack().layers[li];
     if (!inf.routable) return;
     const bool in_h = std::find(g.h_layers().begin(), g.h_layers().end(), l) != g.h_layers().end();
     const bool in_v = std::find(g.v_layers().begin(), g.v_layers().end(), l) != g.v_layers().end();
-    auto& dem = u.demand[li];
+    auto& dem = demand[li];
+    dem.assign(g.num_nodes(), 0.0f);
     for (int y = 0; y < ny; ++y)
       for (int x = 0; x < nx; ++x) {
         double d = 0.0;
@@ -4793,6 +5129,57 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function
         dem[g.node(x, y)] = static_cast<float>(d);
       }
   });
+  return demand;
+}
+}  // namespace
+
+std::shared_ptr<const TrackFill> GlobalRouter::track_fill() const {
+  const State& s = *st_;
+  if (!s.routed) return nullptr;
+  const RouteGraph& g = s.g;
+  auto out = std::make_shared<TrackFill>();
+  out->grid = g.grid();
+  const std::vector<std::vector<float>> demand = gcell_demand(s);
+  out->share.resize(demand.size());
+  out->wires.resize(demand.size());
+  out->tracks.resize(demand.size());
+  par::parallel_for_each(0, demand.size(), [&](std::size_t l) {
+    if (demand[l].empty()) return;
+    const LayerInfo& li = g.stack().layers[l];
+    const double all = static_cast<double>(li.dir == LayerDir::Horizontal ? g.grid().bin_height() : g.grid().bin_width()) / li.pitch;
+    out->tracks[l] = all;
+    auto &share = out->share[l], &wires = out->wires[l];
+    share.resize(demand[l].size());
+    wires.resize(demand[l].size());
+    const auto part = [&](double tracks) { return static_cast<std::uint8_t>(std::lround(255.0 * std::clamp(tracks / all, 0.0, 1.0))); };
+    for (std::size_t i = 0; i < share.size(); ++i) {
+      const double blocked = std::max(0.0, all - static_cast<double>(g.gcell_capacity()[l][i]));
+      wires[i] = part(static_cast<double>(demand[l][i]));
+      share[i] = part(blocked + static_cast<double>(demand[l][i]));
+    }
+  });
+  return out;
+}
+
+RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function<bool(Id)>& clock) const {
+  const State& s = *st_;
+  if (!s.routed) {
+    const BinGrid g = gcell_grid(design);
+    return build_route_usage(design, usage_options(opts_, g));
+  }
+  const RouteGraph& g = s.g;
+  RouteUsage3D u;
+  u.grid = g.grid();
+  u.stack = g.stack();
+  u.capacity = g.gcell_capacity();
+  const int L = g.num_layers();
+  const std::size_t ng = g.num_nodes();
+  u.demand.assign(static_cast<std::size_t>(L), std::vector<float>(ng, 0.0f));
+  u.first = first_usage(design, s, clock);
+  u.wirelength.assign(static_cast<std::size_t>(L), 0.0);
+  std::vector<std::vector<float>> demand = gcell_demand(s);
+  for (std::size_t l = 0; l < demand.size(); ++l)
+    if (!demand[l].empty()) u.demand[l] = std::move(demand[l]);
   // Vias per cut and GCell.
   const int ncut = std::max(0, L - 1);
   u.vias.assign(static_cast<std::size_t>(ncut), std::vector<std::uint32_t>(ng, 0));
@@ -4823,7 +5210,7 @@ RouteUsage3D GlobalRouter::route_usage(const Design& design, const std::function
   u.via_count = std::move(vc);
   u.num_segments = nedges.load();
   u.source = "hermes global router (pattern + negotiated A* rip-up and reroute, greedy layer assignment)";
-  u.layers_estimated = any_unassigned;
+  u.layers_estimated = has_unassigned(s);
   return u;
 }
 
@@ -4909,6 +5296,13 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
            "Nets with a layer range (a layer group) get the tracks of their layers before other nets: together = all nets are routed at once, the others make way; first = in a pass of their own before the others; off = no priority")
       .shorts({"layer_group_priority"});
   o.user("timing", &R::timing, "Timing-aware routing, if a timing engine is on: the nets that fail their timing most come first, on short ways and with the first choice of layers").shorts({"timing_routes"});
+  o.user("pin_timing", &R::pin_timing, "Timing-aware routing per connection, if a timing engine is on (alone or with gr.user.timing): critical sinks are connected first and close to the driver, and critical connections avoid detours").shorts({"timing_pins"});
+  o.user("timing_balance", &R::timing_balance, "With pin_timing: how much wire and overflow timing may cost; 0 = none, 1 = critical connections do not look at congestion", OptionRange{0, 1});
+  o.debug("timing_reach", &R::timing_reach, "With pin_timing: a sink is critical if a detour of this many GCells would make it fail", OptionRange{0.1, 1e6});
+  o.debug("timing_at_zero", &R::timing_at_zero, "With pin_timing: criticality of a sink with slack 0; those that fail get up to 1", OptionRange{0, 1});
+  o.user("timing_layer_choice", &R::timing_layer_choice, "With pin_timing: where the layers of a critical net with a layer range are full, it takes other layers if that is faster than a detour");
+  o.debug("timing_layers", &R::timing_layers, "With pin_timing: nets with a sink at least this critical choose their layers before others; 0 = no", OptionRange{0, 1});
+  o.debug("timing_updates", &R::timing_updates, "With pin_timing: how often rip-up and reroute asks for the slack again, at most", at_least(0));
   o.debug("timing_share", &R::timing_share, "Timing-aware routing: at most this share of all nets comes first, worst slack first", OptionRange{0, 1});
   o.debug("layer_group_patience", &R::layer_group_patience, "With a timing engine: iterations a net that fails its timing stays on an overflowed edge before nets of layer groups with spare slack leave it; 0 = never", at_least(0));
   o.debug("layer_group_spare_slack", &R::layer_group_spare_slack, "Slack from which on such a net may leave, ps", at_least(0));

@@ -42,6 +42,9 @@ class WireSource {
                          std::vector<ViaShape>& vias) const = 0;
   /// Name of the layer with the index that the wires use.
   virtual std::string_view layer_name(int layer) const = 0;
+  /// What surrounds the wires, for the capacitance to their neighbors. It
+  /// stays as it is until the next StaEngine::set_wires(). Null: not known.
+  virtual std::shared_ptr<const TrackFill> track_fill() const { return nullptr; }
 };
 
 /// Slack of all endpoints together, ps. Negative slack is a violation.
@@ -125,6 +128,8 @@ struct TimingOptions {
   std::string wire_rc;               ///< Tcl file with set_layer_rc / set_wire_rc lines.
   double wire_res_kohm_per_um = 0.0; ///< > 0: instead of the values in wire_rc or the LEF.
   double wire_cap_ff_per_um = 0.0;
+  std::string extraction_rules;      ///< OpenRCX rules file: capacitance by the distance to other wires.
+  bool coupling = true;              ///< With extraction_rules: routed wires get the capacitance that fits how full the tracks around them are.
   bool routed_wires = true;          ///< Use the global routes where there are any.
   bool hold = false;                 ///< Hold checks as well.
   // Any engine.

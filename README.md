@@ -749,6 +749,34 @@ comes through `GlobalRouter::set_timing()`, from the routes there were before or
 from estimated wires. Without an engine, or with no net that fails, the routes
 are the same as with the option off.
 
+**Timing per connection** (`gr.user.pin_timing`, off by default; short name
+`timing_pins`). With a timing engine that has a `TimingModel`, every sink gets a
+criticality from 0 to 1: 0.8 (`gr.debug.timing_at_zero`) at slack 0, up to 1 for the
+worst one, and falling to 0 for a sink that can take a detour of
+`gr.debug.timing_reach` (20) GCells before it fails. How many ps a um costs comes
+from the driver's strength, the load and the wire's resistance and capacitance.
+
+- *Net shape.* Critical sinks are connected first, from the driver. A longer way
+  from the driver counts as much as the wire's resistance is worth there, so a
+  strong driver on a short net still gets the shortest tree. The other sinks
+  join where it takes least wire.
+- *Cost.* A GCell costs `1 + (1 - timing_balance * criticality) * congestion`:
+  critical connections go straight, the others make way. It is the same for
+  nets with and without a layer range. `gr.user.timing_balance` (0.7) is the balance:
+  0 gives the routes without timing, 1 lets the worst connection ignore congestion.
+- *Slack again.* All nets of a path share its slack. After 2, 5, 11, 23 ... rounds of
+  rip-up and reroute (at most `gr.debug.timing_updates`) the engine looks at the routes
+  as they are, with average layers, and nets that are critical now and make a
+  detour are routed again.
+- *Layers.* Nets with failing sinks choose their layers before others
+  (`gr.debug.timing_layers`). Where the layers of a critical net with a layer range are
+  full, it takes a detour on them or the straight way on other layers,
+  whichever is faster (`gr.user.timing_layer_choice`).
+
+It works alone or together with `gr.user.timing`. The result does not depend on the
+number of threads. The router learns all of this through
+`GlobalRouter::set_pin_timing()`.
+
 **Shorter wires.** After that, one round (`gr.user.shorten_passes`) takes out each
 connection of the nets that are longer than the half-perimeter of their pins
 and joins the two parts again by the shortest way over free tracks, from any
@@ -851,6 +879,7 @@ In the option file, or in the design's `hermes.inputs` (the option file wins):
 sta.user.liberty = ["lib/*.lib.gz", "ram.lib"]     lib lib/*.lib.gz
 sta.user.sdc = "design.sdc"                        sdc design.sdc
 sta.user.wire_rc = "setRC.tcl"                     rc  setRC.tcl
+sta.user.extraction_rules = "rcx_patterns.rules"   rcx rcx_patterns.rules
 ```
 
 `wire_rc` has `set_layer_rc` and `set_wire_rc` lines as in OpenROAD's platform
@@ -858,6 +887,27 @@ files. Without it the resistance and capacitance of the LEF layers count;
 `sta.user.wire_res_kohm_per_um` and `wire_cap_ff_per_um` give one value for all
 wires that are not routed yet. In the manifest these files do not turn timing
 on; that is `sta.user.engine`.
+
+### Capacitance by congestion
+
+A layer has one capacitance per um in `wire_rc` and in the LEF, but most of it
+is coupling to the wires next to it. With `sta.user.extraction_rules`, a rules
+file of OpenROAD's extractor (OpenRCX), the capacitance of a wire follows how
+full the tracks around it are:
+
+* The file has the capacitance per layer by the distance to the next wire, with
+  metal on the layers below and above.
+* The congestion map of the routes says which share u of the tracks is taken in
+  each GCell. The nearest wire on a side is k tracks away with probability
+  u (1 - u)^(k - 1); a layer below or above is there with probability u.
+* Nets without a route yet get the mean of the layers, more or less of it by
+  where they are, so an optimizer does not plan with too little.
+
+`sta.user.coupling = false` turns it off. Without a rules file, before a route,
+and for layers the file does not have, everything is as before: one capacitance
+per um. Resistance does not change. Widths of non-default rules get the
+capacitance of the default width. The map stays as it is until the routes
+change, so an incremental update still gives what a full one gives.
 
 ### Model
 

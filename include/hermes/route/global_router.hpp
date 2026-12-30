@@ -173,6 +173,29 @@ struct GlobalRouterOptions {
   /// Their slack is that of the routes before, or an estimate.
   bool timing = false;
   double timing_share = 0.15;
+  /// Timing per connection, with set_pin_timing(); with or without `timing`.
+  /// Every sink gets a criticality from 0 to 1, from its slack and from the ps
+  /// that a longer wire costs there. A net with critical sinks connects them
+  /// first, close to the driver, and cares the less about congestion the more
+  /// critical a connection is.
+  bool pin_timing = false;
+  /// How much wire and overflow timing may cost, 0 to 1. A connection's cost per
+  /// GCell is 1 + (1 - timing_balance * criticality) * congestion. 0: the
+  /// routes without timing.
+  double timing_balance = 0.7;
+  /// A sink is critical if this many GCells of detour would make it fail, the
+  /// more the fewer it takes.
+  double timing_reach = 20.0;
+  /// Criticality of a sink with slack 0; those that fail get up to 1.
+  double timing_at_zero = 0.8;
+  /// At most this many times, rip-up and reroute asks for the slack again, on the routes
+  /// as they are, and takes back detours of nets that are critical now.
+  int timing_updates = 6;
+  /// Nets with a sink at least this critical choose their layers before others. 0: no.
+  double timing_layers = 0.8;
+  /// Where the layers of a critical net with a layer range are full: a detour on
+  /// them or the direct way on others, whichever is faster. Off: its layers.
+  bool timing_layer_choice = true;
   int max_iterations = 100;         ///< Rip-up and reroute iterations (full route).
   int maze_margin = 8;              ///< GCells added around a connection's box for the A* search.
   /// Rip up and reroute only the connections of a net (its wire between two
@@ -232,6 +255,22 @@ struct GlobalRouterOptions {
 
   bool operator==(const GlobalRouterOptions&) const = default;
 };
+
+/// What the router has to know about the timing of a net, from any engine.
+struct NetTiming {
+  Id driver = kInvalidId;    ///< Pin.
+  double load_ps = 0.0;      ///< What a um more of its wire costs all sinks, by the load of the driver.
+  struct Sink {
+    Id pin = kInvalidId;
+    double slack = 0.0;      ///< ps
+    double path_ps = 0.0;    ///< What a um more between the driver and this sink costs it besides, by the resistance.
+  };
+  /// For a net with a layer range: how many times as much both are on other layers.
+  double load_off = 1.0, path_off = 1.0;
+  std::vector<Sink> sinks;   ///< Those with a constraint.
+};
+/// Fills in a net, from many threads; false: no timing there.
+using NetTimings = std::function<bool(Id net, NetTiming& out)>;
 
 struct GlobalRouteResult {
   double total_overflow = 0.0;      ///< 2-D edge overflow, tracks.
@@ -370,6 +409,11 @@ class GlobalRouter {
   /// `slack` returns a function from net to slack in ps that many threads can
   /// call. Asked for when a route starts (timing) and when overflow stays. Null: no timing.
   void set_timing(std::function<std::function<double(Id)>()> slack);
+  /// Where the router learns the timing of pins, for pin_timing. Asked when a
+  /// route starts, for the routes there are or an estimate, and with `draft`
+  /// during rip-up and reroute: net_shapes() then gives the routes as they
+  /// are at that moment, whose layers mean nothing yet. Null: no timing.
+  void set_pin_timing(std::function<NetTimings(bool draft)> ask);
   /// The routes match the design's pins and macros, and the options that make
   /// the grid and its capacity.
   bool routes_current(const Design& design) const;
@@ -433,6 +477,9 @@ class GlobalRouter {
   /// router's grid.
   /// `clock`: nets that count in RouteUsage3D::first besides those with layers.
   RouteUsage3D route_usage(const Design& design, const std::function<bool(Id)>& clock = nullptr) const;
+  /// How full the tracks of each layer are with wires, vias and what blocks
+  /// them, for the timing engine. Null before a route.
+  std::shared_ptr<const TrackFill> track_fill() const;
 
  public:
   struct State;  ///< Implementation (src/route/global_router.cpp).

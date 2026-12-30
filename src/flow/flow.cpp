@@ -164,7 +164,7 @@ std::string flow_options_json(const FlowOptions& o) {
   j.kv("pg_mar_factor", o.router.pg_mar_factor).kv("routing_blockages", o.router.routing_blockages);
   j.kv("stacked_via_tracks", o.router.stacked_via_tracks);
   j.kv("direct_pin_connection_gcells", o.router.direct_pin_connection_gcells).kv("direct_pin_connection_length", o.router.direct_pin_connection_length).kv("direct_pin_connection_in_dbu", o.router.direct_pin_connection_in_dbu);
-  j.kv("timing", o.router.timing).kv("layer_group_priority", o.router.layer_group_priority == LayerGroupPriority::Off ? "off" : o.router.layer_group_priority == LayerGroupPriority::First ? "first" : "together");
+  j.kv("timing", o.router.timing).kv("pin_timing", o.router.pin_timing).kv("timing_balance", o.router.timing_balance).kv("layer_group_priority", o.router.layer_group_priority == LayerGroupPriority::Off ? "off" : o.router.layer_group_priority == LayerGroupPriority::First ? "first" : "together");
   j.kv("max_iterations", o.router.max_iterations).kv("stall_iterations", o.router.stall_iterations);
   j.kv("stall_min_gain", o.router.stall_min_gain).kv("chunk_nets", o.router.chunk_nets).kv("max_chunk_nets", o.router.max_chunk_nets).kv("nets_per_spot", o.router.nets_per_spot);
   j.end_object();
@@ -176,7 +176,7 @@ std::string flow_options_json(const FlowOptions& o) {
     j.key("liberty").begin_array();
     for (const std::string& f : o.timing.liberty) j.value(f);
     j.end_array();
-    j.kv("sdc", o.timing.sdc).kv("wire_rc", o.timing.wire_rc);
+    j.kv("sdc", o.timing.sdc).kv("wire_rc", o.timing.wire_rc).kv("extraction_rules", o.timing.extraction_rules).kv("coupling", o.timing.coupling);
     j.kv("wire_res_kohm_per_um", o.timing.wire_res_kohm_per_um).kv("wire_cap_ff_per_um", o.timing.wire_cap_ff_per_um);
     j.kv("routed_wires", o.timing.routed_wires).kv("hold", o.timing.hold);
   }

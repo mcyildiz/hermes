@@ -268,7 +268,7 @@ void test_wire_delay() {
   DriverLoad load;
   std::vector<float> tau;
   s.pins = {{{0, 0}, {0, 0}}, {{60000, 40000}, {5, 5}}};
-  estimated_net(s, {rc.res, rc.cap, rc.pin_res}, 0.001, load, tau);
+  estimated_net(s, {rc.res, rc.cap, rc.pin_res}, nullptr, 0.001, load, tau);
   CHECK_NEAR(load.total(0), 25, 1e-3);
   CHECK_NEAR(tau[0], 1.0 * (10 + 5), 1e-3);
   CHECK(load.effective(0, 1) < load.effective(0, 100) && load.effective(0, 1e6) < 25.001f && load.effective(0, 1e6) > 24.9f);
@@ -299,13 +299,13 @@ void test_wire_delay() {
   ViaShape b = v;
   b.at = {30000, 0};
   s.vias.push_back(b);
-  CHECK(routed_net(s, rc, layer, 0.001, load, tau));
+  CHECK(routed_net(s, rc, layer, nullptr, 0.001, load, tau));
   CHECK_NEAR(load.total(0), 27, 1e-3);
   // To the branch: 30 um before all other capacitance; half of its own.
   CHECK_NEAR(tau[2], 0.3 * (3 + 2 + 6 + 8 + 5), 1e-3);
   CHECK_NEAR(tau[0], tau[2] + 0.3 * (3 + 8 + 5) + 0.5 * (8 + 5) + 0.4 * (4 + 5), 1e-3);
   s.vias.clear();
-  CHECK(!routed_net(s, rc, layer, 0.001, load, tau));  // the layers do not meet
+  CHECK(!routed_net(s, rc, layer, nullptr, 0.001, load, tau));  // the layers do not meet
 }
 
 // --- Graph ----------------------------------------------------------------------------------
@@ -673,6 +673,138 @@ void test_flow_with_files() {
   fs::remove_all(dir);
 }
 
+// --- Capacitance by what is around a wire --------------------------------------------------------------
+
+/// Three layers, pitch 100 and width 40. Rules: next to a wire 60 away 0.1 fF
+/// per um and side, further away less; more ground with metal below or above.
+std::vector<RoutingLayer> three_layers() {
+  std::vector<RoutingLayer> layers(3);
+  for (std::size_t i = 0; i < 3; ++i) {
+    layers[i].name = "M" + std::to_string(i + 1);
+    layers[i].dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+    layers[i].pitch = 100;
+    layers[i].width = 40;
+    layers[i].spacing = 60;
+  }
+  return layers;
+}
+std::string three_layer_rules() {
+  std::string t = "Extraction Rules for OpenRCX\n\nLayerCount 4\nMetal 1 RESOVER 0\nDIST count 1 width 0.04\n0 0 0 0.03\nEND DIST\n";
+  const auto table = [&](const std::string& head, double ground) {
+    t += head + "\nDIST count 3 width 0.08\n0.06 1 1 0.01\n0.16 1 1 0.01\n0.3 1 1 0.01\nEND DIST\n";  // another width
+    t += std::format("DIST count 3 width 0.04\n0.06 {} {} 0.01\n0.16 {} {} 0.01\n0.26 0 {} 0.01\nEND DIST\n\n", 8e-5, 2e-5, 3e-5, ground, ground + 1e-5);
+  };
+  for (int l = 1; l <= 3; ++l) {
+    for (int b = 0; b < l; ++b) {
+      table(std::format("Metal {} OVER {}", l, b), b ? 3e-5 : 2e-5);
+      for (int a = l + 1; a <= 4; ++a) table(std::format("Metal {} OVER {} UNDER {}", l, b, a), b ? 5e-5 : 4e-5);
+    }
+    table(std::format("Metal {} DIAGUNDER 4", l), 9.0);
+  }
+  return t;
+}
+
+void test_coupling() {
+  Netlist n = random_logic(1500, 2);
+  n.d.set_dbu_per_micron(1000);
+  n.d.set_routing_layers(three_layers());
+  const WireCapTables t(three_layer_rules(), "rules", n.d);
+  const auto cap = [&](int l, std::vector<float> fill) { return static_cast<double>(t.cap(l, fill)); };
+  CHECK_NEAR(cap(1, {0, 0, 0}), 2 * 0.03, 1e-5);     // alone above the substrate
+  CHECK_NEAR(cap(1, {0, 1, 0}), 2 * 0.10, 1e-5);     // a neighbor on both sides
+  CHECK_NEAR(cap(1, {0, 0.5f, 0}), 2 * (0.5 * 0.1 + 0.25 * 0.05 + 0.25 * 0.03), 1e-4);
+  CHECK_NEAR(cap(1, {1, 0, 0}), 2 * 0.04, 1e-5);     // a full layer below shields the substrate
+  CHECK_NEAR(cap(1, {1, 0, 1}), 2 * 0.06, 1e-5);
+  CHECK_NEAR(cap(1, {0.5f, 0, 0.5f}), 2 * 0.25 * (0.06 + 0.04 + 0.05 + 0.03), 1e-5);
+  for (int i = 0; i < 20; ++i) CHECK(cap(1, {0, static_cast<float>(i) / 20, 0}) < cap(1, {0, static_cast<float>(i + 1) / 20, 0}));
+  CHECK(cap(5, {0, 0, 0}) < 0);
+  CHECK(throws([&] { WireCapTables("Metal 1 OVER 0\nDIST count 1 width 0.04\n0.1 x 1 1\n", "rules", n.d); }, "rules:3: expected a number"));
+  CHECK(throws([&] { WireCapTables("Metal 7 OVER 0\nDIST count 1 width 0.04\n0.1 1 1 1\nEND DIST\n", "rules", n.d); }, "no capacitance rules"));
+
+  // A wire through GCells that are full, empty and full.
+  TrackFill fill;
+  fill.grid = BinGrid({0, 0, 3000, 1000}, 3, 1);
+  fill.share = {{255, 0, 255}, {}, {0, 0, 0}};
+  fill.wires = {{255, 0, 0}, {}, {0, 0, 0}};
+  fill.tracks = {10, 0, 10};
+  const std::vector<int> same{0, 1, 2};
+  const WireCapMap m(t, fill, same);
+  CHECK_NEAR(m.wire(0, {500, 100}, {2100, 100}, 1e-3), 0.6 * 0.20 + 1.0 * 0.06, 2e-3);
+  CHECK(m.wire(0, {2100, 100}, {500, 100}, 1e-3) == m.wire(0, {500, 100}, {2100, 100}, 1e-3));
+  CHECK(m.wire(1, {500, 100}, {500, 900}, 1e-3) < 0 && m.wire(9, {0, 0}, {1, 0}, 1e-3) < 0);
+
+  CHECK_NEAR(m.mean(0), 0.20, 1e-3);  // all wires are in the first GCell
+  CHECK_NEAR(m.mean(), 0.20, 1e-3);
+  CHECK(m.mean(1) < 0);
+  CHECK_NEAR(m.factor({100, 100}, {200, 300}), 1.0, 1e-3);
+  CHECK_NEAR(m.factor({500, 100}, {1500, 100}), (0.5 * 0.20 + 0.5 * 0.06) / 0.20, 5e-3);
+  CHECK(m.factor({500, 100}, {1500, 700}) == m.factor({1500, 700}, {500, 100}));
+
+  // In the flow.
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / std::format("hermes_rcx_test_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+  fs::create_directories(dir);
+  std::ofstream(dir / "small.lib") << small_library();
+  std::ofstream(dir / "x.sdc") << kRandomSdc;
+  std::ofstream(dir / "x.rules") << three_layer_rules();
+  n.d.set_tracking(true);
+  n.d.set_row_height(1000);
+  n.d.flush();
+  FlowEngines eng;
+  eng.timing.engine = "graph";
+  eng.timing.liberty = {(dir / "small.lib").string()};
+  eng.timing.sdc = (dir / "x.sdc").string();
+  eng.timing.wire_cap_ff_per_um = 0.1;
+  eng.timing.wire_res_kohm_per_um = 0.02;
+  eng.timing.hold = true;
+  eng.timing.incremental_share = 0.5;
+  const TimingStepResult before = time_design(n.d, eng);
+  global_route_design(n.d, eng);
+  const TimingStepResult plain = time_design(n.d, eng);
+  eng.timing.extraction_rules = (dir / "x.rules").string();
+  const TimingStepResult with = time_design(n.d, eng);
+  CHECK(with.model.find("coupling") != std::string::npos && plain.model.find("coupling") == std::string::npos);
+  CHECK(with.tns_ps != plain.tns_ps);
+  eng.timing.coupling = false;
+  CHECK(time_design(n.d, eng).tns_ps == plain.tns_ps);
+  eng.timing.coupling = true;
+  // One engine that follows the changes against a new one, on the same routes.
+  const auto slacks = [&](StaEngine& s) {
+    std::vector<double> v{s.tns(), s.summary(true).tns};
+    for (std::size_t p = 0; p < n.d.num_pins(); ++p) v.push_back(s.pin_slack(static_cast<Id>(p)));
+    return v;
+  };
+  StaEngine* sta = eng.sta(n.d);
+  sta->attach(n.d);
+  sta->update(n.d);
+  std::mt19937 rng(5);
+  for (int round = 0; round < 8; ++round) {
+    for (int i = 0; i < 1 + round * 5; ++i) n.d.move_cell(static_cast<Id>(rng() % n.d.num_cells()), {static_cast<Dbu>(rng() % 200000), static_cast<Dbu>(rng() % 200000)});
+    n.d.flush();
+    if (round % 2) global_route_design(n.d, eng, RouteMode::Incremental);
+    sta = eng.sta(n.d);
+    sta->update(n.d);
+    CHECK(static_cast<GraphSta*>(sta)->last_update().full == (round % 2 == 1));
+    const std::vector<double> kept = slacks(*sta);
+    // Turned off and on: made again, for the same routes.
+    sta->detach();
+    eng.timing.coupling = false;
+    eng.sta(n.d);
+    eng.timing.coupling = true;
+    sta = eng.sta(n.d);
+    sta->update(n.d);
+    CHECK(slacks(*sta) == kept);
+    sta->attach(n.d);
+    sta->update(n.d);
+  }
+  sta->detach();
+  eng.timing.routed_wires = false;
+  eng.timing.coupling = true;
+  CHECK(time_design(n.d, eng).model.find("coupling") == std::string::npos);
+  CHECK(before.ran);
+  fs::remove_all(dir);
+}
+
 void test_options() {
   Config c;
   c.set("sta.user.engine", "graph", "test");
@@ -701,6 +833,7 @@ int main(int argc, char** argv) {
       {"threads", test_threads},
       {"engines", test_engines},
       {"flow_with_files", test_flow_with_files},
+      {"coupling", test_coupling},
       {"options", test_options},
   };
   const char* only = argc > 1 ? argv[1] : nullptr;

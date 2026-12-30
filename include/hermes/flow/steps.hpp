@@ -113,6 +113,8 @@ struct LegalizeStepOptions {
   bool hard_blockages = true;  ///< See CellLegalizerOptions::hard_blockages.
   bool detailed_placement = true;  ///< Then shorten wires (see hermes::detailed_placement()).
   DetailedPlacementOptions detailed;  ///< Its options; the cells and the fence come from below.
+  bool detailed_timing = true;  ///< Look at slack too, if `eng` has a timing engine (PlacerOptions::detailed_timing).
+  TimingPriceOptions timing_price;
   /// Non-empty: only std cells wholly inside this rectangle move, and only
   /// they are checked and counted in the HPWL (see region::Scope).
   Rect fence{};
@@ -133,6 +135,8 @@ struct LegalizeStepResult {
 /// Legalizes the current placement (macros, then std cells). Keeps the
 /// router's routes: the next global route updates them incrementally.
 LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& opts = {});
+/// The same with eng.timing for detailed placement (not in a fence).
+LegalizeStepResult legalize_design(Design& design, FlowEngines& eng, LegalizeStepOptions opts);
 
 struct IncrementalPlaceStepResult {
   IncrementalPlaceResult place;

@@ -1250,6 +1250,45 @@ void test_update_follows_design_changes() {
   r.detach();
 }
 
+/// Nets with a layer range: kept to it by a full route and by an update.
+void test_net_layer_range() {
+  Design d = make(8000);
+  d.set_tracking(true);
+  GlobalRouter r(opts());
+  r.attach(d);
+  r.route(d);
+  const int top = r.graph()->num_layers() - 1;
+  std::vector<Id> nets;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()) && nets.size() < 100; ++n)
+    if (r.net_edges(n).size() >= 4) nets.push_back(n);
+  CHECK(nets.size() >= 20);
+  const double before = r.stats().total_overflow;
+  // Down to the two lowest layers in use, or up to the two highest: whatever they are on now, some must move.
+  for (Id n : nets) d.set_net_layers(n, top - 1, top);
+  CHECK(!r.route_is_current(d, nets[0]));
+  d.flush();
+  const RerouteResult u = r.update(d);
+  CHECK(u.nets_rerouted == nets.size());
+  CHECK(r.route_is_current(d, nets[0]));
+  const auto a = r.range_stats(d);
+  CHECK(a.nets == nets.size() && a.edges_outside * 50 <= a.edges);
+  CHECK(all_connected(d, r));
+  CHECK(usage_consistent(d, r));
+  CHECK(r.stats().total_overflow <= before + 1.0);
+  GlobalRouter full(opts());
+  full.route(d);
+  const auto b = full.range_stats(d);
+  CHECK(b.nets == nets.size() && b.edges_outside * 50 <= b.edges);
+  std::printf("  layer range: %zu of %zu edges outside after an update, %zu of %zu after a full route\n", a.edges_outside, a.edges, b.edges_outside, b.edges);
+  // Released again: routed anew.
+  for (Id n : nets) d.set_net_layers(n, -1, -1);
+  d.flush();
+  CHECK(r.update(d).nets_rerouted == nets.size());
+  CHECK(r.range_stats(d).nets == 0);
+  CHECK(usage_consistent(d, r));
+  r.detach();
+}
+
 void test_trial_rollback_restores_routes() {
   Design d = make(8000);
   d.set_tracking(true);
@@ -2583,6 +2622,7 @@ int main(int argc, char** argv) {
       {"reroute_nets_changes_only_scope", test_reroute_nets_changes_only_scope},
       {"region_reroute_keeps_outside", test_region_reroute_keeps_outside},
       {"update_follows_design_changes", test_update_follows_design_changes},
+      {"net_layer_range", test_net_layer_range},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"steiner_trees", test_steiner_trees},
       {"steiner_points_avoid_bad_gcells", test_steiner_points_avoid_bad_gcells},

@@ -48,6 +48,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
+| `optimize [steps=NAME,...] [place=never\|step\|batch] [route=never\|step\|batch]` | Timing optimization: gate sizing, buffering and layer assignment, each with a step that takes back what is not needed (see [Timing optimization](#timing-optimization)) |
 | `qor`, `report [file]` | QoR report (congestion from the global routes when they exist) |
 | `flow` | `place` + `global_route` + `timing` + `qor` in one job |
 | `save <file.hdb\|.def\|.pl\|.aux>` | Save or write the design |
@@ -908,6 +909,88 @@ routed; slack by `graph` on the global routes:
 
 It takes 0.2 to 0.3 s more on swerv_wrapper (114k cells, 10 threads).
 `hermes_sta_bench` measures the engine alone.
+
+## Timing optimization
+
+`optimize` changes a placed design that has a LEF library until its timing is
+met, or nothing helps any more. It needs `sta.user.engine = graph`. In `flow` it
+runs after placement with `flow.user.optimize = true` (off by default).
+
+| Step | What it does | Its counterpart |
+|---|---|---|
+| `size_up` | Stronger gates of the same function | `size_down`: smaller ones where the timing allows it |
+| `buffer` | Trees of buffers in slow nets; a buffer in front of the sinks that can wait | `remove_buffers`, also those of the input netlist |
+| `assign_layers` | A range of fast routing layers for a net, if the congestion map has room | `release_layers` |
+| `place` | Legal places for changed cells (`incremental_place`) | |
+| `route` | New routes for changed nets (incremental global route) | |
+| `timing` | A line in the log | |
+
+`steps=size_down,place,route,size_up` runs just these, in this order; every
+step works on the design as it finds it, and any can be left out or come more
+than once. `place=batch` and `route=batch` do that after every batch of
+changes, `step` after every step. Timing uses the routes of nets that did not
+change since they were routed, and estimates the others.
+
+### How a step works
+
+1. For every target (a gate or a net) it tries many changes against the same
+   frozen timing, targets in parallel: all sizes; the best buffer trees by van
+   Ginneken's dynamic programming; ranges of layers. Each is computed with the
+   Liberty tables, down to the slacks behind the net. The best one counts, by
+   the negative slack it removes less a price for its area.
+2. The best changes of all targets that have no net in common are made
+   together, in the order of their scores.
+3. Timing is updated. If the design did not get better, the batch is undone and
+   its two halves are tried one after the other, and so on, so that one bad
+   change does not take the good ones with it (up to 16 tries).
+4. This repeats until a batch brings less than 0.2% of the TNS.
+
+The result does not depend on the number of threads. Everything can be undone
+with a `Transaction` around it.
+
+### Layers
+
+For each pair of neighboring layers the delay per micron of a line with the
+best buffers at the best distance is computed; the fastest pair is the group
+that nets get (`opt.user.layer_group` names another one, `opt.debug.layer_groups`
+allows more than one). A net gets it if at least 95% of the GCells on its way
+have room there: `opt.user.layer_room`, 80% of the tracks. Otherwise it is left for `buffer`.
+The range is `Net::min_layer` and `max_layer`. The router puts such nets on
+layers first, moves others out of their way, and leaves the range only for the
+way to the pins or where it would be more than one track over.
+
+### Your own step
+
+```cpp
+class MyStep : public hermes::OptOperation { /* targets, evaluate, apply */ };
+hermes::register_opt_operation("my_step", "what it does", [] { return std::make_unique<MyStep>(); });
+```
+
+It can then be named in `opt.user.steps`. What it needs to know about timing
+comes from `TimingModel` (`hermes/timing/timing_model.hpp`); every timing engine
+that returns one from `StaEngine::model()` works.
+
+### Measured
+
+ASAP7, after placement and global routing; Apple M4, 10 threads, default steps:
+
+| | ibex, 900 ps | | swerv_wrapper, 1300 ps | |
+|---|---|---|---|---|
+| | before | after | before | after |
+| Worst slack, routed | -95.3 | 1.9 | -39.2 | 3.7 |
+| TNS, routed | -37473 | 0 | -3160 | 0 |
+| Std cell area | 2405 um^2 | -9.2% | 14068 um^2 | -6.7% |
+| Buffers added, removed | | 217, 724 | | 4, 1959 |
+| Seconds | | 3.4 | | 6.8 |
+
+OpenROAD reads the optimized ibex with a worst slack of 6.3 ps before routing
+and legal placement. Its own `repair_design` and `repair_timing` on the same
+placement: -2.3 ps, area +0.3%, 6 s. With a clock that cannot be met (750 ps):
+TNS -126931 against -147459, but worst slack -163.2 against -151.1.
+
+Not there yet: sizing and buffering in one step, moving pins or gates of a
+path, hold fixing, inverter pairs, sizing for slew limits. `max_growth` (10%)
+limits the area.
 
 ## QoR report
 

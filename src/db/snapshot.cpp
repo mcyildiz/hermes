@@ -46,7 +46,7 @@ void SnapshotPublisher::on_flush(const Design&, const ChangeSet& ch) {
     for (Id id : (ch.structure ? ch.nets : ch.net_data).ids()) net_chunks_.mark(id >> s);
     for (Id id : ch.pins.ids()) pin_chunks_.mark(id >> s);
   }
-  if (ch.structure) topo_ = true;
+  if (ch.structure || ch.master_records) topo_ = true;
   if (ch.structure || ch.net_records) net_records_ = true;
   if (ch.structure || ch.pin_records) pin_records_ = true;
   if (auto_publish_) build();

@@ -305,6 +305,47 @@ void bind_timing(py::module_& m) {
         return time_design(d, eng);
       }, py::arg("design"), py::arg("options") = TimingOptions{}, py::call_guard<py::gil_scoped_release>(),
       "Static timing on the current placement.");
+  py::class_<OptOptions>(m, "OptOptions", "Timing optimization (option area opt).")
+      .def(py::init<>())
+      .def_readwrite("steps", &OptOptions::steps)
+      .def_readwrite("place", &OptOptions::place)
+      .def_readwrite("route", &OptOptions::route)
+      .def_readwrite("dont_use", &OptOptions::dont_use)
+      .def_readwrite("target_slack", &OptOptions::target_slack)
+      .def_readwrite("keep_slack", &OptOptions::keep_slack)
+      .def_readwrite("max_growth", &OptOptions::max_growth)
+      .def_readwrite("layer_group", &OptOptions::layer_group)
+      .def_readwrite("layer_room", &OptOptions::layer_room);
+  py::class_<OptStepReport>(m, "OptStepReport")
+      .def_readonly("name", &OptStepReport::name)
+      .def_readonly("changes", &OptStepReport::changes)
+      .def_readonly("undone", &OptStepReport::undone)
+      .def_readonly("before", &OptStepReport::before)
+      .def_readonly("after", &OptStepReport::after)
+      .def_readonly("area", &OptStepReport::area)
+      .def_readonly("seconds", &OptStepReport::seconds);
+  py::class_<OptResult>(m, "OptResult")
+      .def_readonly("ran", &OptResult::ran)
+      .def_readonly("why_not", &OptResult::why_not)
+      .def_readonly("steps", &OptResult::steps)
+      .def_readonly("before", &OptResult::before)
+      .def_readonly("after", &OptResult::after)
+      .def_readonly("area", &OptResult::area)
+      .def_readonly("buffers_added", &OptResult::buffers_added)
+      .def_readonly("buffers_removed", &OptResult::buffers_removed)
+      .def_readonly("cells_resized", &OptResult::cells_resized)
+      .def("__str__", &optimization_text);
+  m.def("optimize_design", [](Design& d, const TimingOptions& t, const OptOptions& o) {
+        FlowEngines eng;
+        eng.timing = t;
+        return optimize_design(d, eng, o, {});
+      }, py::arg("design"), py::arg("timing"), py::arg("options") = OptOptions{}, py::call_guard<py::gil_scoped_release>(),
+      "Timing optimization of a placed design with a LEF library.");
+  m.def("opt_operations", [] {
+    std::vector<std::pair<std::string, std::string>> v;
+    for (const auto& e : opt_operations()) v.emplace_back(e.name, e.help);
+    return v;
+  });
   m.def("timing_engines", [] {
     std::vector<std::pair<std::string, std::string>> v;
     for (const auto& e : sta_engines()) v.emplace_back(e.name, e.help);
@@ -1282,6 +1323,8 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("run_detailed_route", &FlowOptions::run_detailed_route)
       .def_readwrite("run_routing", &FlowOptions::run_routing)
       .def_readwrite("report_qor", &FlowOptions::report_qor)
+      .def_readwrite("run_optimization", &FlowOptions::run_optimization, "Timing optimization after placement.")
+      .def_readwrite("optimization", &FlowOptions::optimization)
       .def_readwrite("qor", &FlowOptions::qor)
       .def("to_json", &flow_options_json);
 

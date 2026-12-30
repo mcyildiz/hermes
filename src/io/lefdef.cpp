@@ -2540,6 +2540,47 @@ class DefParser {
     const auto i = static_cast<std::size_t>(&p - m.pins().data());
     return i < ids.size() ? ids[i] : -1;
   }
+  /// All ordinary standard cells of the LEF, for engines that change cells.
+  /// The names and shapes the design does not use yet come after its own.
+  std::shared_ptr<const CellLibrary> build_library() {
+    using DA = detail::DesignAccess;
+    std::vector<const LefMacro*> cells;
+    lib_.for_each_macro([&](const LefMacro& m) {
+      if (m.cls == "CORE" && m.width > 0 && m.height > 0) cells.push_back(&m);
+    });
+    if (cells.empty()) return nullptr;
+    std::sort(cells.begin(), cells.end(), [](const LefMacro* a, const LefMacro* b) { return a->name < b->name; });
+    CellLibrary out;
+    std::vector<PinShapes::Box> b;
+    for (const LefMacro* m : cells) {
+      const Id id = DA::master_names(design_).intern(m->name);
+      if (idx(id) >= out.masters.size()) out.masters.resize(idx(id) + 1);
+      CellLibrary::Master& x = out.masters[idx(id)];
+      const Dbu w = um(m->width), h = um(m->height);
+      x.width = w;
+      x.height = h;
+      x.begin = static_cast<std::uint32_t>(out.pins.size());
+      for (const LefPin& p : m->pins()) {
+        if (p.use == PinUse::Power || p.use == PinUse::Ground) continue;
+        CellLibrary::MasterPin& q = out.pins.emplace_back();
+        q.name = DA::pin_names(design_).intern(p.name);
+        q.dir = p.dir;
+        const Point raw = p.has_shape ? Point{um(p.x), um(p.y)} : Point{um(m->width / 2), um(m->height / 2)};
+        for (std::size_t s = 0; s < 4; ++s) {
+          const Orient o = CellLibrary::kOrients[s];
+          q.at[s] = orient_offset(raw, w, h, o);
+          b.clear();
+          for (const LefPin::Box& r : p.boxes)
+            if (const std::int32_t l = routing_layer(r.layer); l >= 0)
+              b.push_back(rel_box(orient_offset({um(r.xlo), um(r.ylo)}, w, h, o), orient_offset({um(r.xhi), um(r.yhi)}, w, h, o), q.at[s], l));
+          q.shape[s] = add_shape(b);
+        }
+      }
+      x.end = static_cast<std::uint32_t>(out.pins.size());
+    }
+    return std::make_shared<const CellLibrary>(std::move(out));
+  }
+  static std::size_t idx(Id i) { return static_cast<std::size_t>(i); }
   std::int32_t add_io_shape(const IoPin& io) {
     std::vector<PinShapes::Box> b;
     for (const IoPin::Shape& s : io.shapes)
@@ -2636,7 +2677,9 @@ class DefParser {
           }
       if (!tracks.empty()) design_.set_tracks(std::move(tracks));
       design_.set_routing_layers(std::move(layers));
+      auto library = build_library();
       if (shapes_.size() > 0) design_.set_pin_shapes(std::make_shared<const PinShapes>(std::move(shapes_)));
+      design_.set_library(std::move(library));
       pg_.spacing = spacing_tables();
       if (!pg_.empty()) {
         std::string no_eol, no_area;

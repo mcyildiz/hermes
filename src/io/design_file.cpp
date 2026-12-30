@@ -454,6 +454,56 @@ std::vector<std::uint8_t> master_shapes_blob(const MasterShapes& m) {
   return std::move(w.b);
 }
 
+std::vector<std::uint8_t> library_blob(const CellLibrary& l) {
+  BlobWriter w;
+  w.put<std::uint64_t>(l.masters.size());
+  for (const auto& m : l.masters) {
+    w.put(m.begin);
+    w.put(m.end);
+    w.put(m.width);
+    w.put(m.height);
+  }
+  w.put<std::uint64_t>(l.pins.size());
+  for (const auto& p : l.pins) {
+    w.put(p.name);
+    w.put(static_cast<std::uint8_t>(p.dir));
+    for (std::size_t s = 0; s < 4; ++s) {
+      w.put(p.at[s].x);
+      w.put(p.at[s].y);
+      w.put(p.shape[s]);
+    }
+  }
+  return std::move(w.b);
+}
+
+CellLibrary parse_library_blob(const std::uint8_t* p, std::size_t n) {
+  BlobReader r{p, n};
+  CellLibrary l;
+  const auto count = [&] {
+    const std::uint64_t k = r.get<std::uint64_t>();
+    if (k > n) throw ParseError("design file: bad cell.library section");
+    return static_cast<std::size_t>(k);
+  };
+  l.masters.resize(count());
+  for (auto& m : l.masters) {
+    m.begin = r.get<std::uint32_t>();
+    m.end = r.get<std::uint32_t>();
+    m.width = r.get<Dbu>();
+    m.height = r.get<Dbu>();
+  }
+  l.pins.resize(count());
+  for (auto& q : l.pins) {
+    q.name = r.get<Id>();
+    q.dir = static_cast<PinDir>(r.get<std::uint8_t>());
+    for (std::size_t s = 0; s < 4; ++s) {
+      q.at[s].x = r.get<Dbu>();
+      q.at[s].y = r.get<Dbu>();
+      q.shape[s] = r.get<std::int32_t>();
+    }
+  }
+  return l;
+}
+
 MasterShapes parse_master_shapes_blob(const std::uint8_t* p, std::size_t n) {
   BlobReader r{p, n};
   MasterShapes m;
@@ -691,6 +741,11 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
     s.push_back(out_blob("place.hard_blockages", std::move(w.b)));
   }
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
+  if (d.library()) s.push_back(out_blob("cell.library", library_blob(*d.library())));
+  if (std::any_of(nets.begin(), nets.end(), [](const Net& n) { return n.has_layers(); })) {
+    s.push_back(out_col<std::int8_t>("net.min_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].min_layer; }));
+    s.push_back(out_col<std::int8_t>("net.max_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].max_layer; }));
+  }
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
   if (const PgNetwork* pg = d.pg().get()) {
     s.push_back(out_blob("pg.info", pg_blob(*pg)));
@@ -1169,6 +1224,8 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   });
   sinks["net.weight"] = field_sink<double>(nets, nn, "net.weight", [](Net& n, double w) { n.weight = w; });
   sinks["net.flags"] = field_sink<std::uint8_t>(nets, nn, "net.flags", [](Net& n, std::uint8_t f) { n.removed = f & 1; });
+  sinks["net.min_layer"] = field_sink<std::int8_t>(nets, nn, "net.min_layer", [](Net& n, std::int8_t l) { n.min_layer = l; }, false);
+  sinks["net.max_layer"] = field_sink<std::int8_t>(nets, nn, "net.max_layer", [](Net& n, std::int8_t l) { n.max_layer = l; }, false);
   sinks["net.rule"] = field_sink<Id>(nets, nn, "net.rule", [](Net& n, Id r) { n.rule = r; }, false);
   sinks["pin.cell"] = field_sink<Id>(pins, np, "pin.cell", [](Pin& p, Id v) { p.cell = v; });
   sinks["pin.net"] = field_sink<Id>(pins, np, "pin.net", [](Pin& p, Id v) { p.net = v; });
@@ -1382,6 +1439,14 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
         if (p.shape < -1 || p.shape >= n) throw ParseError(path + ": pin with an unknown shape");
       try {
         d.set_pin_shapes(std::make_shared<const PinShapes>(std::move(pin_shapes)));
+      } catch (const std::invalid_argument& e) {
+        throw ParseError(path + ": " + e.what());
+      }
+    }
+    if (layout.count("cell.library")) {
+      const auto b = read_whole("cell.library");
+      try {
+        d.set_library(std::make_shared<const CellLibrary>(parse_library_blob(b.data(), b.size())));
       } catch (const std::invalid_argument& e) {
         throw ParseError(path + ": " + e.what());
       }

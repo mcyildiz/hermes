@@ -30,6 +30,8 @@
 
 namespace hermes {
 
+class TimingModel;  // hermes/timing/timing_model.hpp
+
 /// Real wires for engines that look at them, e.g. those of the global router.
 class WireSource {
  public:
@@ -97,6 +99,9 @@ class StaEngine {
   /// Wires to use from the next update() on; null: estimate them from the pin
   /// locations. The source must outlive its use.
   virtual void set_wires(const WireSource* /*wires*/) {}
+  /// What cells and nets would do after a change, for optimization; null: the
+  /// engine cannot say. Valid between update() and the next change.
+  virtual const TimingModel* model() const { return nullptr; }
   /// Follows the changes the design reports on flush() (turn its tracking on),
   /// so that update() costs little after a small change. The design must
   /// outlive the engine or detach().

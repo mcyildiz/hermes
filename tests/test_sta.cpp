@@ -268,7 +268,7 @@ void test_wire_delay() {
   DriverLoad load;
   std::vector<float> tau;
   s.pins = {{{0, 0}, {0, 0}}, {{60000, 40000}, {5, 5}}};
-  estimated_net(s, rc, 0.001, load, tau);
+  estimated_net(s, {rc.res, rc.cap, rc.pin_res}, 0.001, load, tau);
   CHECK_NEAR(load.total(0), 25, 1e-3);
   CHECK_NEAR(tau[0], 1.0 * (10 + 5), 1e-3);
   CHECK(load.effective(0, 1) < load.effective(0, 100) && load.effective(0, 1e6) < 25.001f && load.effective(0, 1e6) > 24.9f);
@@ -650,7 +650,10 @@ void test_flow_with_files() {
   eng.timing.routed_wires = true;
   n.d.move_cell(3, {0, 0});
   n.d.flush();
-  CHECK(time_design(n.d, eng).model.find("estimated") != std::string::npos);  // the routes are old
+  // Only the moved cell's nets are estimated until they are routed again.
+  const TimingStepResult c = time_design(n.d, eng);
+  CHECK(c.model.find("routed") != std::string::npos);
+  CHECK(!eng.router.route_is_current(n.d, n.d.pin(n.d.cell_pins(3)[0]).net) && eng.router.route_is_current(n.d, n.d.pin(n.d.cell_pins(4)[0]).net));
   eng.timing.engine = "none";
   CHECK(!time_design(n.d, eng).ran && eng.sta(n.d) == nullptr);
   fs::remove_all(dir);

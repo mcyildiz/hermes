@@ -80,6 +80,7 @@ Design::Design(const Design& o)
       pg_(o.pg_),
       master_shapes_(o.master_shapes_),
       pin_shapes_(o.pin_shapes_),
+      library_(o.library_),
       master_names_(o.master_names_),
       cell_master_(o.cell_master_),
       tracking_(o.tracking_),
@@ -125,6 +126,7 @@ Design::Design(Design&& o) noexcept
       pg_(std::move(o.pg_)),
       master_shapes_(std::move(o.master_shapes_)),
       pin_shapes_(std::move(o.pin_shapes_)),
+      library_(std::move(o.library_)),
       master_names_(std::move(o.master_names_)),
       cell_master_(std::move(o.cell_master_)),
       tracking_(o.tracking_),
@@ -167,6 +169,7 @@ Design& Design::operator=(Design&& o) noexcept {
   pg_ = std::move(o.pg_);
   master_shapes_ = std::move(o.master_shapes_);
   pin_shapes_ = std::move(o.pin_shapes_);
+  library_ = std::move(o.library_);
   master_names_ = std::move(o.master_names_);
   cell_master_ = std::move(o.cell_master_);
   tracking_ = o.tracking_;
@@ -329,6 +332,20 @@ void Design::set_master_shapes(std::shared_ptr<const MasterShapes> shapes) {
   pending_.floorplan = true;
 }
 
+void Design::set_library(std::shared_ptr<const CellLibrary> library) {
+  if (library) {
+    const auto n = static_cast<std::int32_t>(pin_shapes_ ? pin_shapes_->size() : 0);
+    bool ok = library->masters.size() <= master_names_.size();
+    for (const auto& m : library->masters) ok = ok && m.begin <= m.end && m.end <= library->pins.size();
+    for (const auto& p : library->pins) {
+      ok = ok && p.name >= 0 && static_cast<std::size_t>(p.name) < pin_names_.size();
+      for (std::int32_t s : p.shape) ok = ok && s >= -1 && s < n;
+    }
+    if (!ok) throw std::invalid_argument("Design: inconsistent cell library");
+  }
+  library_ = std::move(library);
+}
+
 void Design::set_cell_master(Id cell, std::string_view master) {
   const std::size_t c = check_cell(cell);
   // Look the name up first: `master` may point into this very table.
@@ -336,7 +353,73 @@ void Design::set_cell_master(Id cell, std::string_view master) {
   if (m == kInvalidId && !master.empty()) m = edit_master_names().intern(master);
   std::vector<Id>& of_cell = edit_cell_master();
   if (of_cell.size() <= c) of_cell.resize(cells_.size(), kInvalidId);
-  of_cell[c] = m;
+  if (of_cell[c] == m) return;
+  record(kMaster, cell, kInvalidId, of_cell[c]);
+  put_master(cell, m);
+}
+
+void Design::put_master(Id cell, Id master) {
+  edit_cell_master()[static_cast<std::size_t>(cell)] = master;
+  pending_.master_records = true;
+  if (tracking_active()) {
+    pending_.cells.mark(cell);
+    pending_.masters.mark(cell);
+  }
+}
+
+bool Design::can_swap_master(Id cell, Id master) const {
+  const std::size_t c = check_cell(cell);
+  if (!library_ || c >= cell_master_.size() || cells_[c].removed) return false;
+  const CellLibrary::Master *now = library_->find(cell_master_[c]), *next = library_->find(master);
+  if (!now || !next || now->height != next->height || CellLibrary::slot(cells_[c].orient) < 0) return false;
+  const auto to = library_->pins_of(*next);
+  for (Id p : cell_pins_.list(cell)) {
+    const Id name = pin_name_ids_[static_cast<std::size_t>(p)];
+    if (std::none_of(to.begin(), to.end(), [&](const CellLibrary::MasterPin& q) { return q.name == name; })) return false;
+  }
+  return true;
+}
+
+void Design::swap_master(Id cell, Id master) {
+  if (!can_swap_master(cell, master)) throw std::invalid_argument("swap_master: the library cell does not fit");
+  const std::size_t c = check_cell(cell);
+  if (cell_master_[c] == master) return;
+  const CellLibrary::Master& m = *library_->find(master);
+  const auto slot = static_cast<std::size_t>(CellLibrary::slot(cells_[c].orient));
+  resize_cell(cell, m.width, m.height);
+  record(kMaster, cell, kInvalidId, cell_master_[c]);
+  put_master(cell, master);
+  for (Id p : cell_pins_.list(cell)) {
+    const Id name = pin_name_ids_[static_cast<std::size_t>(p)];
+    for (const CellLibrary::MasterPin& q : library_->pins_of(m)) {
+      if (q.name != name) continue;
+      set_pin_offset(p, q.at[slot]);
+      if (pins_[static_cast<std::size_t>(p)].shape != q.shape[slot]) {
+        record(kPinShape, p, kInvalidId, pins_[static_cast<std::size_t>(p)].shape);
+        edit_pins()[static_cast<std::size_t>(p)].shape = q.shape[slot];
+      }
+      break;
+    }
+  }
+}
+
+Id Design::add_library_cell(std::string_view name, Id master, Point loc, Orient orient) {
+  const CellLibrary::Master* m = library_ ? library_->find(master) : nullptr;
+  const int slot = CellLibrary::slot(orient);
+  if (!m || slot < 0) throw std::invalid_argument("add_library_cell: no such library cell or orientation");
+  const Id id = add_cell(name, m->width, m->height);
+  Cell& c = edit_cells()[static_cast<std::size_t>(id)];
+  c.loc = loc;
+  c.orient = orient;
+  c.placed = true;
+  std::vector<Id>& of_cell = edit_cell_master();
+  of_cell.resize(cells_.size(), kInvalidId);
+  of_cell[static_cast<std::size_t>(id)] = master;  // goes with the cell when that is undone
+  for (const CellLibrary::MasterPin& q : library_->pins_of(*m)) {
+    const Id p = add_pin(id, pin_names_.name(q.name), q.at[static_cast<std::size_t>(slot)], q.dir);
+    edit_pins()[static_cast<std::size_t>(p)].shape = q.shape[static_cast<std::size_t>(slot)];
+  }
+  return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +603,24 @@ void Design::set_net_rule(Id net, Id rule) {
   }
 }
 
+void Design::set_net_layers(Id net, int min_layer, int max_layer) {
+  check_net(net);
+  const int n = static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(routing_layers_.size(), static_cast<std::size_t>(std::max(0, route_grid_.num_layers))), 127));
+  if (min_layer < -1 || max_layer < -1 || min_layer >= n || max_layer >= n || (max_layer >= 0 && min_layer > max_layer))
+    throw std::invalid_argument("set_net_layers: no such layers");
+  const Net& now = nets_[static_cast<std::size_t>(net)];
+  if (now.min_layer == min_layer && now.max_layer == max_layer) return;
+  record(kNetLayers, net, kInvalidId, now.min_layer, now.max_layer);
+  Net& e = edit_nets()[static_cast<std::size_t>(net)];
+  e.min_layer = static_cast<std::int8_t>(min_layer);
+  e.max_layer = static_cast<std::int8_t>(max_layer);
+  pending_.net_records = true;
+  if (tracking_active()) {
+    pending_.nets.mark(net);
+    pending_.net_data.mark(net);
+  }
+}
+
 void Design::reserve(std::size_t num_cells, std::size_t num_nets, std::size_t num_pins) {
   edit_cells().reserve(num_cells);
   edit_cell_names().reserve(num_cells);
@@ -577,6 +678,7 @@ void Design::set_tracking(bool on) {
     pending_.nets.clear();
     pending_.pins.clear();
     pending_.net_data.clear();
+    pending_.masters.clear();
     pending_.all = true;
   }
   update_hooks();
@@ -601,6 +703,7 @@ std::uint64_t Design::flush() {
     pending_.cells.truncate(static_cast<Id>(cells_.size()));
     pending_.nets.truncate(static_cast<Id>(nets_.size()));
     pending_.net_data.truncate(static_cast<Id>(nets_.size()));
+    pending_.masters.truncate(static_cast<Id>(cells_.size()));
     pending_.pins.truncate(static_cast<Id>(pins_.size()));
   }
   if (!pending_.all) {
@@ -706,6 +809,23 @@ void Design::undo_one(const UndoRecord& r) {
         pending_.nets.mark(r.id);
         pending_.net_data.mark(r.id);
       }
+      break;
+    case kNetLayers:
+      edit_nets()[r.id].min_layer = static_cast<std::int8_t>(r.a);
+      edit_nets()[r.id].max_layer = static_cast<std::int8_t>(r.b);
+      pending_.net_records = true;
+      if (track) {
+        pending_.nets.mark(r.id);
+        pending_.net_data.mark(r.id);
+      }
+      break;
+    case kMaster:
+      put_master(r.id, static_cast<Id>(r.a));
+      break;
+    case kPinShape:
+      edit_pins()[r.id].shape = static_cast<std::int32_t>(r.a);
+      pending_.pin_records = true;
+      if (track) pending_.pins.mark(r.id);
       break;
     case kAddCell:
       edit_cells().pop_back();

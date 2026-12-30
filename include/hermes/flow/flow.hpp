@@ -24,15 +24,18 @@ struct FlowOptions {
   /// is taken from placer.target_density.
   bool report_qor = true;
   QorOptions qor;
+  /// Timing optimization between placement and routing. Needs a timing engine with a model.
+  bool run_optimization = false;
+  OptOptions optimization;
   /// Called on the flow's thread after each stage that changed the design
-  /// ("placement", "route"), with the design flushed: e.g. to save a
+  /// ("placement", "optimization", "route"), with the design flushed: e.g. to save a
   /// checkpoint (io::save_design, or a copy + io::start_save_job).
   std::function<void(std::string_view stage, const Design& design)> on_stage_done;
 };
 
 /// Which steps the 'flow' command runs (option area "flow").
 struct FlowSteps {
-  bool global_route = true, detailed_route = true, qor = true;
+  bool optimize = false, global_route = true, detailed_route = true, qor = true;
 };
 
 /// The flow, legalization and QoR settings that a set of options asks for.
@@ -46,6 +49,7 @@ struct FlowReport {
   PlacementResult placement;
   GlobalRouteResult global_route;
   DetailedRouteResult detailed_route;
+  OptResult optimization;   ///< ran is false if it is off.
   TimingStepResult timing;  ///< At the end; timing.ran is false if timing is off.
   double final_wns_ps = 0.0;
   double final_tns_ps = 0.0;

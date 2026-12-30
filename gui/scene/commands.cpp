@@ -680,6 +680,30 @@ CommandRegistry::CommandRegistry() {
          return ok("timing started in the background" + keep_options(c, st));
        }});
 
+  add({"optimize", "[steps=NAME[,NAME...]] [place=never|step|batch] [route=never|step|batch]",
+       "Timing optimization of the placed design. The steps run in the order given, any number of times: size_up, size_down, buffer, "
+       "remove_buffers, assign_layers (fast routing layers for a net), release_layers, and place (legal places for changed cells), route "
+       "(changed nets) and timing. place= and route= do that after every step or batch of changes, too. Needs sta.user.engine = graph; "
+       "options in the area opt",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         StepArgs st;
+         std::string why;
+         if (!parse_step(c, a, {"steps"}, {"opt"}, {"place", "route"}, st, &why)) return fail(why);
+         for (const char* k : {"place", "route"})
+           if (st.has(k)) st.cfg.set(std::string("opt.user.") + k, st.own[k], a[0]);
+         const double s = dbu_per_um(c.session);
+         if (!c.session.start_task(
+                 "optimization",
+                 [cfg = st.cfg, o = incremental_place_options(st.cfg, s)](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                   set_timing(eng, cfg);
+                   ctl.begin_stage("optimization", 0.0, 1.0);
+                   out.summary = optimization_text(optimize_design(d, eng, cfg.of<OptOptions>(), o, &ctl));
+                 },
+                 true, &why))
+           return fail(why);
+         return ok("optimization started in the background" + keep_options(c, st));
+       }});
+
   add({"set", "<name> [<value>] | <name>=<value> ...",
        "Set options, e.g. set pl.user.density 0.7. The change counts for every step that starts after it (a step that "
        "runs keeps its own). Without a value: show the option. A key=value given to a step itself is for that step only",

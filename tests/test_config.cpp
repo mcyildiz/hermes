@@ -67,7 +67,7 @@ void test_names() {
     CHECK(c.get(o.name) == o.default_value);
     CHECK(c.origin(o.name) == "test");
   }
-  CHECK((areas == std::set<std::string>{"pl", "gr", "db.model", "sta", "flow", "qor", "gui", "log", "track", "io", "run"}));
+  CHECK((areas == std::set<std::string>{"pl", "gr", "db.model", "sta", "opt", "flow", "qor", "gui", "log", "track", "io", "run"}));
 }
 
 void test_defaults() {

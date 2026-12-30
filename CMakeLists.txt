@@ -60,6 +60,10 @@ add_library(hermes_core
   src/timing/liberty.cpp
   src/timing/sdc.cpp
   src/timing/tcl.cpp
+  src/opt/optimizer.cpp
+  src/opt/sizing.cpp
+  src/opt/buffering.cpp
+  src/opt/layers.cpp
   src/place/congestion.cpp
   src/place/density_screen.cpp
   src/place/electrostatics.cpp
@@ -379,6 +383,9 @@ if(HERMES_BUILD_TESTS)
   target_link_libraries(hermes_sta_tests PRIVATE hermes::core)
   target_include_directories(hermes_sta_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME hermes_sta_tests COMMAND hermes_sta_tests)
+  add_executable(hermes_opt_tests tests/test_opt.cpp)
+  target_link_libraries(hermes_opt_tests PRIVATE hermes::core)
+  add_test(NAME hermes_opt_tests COMMAND hermes_opt_tests)
 
   add_executable(hermes_gui_tests tests/test_gui.cpp)
   target_link_libraries(hermes_gui_tests PRIVATE hermes_gui_scene)

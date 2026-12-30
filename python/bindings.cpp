@@ -1275,6 +1275,10 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("keep_placed", &PlacerOptions::keep_placed,
                      "Start cells marked placed (e.g. DEF PLACED) from their current location.");
 
+  py::enum_<LayerGroupPriority>(m, "LayerGroupPriority")
+      .value("Off", LayerGroupPriority::Off)
+      .value("First", LayerGroupPriority::First)
+      .value("Together", LayerGroupPriority::Together);
   py::class_<GlobalRouterOptions>(m, "GlobalRouterOptions")
       .def(py::init<>())
       .def_readwrite("grid_x", &GlobalRouterOptions::grid_x)
@@ -1305,7 +1309,8 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("stall_min_gain", &GlobalRouterOptions::stall_min_gain)
       .def_readwrite("chunk_nets", &GlobalRouterOptions::chunk_nets)
       .def_readwrite("max_chunk_nets", &GlobalRouterOptions::max_chunk_nets)
-      .def_readwrite("nets_per_spot", &GlobalRouterOptions::nets_per_spot);
+      .def_readwrite("nets_per_spot", &GlobalRouterOptions::nets_per_spot)
+      .def_readwrite("layer_group_priority", &GlobalRouterOptions::layer_group_priority);
 
   bind_qor(m);
 

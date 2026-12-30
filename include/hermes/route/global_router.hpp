@@ -72,6 +72,7 @@
 // cancelled, leaving every net with either its old or its new route.
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -89,6 +90,14 @@
 #include "hermes/route/route_usage.hpp"
 
 namespace hermes {
+
+/// How nets with a layer range (Net::min_layer, max_layer: a layer group) get
+/// the tracks of their layers.
+enum class LayerGroupPriority {
+  Off,       ///< Like all others; only their layers are chosen first.
+  First,     ///< Routed in a pass of their own; the other nets go around them.
+  Together,  ///< Routed with the others, which have to make way.
+};
 
 struct GlobalRouterOptions {
   /// GCell grid. 0 = auto: square GCells of `gcell_rows` row heights.
@@ -147,6 +156,17 @@ struct GlobalRouterOptions {
   /// in the other pattern costs. 0: congestion only decides between choices
   /// of equal length (rip-up and reroute resolves it later).
   double pattern_congestion = 0.0;
+  /// See LayerGroupPriority. Nothing changes in a design without layer ranges.
+  LayerGroupPriority layer_group_priority = LayerGroupPriority::Together;
+  /// Together, with set_timing(): where a net that fails its timing is on an
+  /// edge that overflows for this many iterations, nets of layer groups with
+  /// more than layer_group_spare_slack ps of slack leave it. 0: never.
+  int layer_group_patience = 4;
+  double layer_group_spare_slack = 50.0;
+  /// Together: a net of a layer group moves to other tracks of its layers when an
+  /// edge overflows if it gets longer by at most this share. Less than 0: never.
+  double layer_group_detour = 0.05;
+  double layer_group_aside = 0.3;   ///< Share of the other nets' congestion cost that a net of a layer group sees.
   int max_iterations = 100;         ///< Rip-up and reroute iterations (full route).
   int maze_margin = 8;              ///< GCells added around a connection's box for the A* search.
   /// Rip up and reroute only the connections of a net (its wire between two
@@ -340,6 +360,10 @@ class GlobalRouter {
     std::size_t edges = 0, edges_outside = 0;  ///< GCell edges of these nets.
   };
   RangeStats range_stats(const Design& design) const;
+  /// Where the router learns the slack of nets, for layer_group_priority:
+  /// `slack` returns a function from net to slack in ps that many threads can
+  /// call. Asked for only when overflow stays, during a route. Null: no timing.
+  void set_timing(std::function<std::function<double(Id)>()> slack);
   /// The routes match the design's pins and macros, and the options that make
   /// the grid and its capacity.
   bool routes_current(const Design& design) const;

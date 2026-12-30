@@ -740,6 +740,15 @@ gain less than `gr.user.stall_min_gain`.
 The same holds for incremental routes and layer assignment. A design without
 layer ranges gets the same routes with each of the three.
 
+**Timing-aware routing** (`gr.user.timing`, off by default; short name
+`timing_routes`). With a timing engine on, the nets that fail their timing, worst
+slack first and at most `gr.debug.timing_share` (15%) of all nets, come first
+like a layer group with all layers: they see little of the congestion of other nets, so
+they keep to short ways, and they choose their layers before others do. The slack
+comes through `GlobalRouter::set_timing()`, from the routes there were before or else
+from estimated wires. Without an engine, or with no net that fails, the routes
+are the same as with the option off.
+
 **Shorter wires.** After that, one round (`gr.user.shorten_passes`) takes out each
 connection of the nets that are longer than the half-perimeter of their pins
 and joins the two parts again by the shortest way over free tracks, from any

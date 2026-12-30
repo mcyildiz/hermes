@@ -283,6 +283,10 @@ struct Priority {
   std::array<std::vector<std::uint16_t>, 2> asked;
   std::uint16_t now = 0;  // 0: none
   std::function<double(Id)> slack;
+  // With GlobalRouterOptions::timing: nets with at most this slack are a
+  // group, too, with all layers for its range.
+  bool timing = false;
+  double critical = -std::numeric_limits<double>::infinity();
 
   bool any() const { return !groups.empty(); }
   /// Group of a net, -1: none.
@@ -2037,14 +2041,39 @@ void measure_all(GlobalRouter::State& s, const Design& d) {
 }
 
 /// Which nets come first on their layers, and what they use. From scratch.
-void set_groups(GlobalRouter::State& s, const Design& d, LayerGroupPriority mode) {
+void set_groups(GlobalRouter::State& s, const Design& d, const GlobalRouterOptions& o, const std::function<double(Id)>& slack) {
   Priority& p = s.prio;
   p = {};
-  p.mode = mode;
-  if (mode == LayerGroupPriority::Off) return;
-  for (std::size_t n = 0; n < std::min(s.edges.size(), d.num_nets()); ++n) {
+  p.mode = o.layer_group_priority;
+  p.timing = o.timing;
+  const std::size_t nn = std::min(s.edges.size(), d.num_nets());
+  std::vector<float> late;  // slack of nets that fail and leave their GCell; else 0
+  if (o.timing && slack) {
+    late.assign(nn, 0.0f);
+    par::parallel_for(0, nn, 1024, [&](std::size_t lo, std::size_t hi) {
+      for (std::size_t n = lo; n < hi; ++n) {
+        if (d.nets()[n].removed || d.net_pins(static_cast<Id>(n)).size() < 2) continue;
+        GBox b;
+        for (Id q : d.net_pins(static_cast<Id>(n))) {
+          const auto [x, y] = s.g.grid().bin_of(pin_location(d, q));
+          b.add(x, y);
+        }
+        if (b.area() > 1) late[n] = static_cast<float>(std::min(0.0, slack(static_cast<Id>(n))));
+      }
+    });
+    std::vector<float> all;
+    for (float x : late)
+      if (x < 0.0f) all.push_back(x);
+    const auto most = static_cast<std::size_t>(o.timing_share * static_cast<double>(nn));
+    if (!all.empty() && most > 0) {
+      if (all.size() > most) std::nth_element(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(most - 1), all.end());
+      p.critical = all.size() > most ? all[most - 1] : *std::max_element(all.begin(), all.end());
+    }
+  }
+  for (std::size_t n = 0; n < nn; ++n) {
     const Net& x = d.nets()[n];
-    if (x.removed || !x.has_layers()) continue;
+    const bool ranged = x.has_layers() && p.mode != LayerGroupPriority::Off;
+    if (x.removed || (!ranged && (late.empty() || x.has_layers() || late[n] >= 0.0f || late[n] > p.critical))) continue;
     if (p.of.empty()) p.of.assign(s.edges.size(), 0);
     p.of[n] = p.find_or_add(s.g, layer_range(d, static_cast<Id>(n)));
     if (p.of[n] == 0) continue;
@@ -2055,11 +2084,12 @@ void set_groups(GlobalRouter::State& s, const Design& d, LayerGroupPriority mode
   }
 }
 /// The same for a net whose range may have changed.
-void set_group(GlobalRouter::State& s, const Design& d, Id net) {
+void set_group(GlobalRouter::State& s, const Design& d, Id net, const std::function<double(Id)>& slack) {
   Priority& p = s.prio;
-  if (p.mode == LayerGroupPriority::Off) return;
+  if (p.mode == LayerGroupPriority::Off && !p.timing) return;
   const auto n = static_cast<std::size_t>(net);
-  const bool has = net_live(d, net) && d.nets()[n].has_layers();
+  const bool ranged = d.nets()[n].has_layers();
+  const bool has = net_live(d, net) && (ranged ? p.mode != LayerGroupPriority::Off : slack && slack(net) <= p.critical);
   if (!has && p.group(net) < 0) return;
   if (p.of.empty()) p.of.assign(s.edges.size(), 0);
   const std::uint8_t k = has ? p.find_or_add(s.g, layer_range(d, net)) : std::uint8_t{0};
@@ -2978,7 +3008,7 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
     HLOG_DEBUG_ID(log_rrr, "GRT-0014", "{} dense spots: overflow of at least {:.4g} stays whatever the routes are", s.crowds.windows, s.crowds.overflow);
   // Where a net that fails its timing is still on an overflowed edge after
   // some iterations, nets of layer groups that have slack to spare leave, too.
-  const bool together = s.prio.any() && s.prio.mode == LayerGroupPriority::Together;
+  const bool together = s.prio.any() && s.prio.mode != LayerGroupPriority::First;
   const bool may_ask = together && s.ask_slack && o.layer_group_patience > 0;
   std::vector<std::uint8_t> age(may_ask ? s.g.num_edges() : 0, 0);
   struct Forget {
@@ -3187,6 +3217,9 @@ namespace {
 /// Empty routes on a new graph for the design as it is now.
 void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRouterOptions& o, const BinGrid& grid, bool quick = false) {
   const auto t0 = Clock::now();
+  // Before the routes there are go: their timing is better than an estimate.
+  std::function<double(Id)> slack;
+  if (!quick && o.timing && s.ask_slack) slack = s.ask_slack();
   if (!quick) warn_grid_options(design, o, grid);
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
@@ -3205,7 +3238,8 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.local_h.clear();
   s.local_v.clear();
   s.stacks.clear();
-  set_groups(s, design, quick ? LayerGroupPriority::Off : o.layer_group_priority);
+  if (quick) s.prio = {};
+  else set_groups(s, design, o, slack);
   s.macro_key = macro_key(design);
   s.obs_key = obs_key(design, s.g.stack());
   s.trial = false;
@@ -3488,7 +3522,7 @@ void layer_stage(GlobalRouter::State& s, const Design& d, const GlobalRouterOpti
   });
   std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) { return score[static_cast<std::size_t>(a)] < score[static_cast<std::size_t>(b)]; });
   // Those that have to stay on some layers go before all others.
-  std::stable_partition(order.begin(), order.end(), [&](Id a) { return !layer_range(d, a).open(); });
+  std::stable_partition(order.begin(), order.end(), [&](Id a) { return !layer_range(d, a).open() || s.prio.group(a) >= 0; });
   std::vector<std::vector<std::uint8_t>> out(kChunk);
   std::vector<std::vector<std::uint32_t>> through(kChunk);  // the net's stacks with those layers
   const bool stacked = counts_stacks(g);
@@ -3655,7 +3689,7 @@ std::vector<Id> spread_layers(GlobalRouter::State& s, const Design& d, const Glo
     std::vector<Id> todo;
     for (const auto& part : nets) todo.insert(todo.end(), part.begin(), part.end());
     // Nets that may go anywhere make room for those that may not.
-    std::stable_partition(todo.begin(), todo.end(), [&](Id n) { return layer_range(d, n).open(); });
+    std::stable_partition(todo.begin(), todo.end(), [&](Id n) { return layer_range(d, n).open() && s.prio.group(n) < 0; });
     std::vector<std::vector<std::uint8_t>> choice(todo.size());
     const auto choose = [&](std::size_t i) {
       thread_local std::vector<int> pins;
@@ -4000,7 +4034,7 @@ GlobalRouteResult GlobalRouter::run_stage(const Design& design, RouteStage stage
     if (!s.routed) throw std::runtime_error("no routes yet: run 'global_route pattern' first");
     if (!routes_current(design))
       throw std::runtime_error("the design or its routing grid changed since it was routed: run 'global_route' or 'global_route pattern' first");
-    if (s.prio.mode != opts_.layer_group_priority) set_groups(s, design, opts_.layer_group_priority);
+    if (s.prio.mode != opts_.layer_group_priority || s.prio.timing != opts_.timing) set_groups(s, design, opts_, opts_.timing && s.ask_slack ? s.ask_slack() : nullptr);
     const std::vector<Id> order = net_order(s, design, false);
     res.nets_routed = order.size();
     if (stage == RouteStage::RipupReroute) {
@@ -4137,7 +4171,8 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
       nets.push_back(n);
     }
   }
-  if (s.prio.mode != opts_.layer_group_priority) set_groups(s, design, opts_.layer_group_priority);
+  const std::function<double(Id)> slack = opts_.timing && s.ask_slack && !nets.empty() ? s.ask_slack() : nullptr;
+  if (s.prio.mode != opts_.layer_group_priority || s.prio.timing != opts_.timing) set_groups(s, design, opts_, slack);
   // Boxes from the current pins too (pins may have moved).
   par::parallel_for(0, nets.size(), 256, [&](std::size_t lo, std::size_t hi) {
     std::vector<int> pins;
@@ -4180,7 +4215,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
   }
 
   // Only now, for a net that joins a group: the overflow kept above is that of the group without it.
-  for (Id n : nets) set_group(s, design, n);
+  for (Id n : nets) set_group(s, design, n, slack);
   if (s.prio.any()) std::stable_partition(nets.begin(), nets.end(), [&](Id n) { return s.prio.group(n) >= 0; });
 
   // Reroute the selected nets (maze, layers inline).
@@ -4818,6 +4853,8 @@ const OptionArea<GlobalRouterOptions> kRouterOptions("gr", "Global router", 20, 
            },
            "Nets with a layer range (a layer group) get the tracks of their layers before other nets: together = all nets are routed at once, the others make way; first = in a pass of their own before the others; off = no priority")
       .shorts({"layer_group_priority"});
+  o.user("timing", &R::timing, "Timing-aware routing, if a timing engine is on: the nets that fail their timing most come first, on short ways and with the first choice of layers").shorts({"timing_routes"});
+  o.debug("timing_share", &R::timing_share, "Timing-aware routing: at most this share of all nets comes first, worst slack first", OptionRange{0, 1});
   o.debug("layer_group_patience", &R::layer_group_patience, "With a timing engine: iterations a net that fails its timing stays on an overflowed edge before nets of layer groups with spare slack leave it; 0 = never", at_least(0));
   o.debug("layer_group_spare_slack", &R::layer_group_spare_slack, "Slack from which on such a net may leave, ps", at_least(0));
   o.priv("layer_group_detour", &R::layer_group_detour, "A net of a layer group leaves tracks to others if that makes it longer by at most this share; less than 0: never", OptionRange{-1, 10});

@@ -1310,6 +1310,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("chunk_nets", &GlobalRouterOptions::chunk_nets)
       .def_readwrite("max_chunk_nets", &GlobalRouterOptions::max_chunk_nets)
       .def_readwrite("nets_per_spot", &GlobalRouterOptions::nets_per_spot)
+      .def_readwrite("timing", &GlobalRouterOptions::timing)
       .def_readwrite("layer_group_priority", &GlobalRouterOptions::layer_group_priority);
 
   bind_qor(m);

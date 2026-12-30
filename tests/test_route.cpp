@@ -1390,6 +1390,124 @@ void test_layer_group_priority() {
   if (overflow[2] > 50) CHECK(spare != never);
 }
 
+/// gr.user.timing: nets that fail come first, whatever the number of threads.
+void test_timing_aware_routing() {
+  const Design d = make(8000, 1500);  // congested, or there is nothing to come first at
+  GlobalRouterOptions o = opts();
+  GlobalRouter plain(o);
+  plain.route(d);
+  CHECK(plain.stats().total_overflow > 0);
+  const auto usual = routes(d, plain);
+  // The longest nets fail.
+  std::vector<std::pair<double, Id>> failing;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) failing.emplace_back(-static_cast<double>(plain.net_edges(n).size()), n);
+  std::sort(failing.begin(), failing.end());
+  failing.resize(failing.size() / 20);
+  std::vector<char> late(d.num_nets(), 0);
+  for (const auto& [x, n] : failing) late[static_cast<std::size_t>(n)] = 1;
+  int asked = 0;
+  const auto slack = [&]() -> std::function<double(Id)> {
+    ++asked;
+    return [&](Id n) { return late[static_cast<std::size_t>(n)] ? -50.0 : 20.0; };
+  };
+  const auto wire = [&](const GlobalRouter& r) {
+    std::size_t e = 0;
+    for (const auto& [x, n] : failing) e += r.net_edges(n).size();
+    return e;
+  };
+  // Off: timing is not asked for. On without an engine, or with no net that fails: the same routes.
+  {
+    GlobalRouter r(o);
+    r.set_timing(slack);
+    r.route(d);
+    CHECK(asked == 0);
+    CHECK(routes(d, r) == usual);
+  }
+  o.timing = true;
+  {
+    GlobalRouter r(o);
+    r.route(d);
+    CHECK(routes(d, r) == usual);
+    r.set_timing([] { return [](Id) { return std::numeric_limits<double>::infinity(); }; });
+    r.route(d);
+    CHECK(routes(d, r) == usual);
+  }
+  std::vector<std::vector<std::vector<std::uint32_t>>> by_threads;
+  for (const int threads : {1, 4}) {
+    par::set_num_threads(threads);
+    GlobalRouter r(o);
+    r.set_timing(slack);
+    r.route(d);
+    CHECK(all_connected(d, r));
+    CHECK(usage_consistent(d, r));
+    by_threads.push_back(routes(d, r));
+    std::printf("  %d threads: failing nets %zu GCell edges, %zu without timing; overflow %.0f, %.0f\n", threads, wire(r), wire(plain), r.stats().total_overflow, plain.stats().total_overflow);
+    CHECK(wire(r) < wire(plain));
+  }
+  par::set_num_threads(0);
+  CHECK(by_threads[0] == by_threads[1]);
+
+  // Incremental, and back.
+  Design e = d;
+  e.set_tracking(true);
+  GlobalRouter r(o);
+  r.set_timing(slack);
+  r.attach(e);
+  e.flush();
+  r.route(e);
+  const auto before = routes(e, r);
+  {
+    Transaction t(e);
+    r.begin_trial();
+    for (Id c = 50; c < 80; ++c) e.move_cell(c, {e.die().xhi - 40000, e.die().yhi - 40000});
+    e.flush();
+    CHECK(r.update(e).nets_rerouted > 0);
+    CHECK(all_connected(e, r));
+    CHECK(usage_consistent(e, r));
+    t.rollback();
+    e.flush();
+    r.rollback_trial();
+  }
+  CHECK(routes(e, r) == before);
+  CHECK(usage_consistent(e, r));
+  r.detach();
+}
+
+/// Usage that others give up for a layer group is told apart in route_usage().
+void test_usage_that_yields() {
+  Design d = make(8000);
+  GlobalRouterOptions o = opts();
+  GlobalRouter r(o);
+  r.route(d);
+  const int top = r.graph()->num_layers() - 1;
+  const auto sum = [](const std::vector<std::vector<float>>& v) {
+    double s = 0;
+    for (const auto& l : v)
+      for (float x : l) s += x;
+    return s;
+  };
+  const auto check = [&](const RouteUsage3D& u) {
+    for (std::size_t l = 0; l < u.yields.size(); ++l)
+      for (std::size_t b = 0; b < u.yields[l].size(); ++b)
+        if (u.yields[l][b] < -1e-3f || u.yields[l][b] > u.demand[l][b] + 1e-3f) return false;
+    return true;
+  };
+  const RouteUsage3D all = r.route_usage(d);
+  CHECK(!all.yields.empty() && check(all));  // no groups yet: every net would make way
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+    if (r.net_edges(n).size() >= 4) d.set_net_layers(n, top - 1, top);
+  GlobalRouter grouped(o);
+  grouped.route(d);
+  const RouteUsage3D u = grouped.route_usage(d);
+  CHECK(check(u));
+  std::printf("  usage that yields: %.0f without groups, %.0f with\n", sum(all.yields), sum(u.yields));
+  CHECK(sum(u.yields) < sum(all.yields));
+  o.layer_group_priority = LayerGroupPriority::Off;
+  GlobalRouter off(o);
+  off.route(d);
+  CHECK(off.route_usage(d).yields.empty());
+}
+
 void test_trial_rollback_restores_routes() {
   Design d = make(8000);
   d.set_tracking(true);
@@ -2725,6 +2843,8 @@ int main(int argc, char** argv) {
       {"update_follows_design_changes", test_update_follows_design_changes},
       {"net_layer_range", test_net_layer_range},
       {"layer_group_priority", test_layer_group_priority},
+      {"timing_aware_routing", test_timing_aware_routing},
+      {"usage_that_yields", test_usage_that_yields},
       {"trial_rollback_restores_routes", test_trial_rollback_restores_routes},
       {"steiner_trees", test_steiner_trees},
       {"steiner_points_avoid_bad_gcells", test_steiner_points_avoid_bad_gcells},

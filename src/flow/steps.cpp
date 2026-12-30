@@ -49,7 +49,7 @@ namespace {
 class RouterTiming {
  public:
   RouterTiming(const Design& design, FlowEngines& eng) : router_(eng.router) {
-    if (eng.timing.engine == "none" || eng.router.options().layer_group_priority != LayerGroupPriority::Together) return;
+    if (eng.timing.engine == "none" || (eng.router.options().layer_group_priority != LayerGroupPriority::Together && !eng.router.options().timing)) return;
     router_.set_timing([&design, &eng]() -> std::function<double(Id)> {
       StaEngine* const sta = eng.sta(design);
       if (!sta) return nullptr;

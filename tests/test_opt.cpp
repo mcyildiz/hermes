@@ -499,6 +499,21 @@ void test_threads() {
   par::set_num_threads(0);
 }
 
+/// The higher the price of wire, the less of it buffers add.
+void test_wire_price() {
+  double last = 1e30;
+  for (const double price : {0.0, 1.0, 1000.0}) {
+    Bench b(300);
+    OptOptions o;
+    o.wire_price = price;
+    const OptResult r = b.run({"buffer"}, o);
+    CHECK(r.steps[0].wire <= last);
+    if (price == 0.0) CHECK(r.steps[0].wire > 0);
+    if (price == 1000.0) CHECK(r.steps[0].wire <= 0);
+    last = r.steps[0].wire;
+  }
+}
+
 void test_undo() {
   Bench b(300);
   b.d.set_tracking(true);
@@ -620,6 +635,7 @@ int main(int argc, char** argv) {
       {"any_order", test_any_order},
       {"place_and_route_per_batch", test_place_and_route_per_batch},
       {"threads", test_threads},
+      {"wire_price", test_wire_price},
       {"undo", test_undo},
       {"limits", test_limits},
       {"layers_need_room", test_layers_need_room},

@@ -323,6 +323,7 @@ void bind_timing(py::module_& m) {
       .def_readonly("before", &OptStepReport::before)
       .def_readonly("after", &OptStepReport::after)
       .def_readonly("area", &OptStepReport::area)
+      .def_readonly("wire", &OptStepReport::wire)
       .def_readonly("seconds", &OptStepReport::seconds);
   py::class_<OptResult>(m, "OptResult")
       .def_readonly("ran", &OptResult::ran)

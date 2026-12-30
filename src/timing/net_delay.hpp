@@ -81,8 +81,8 @@ struct NetScratch {
 };
 
 /// Load and the Elmore time constants of pins[1..] (elmore[i * 2 + edge])
-/// for wires estimated with a Steiner tree.
-void estimated_net(NetScratch& s, const TimingModel::WireClass& w, double um_per_dbu, DriverLoad& load, std::vector<float>& elmore);
+/// for wires estimated with a Steiner tree. Returns its length, um.
+double estimated_net(NetScratch& s, const TimingModel::WireClass& w, double um_per_dbu, DriverLoad& load, std::vector<float>& elmore);
 /// The same for s.wires and s.vias; `layer`: their layer index to that of
 /// WireRc. False if they do not join all pins.
 bool routed_net(NetScratch& s, const WireRc& rc, std::span<const int> layer, double um_per_dbu, DriverLoad& load, std::vector<float>& elmore);

@@ -3,6 +3,7 @@
 // A net after a change, evaluated against the frozen timing: shared by the operations.
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <vector>
 
@@ -65,6 +66,14 @@ inline Slacks sinks_of(const TimingModel& m, const NetPins& net, const TimingMod
     r.add(m, net.pins[i], s, target);
   }
   return r;
+}
+
+/// Changes are computed with estimated wires. Where the routed ones are slower,
+/// the target for the estimates is higher by that much; else an operation sees
+/// nothing to repair there. `real`: the worst slack of the same pins.
+inline double target_for(const OptContext& c, float estimated, double real) {
+  const double off = static_cast<double>(estimated) - real;
+  return c.options.target_slack + (std::isfinite(off) && off > 0.05 ? off : 0.0);
 }
 
 /// The net as it is, with estimated wires: what changes are compared to.

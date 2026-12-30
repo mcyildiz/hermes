@@ -324,7 +324,7 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
       return;
     }
     const RerouteResult r = eng.router.update(design, ctl);
-    eng.routes_changed();
+    if (r.nets_rerouted > 0 || r.nets_repaired > 0 || r.cancelled) eng.routes_changed();
     if (!r.cancelled) eng.routed_version = design.version();
   };
   h.usage = [&]() -> std::shared_ptr<const RouteUsage3D> {
@@ -339,10 +339,10 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
 
 std::string optimization_text(const OptResult& r) {
   if (!r.ran) return "no optimization: " + r.why_not;
-  std::string t = std::format("{:<15}{:>9}{:>8}{:>13}{:>14}{:>9}{:>12}{:>9}\n", "step", "changes", "undone", "worst ps", "TNS ps", "fail", "area um^2", "s");
-  t += std::format("{:<15}{:>9}{:>8}{:>13.2f}{:>14.1f}{:>9}{:>12}{:>9}\n", "before", "", "", r.before.worst_slack, r.before.tns, r.before.violations, "", "");
+  std::string t = std::format("{:<15}{:>9}{:>8}{:>13}{:>14}{:>9}{:>12}{:>10}{:>9}\n", "step", "changes", "undone", "worst ps", "TNS ps", "fail", "area um^2", "wire um", "s");
+  t += std::format("{:<15}{:>9}{:>8}{:>13.2f}{:>14.1f}{:>9}{:>12}{:>10}{:>9}\n", "before", "", "", r.before.worst_slack, r.before.tns, r.before.violations, "", "", "");
   for (const OptStepReport& s : r.steps)
-    t += std::format("{:<15}{:>9}{:>8}{:>13.2f}{:>14.1f}{:>9}{:>+12.2f}{:>9.3f}{}{}\n", s.name, s.changes, s.undone, s.after.worst_slack, s.after.tns, s.after.violations, s.area,
+    t += std::format("{:<15}{:>9}{:>8}{:>13.2f}{:>14.1f}{:>9}{:>+12.2f}{:>+10.0f}{:>9.3f}{}{}\n", s.name, s.changes, s.undone, s.after.worst_slack, s.after.tns, s.after.violations, s.area, s.wire,
                      s.seconds, s.note.empty() ? "" : "  ", s.note);
   t += std::format("{} cells resized, {} buffers added, {} removed, {} nets with a layer range, cell area {:+.2f}% ({:+.1f} um^2), {:.2f} s{}", r.cells_resized, r.buffers_added,
                    r.buffers_removed, r.nets_on_layers, r.cell_area > 0 ? 100.0 * r.area / r.cell_area : 0.0, r.area, r.seconds, r.cancelled ? ", stopped early" : "");

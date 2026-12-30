@@ -89,6 +89,7 @@ class TimingModel {
   struct Wires {
     DriverLoad load;
     std::vector<float> tau;        ///< Time constants to pins[1..]: [(i - 1) * 2 + edge].
+    double length = 0.0;           ///< um.
   };
   /// A net with these pins, pins[0] is the driver. Estimated with a Steiner tree.
   virtual void wires(std::span<const NetPin> pins, const WireClass& w, Wires& out) const = 0;

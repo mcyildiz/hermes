@@ -937,7 +937,8 @@ change since they were routed, and estimates the others.
    frozen timing, targets in parallel: all sizes; the best buffer trees by van
    Ginneken's dynamic programming; ranges of layers. Each is computed with the
    Liberty tables, down to the slacks behind the net. The best one counts, by
-   the negative slack it removes less a price for its area.
+   the negative slack it removes less a price for its area and its added wire
+   (removing a buffer has to be worth the wire it adds, too).
 2. The best changes of all targets that have no net in common are made
    together, in the order of their scores.
 3. Timing is updated. If the design did not get better, the batch is undone and

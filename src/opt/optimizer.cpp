@@ -75,6 +75,7 @@ const OptionArea<OptOptions> kOptOptions("opt", "Timing optimization", 45, [](au
   o.debug("buffer_sizes", &T::buffer_sizes, "Different buffers to try", at_least(1));
   o.priv("area_price", &T::area_price, "Slack that 1 um^2 must bring, ps summed over the nets around", at_least(0));
   o.priv("layer_price", &T::layer_price, "Slack that 1 um of a net on fast layers must bring, ps", at_least(0));
+  o.priv("wire_price", &T::wire_price, "Slack that 1 um of added wire must bring, ps", at_least(0));
   o.priv("buffer_price", &T::buffer_price, "Slack that a buffer must bring besides its area, ps", at_least(0));
   o.priv("min_gain", &T::min_gain, "An operation ends when a batch improves TNS by less than this share", at_least(0));
 });
@@ -291,9 +292,9 @@ class Runner {
   }
 
   void finish(OptStepReport s, OptResult& r) {
-    HLOG_INFO(log_opt, "{:<14} {} changes in {} batches ({} undone, {} targets): worst slack {:.2f} -> {:.2f} ps, TNS {:.1f} -> {:.1f} ps, {} -> {} fail, area {:+.2f} um^2, {:.3f} s ({:.3f} trying, {:.3f} timing){}{}",
+    HLOG_INFO(log_opt, "{:<14} {} changes in {} batches ({} undone, {} targets): worst slack {:.2f} -> {:.2f} ps, TNS {:.1f} -> {:.1f} ps, {} -> {} fail, area {:+.2f} um^2, wire {:+.0f} um, {:.3f} s ({:.3f} trying, {:.3f} timing){}{}",
               s.name, s.changes, s.batches, s.undone, s.targets, s.before.worst_slack, s.after.worst_slack, s.before.tns, s.after.tns, s.before.violations,
-              s.after.violations, s.area, s.seconds, s.evaluate_seconds, s.timing_seconds, s.note.empty() ? "" : "; ", s.note);
+              s.after.violations, s.area, s.wire, s.seconds, s.evaluate_seconds, s.timing_seconds, s.note.empty() ? "" : "; ", s.note);
     r.steps.push_back(std::move(s));
     if (hooks_.on_step) hooks_.on_step(r.steps.back());
   }
@@ -447,6 +448,7 @@ class Runner {
       s.changes += batch.size();
       for (const OptChange& x : batch) {
         c_.area_left -= x.area;
+        s.wire += x.wire;
         for (Id n : x.nets) {
           if (op.targets_nets()) near_change(n);
           if (d.nets()[idx(n)].removed) continue;

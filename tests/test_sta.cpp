@@ -527,6 +527,20 @@ void test_incremental() {
   s.update(n.d);
   CHECK(s.last_update().rebuilt);
   CHECK(fresh());
+  // Again and again, with moves: wires of nets that did not change are not computed again.
+  for (int round = 0; round < 12; ++round) {
+    for (int i = 0; i < 1 + round * 3; ++i) {
+      const Id a = n.net("n" + std::to_string(rng() % 6000)), b = n.net("n" + std::to_string(rng() % 6000));
+      const auto pins = n.d.net_pins(a);
+      if (pins.empty()) continue;
+      const Id q = pins[rng() % pins.size()];  // a driver too: that net loses it, the other one has two
+      n.d.reconnect_pin(q, b);
+      n.d.move_cell(static_cast<Id>(rng() % n.d.num_cells()), {static_cast<Dbu>(rng() % 200000), static_cast<Dbu>(rng() % 200000)});
+    }
+    n.d.flush();
+    s.update(n.d);
+    CHECK(fresh());
+  }
   // Not attached: moves are found out about all the same.
   s.detach();
   n.d.move_cell(9, {100000, 0});

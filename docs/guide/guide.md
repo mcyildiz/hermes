@@ -687,4 +687,6 @@ Needs CMake 3.20 or newer and a C++20 compiler; on macOS also `brew install glfw
 - A Verilog reader. Netlists come from DEF, Bookshelf or `.hdb`.
 - Routes are not saved in `.hdb`. Run `global_route` after loading.
 - Wide (NDR) wires do not take extra tracks in the global router.
-- The status of wires is not read from DEF or written to it.
+- Wire status is per net, and is not read from DEF or written to it.
+
+Being built now, and not in this version: a status for each wire instead of one per net.

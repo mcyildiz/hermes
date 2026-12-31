@@ -157,6 +157,7 @@ void Session::install(std::unique_ptr<Loaded> l) {
   timing_.reset();
   routes_.reset();
   usage_.reset();
+  statuses_.reset();
   routes_version_ = 0;
   use_timing_files(config_, l->timing_files);
   engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
@@ -272,6 +273,24 @@ bool Session::start_delete(DeleteKind kind, DeleteTarget target, std::string* wh
       why);
 }
 
+bool Session::start_wire_status(WireStatusRequest req, std::string* why) {
+  return start_task(
+      "wire status",
+      [req = std::move(req)](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+        ctl.begin_stage("wire status", 0.0, 1.0);
+        const WireStatusResult r = wire_status_design(d, eng, req);
+        out.routes_changed = r.change.released > 0;  // else the wires on screen are the same
+        out.summary = r.text;
+      },
+      false, why);
+}
+
+std::optional<WireStatus> Session::wire_status(Id net) const {
+  const auto r = routes();
+  if (!r || (r->wires(net).empty() && r->vias(net).empty())) return std::nullopt;
+  return statuses_ ? statuses_->of(net) : WireStatus::Global;
+}
+
 bool Session::launch(std::string kind, SessionTask task, Effect effect, std::string* why) {
   if (!has_design()) {
     if (why) *why = "no design loaded";
@@ -295,10 +314,11 @@ bool Session::launch(std::string kind, SessionTask task, Effect effect, std::str
         // What the GUI draws: the routes the router holds now, whether the
         // task finished or was cancelled halfway.
         auto take_routes = [&] {
-          if (effect == Effect::ReadOnly && !out->route && !ctl.cancelled()) return;  // timing, QoR, save
+          out->statuses = eng->router.statuses();
+          if (effect == Effect::ReadOnly && !out->route && !out->routes_changed && !ctl.cancelled()) return;  // timing, QoR, save
           out->routes_changed = true;
           out->routes = eng->router.shapes(*d);
-          if (out->routes) out->usage = std::make_shared<RouteUsage3D>(eng->router.route_usage(*d));
+          if (out->routes && eng->router.routed()) out->usage = std::make_shared<RouteUsage3D>(eng->router.route_usage(*d));
           out->routes_version = eng->routed_version;
         };
         try {
@@ -416,6 +436,7 @@ void Session::poll() {
     usage_ = std::move(out->usage);
     routes_version_ = out->routes_version;
   }
+  if (out) statuses_ = std::move(out->statuses);
   if (out && out->undo) undo_.push_back(std::move(out->undo));  // also if it was cancelled too late
   if (out && st == JobState::Done) {
     if (out->placement) placement_ = std::make_shared<PlacementResult>(*out->placement);

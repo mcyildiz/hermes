@@ -74,6 +74,7 @@ struct TaskOutput {
   std::shared_ptr<const RouteShapes> routes;
   std::shared_ptr<const RouteUsage3D> usage;
   std::uint64_t routes_version = 0;
+  std::shared_ptr<const WireStatuses> statuses;  ///< As routes, after every task. Null: all global.
   /// How to take back what the task did (start_undoable()).
   std::shared_ptr<UndoStep> undo;
   /// Logged (channel "cmd") and shown in the console when the task ends.
@@ -147,6 +148,8 @@ class Session {
   bool start_undoable(std::string kind, SessionTask task, std::string* why = nullptr);
   /// Deletes objects in the background (delete_objects()).
   bool start_delete(DeleteKind kind, DeleteTarget target, std::string* why = nullptr);
+  /// Sets or reports the status of wires (wire_status_design()).
+  bool start_wire_status(WireStatusRequest req, std::string* why = nullptr);
   /// The full flow (place, route, timing, QoR) on the session's engines.
   bool start_flow(const FlowOptions& opts, std::string* why = nullptr);
   /// The QoR report, with the options in config().
@@ -175,6 +178,8 @@ class Session {
   /// The global router's routes as of the last finished task. Null without
   /// routes, and while a task that moves cells runs.
   std::shared_ptr<const RouteShapes> routes() const { return busy() && job_edits_ ? nullptr : routes_; }
+  /// Status of the wires of a net in routes(); none without wires.
+  std::optional<WireStatus> wire_status(Id net) const;
   /// Track demand and capacity of those routes, per layer and GCell.
   std::shared_ptr<const RouteUsage3D> usage() const { return busy() && job_edits_ ? nullptr : usage_; }
   /// The design changed after the last global route.
@@ -230,6 +235,7 @@ class Session {
   std::shared_ptr<const TimingStepResult> timing_;
   std::shared_ptr<const RouteShapes> routes_;
   std::shared_ptr<const RouteUsage3D> usage_;
+  std::shared_ptr<const WireStatuses> statuses_;
   std::uint64_t routes_version_ = 0;
   int job_threads_ = 0;
   // Job outputs, filled on the job thread, picked up by poll().

@@ -659,6 +659,7 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     row("Routed wire", !app.selected_wires.empty()  ? app.um(static_cast<Dbu>(wl)) + unit
                        : app.session.routes() && !app.fly_lines ? "none (inside one GCell)"
                                               : "not routed");
+    if (const auto st = app.session.wire_status(id)) row("Wire status", std::string(wire_status_name(*st)));
     if (app.fly_lines) {
       const Id from = net_source(s, id);
       const Id c = s.pin(from).cell;

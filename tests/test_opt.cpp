@@ -573,6 +573,24 @@ void test_layers_need_room() {
   CHECK(full.note.find("no room") != std::string::npos);
 }
 
+/// Nets with fixed wires get no buffers and no layers; the same design without fixed wires gets both.
+void test_fixed_wires_stay() {
+  for (const bool fixed : {false, true}) {
+    Bench b(150);
+    global_route_design(b.d, b.eng, RouteMode::Full, nullptr);
+    WireStatusRequest q;
+    q.all = true;
+    if (fixed) q.set = WireStatus::Fixed;
+    wire_status_design(b.d, b.eng, q);
+    const std::size_t nets = b.d.num_nets();
+    const OptResult r = b.run({"buffer", "assign_layers"});
+    CHECK(r.ran);
+    CHECK((r.buffers_added == 0) == fixed);
+    CHECK((r.nets_on_layers == 0) == fixed);
+    CHECK((b.d.num_nets() == nets) == fixed);
+  }
+}
+
 /// Layers from the user stay, whatever the steps do; new nets behind buffers get them, too.
 void test_user_layers_stay() {
   Bench b(300);
@@ -821,6 +839,7 @@ int main(int argc, char** argv) {
       {"undo", test_undo},
       {"limits", test_limits},
       {"layers_need_room", test_layers_need_room},
+      {"fixed_wires_stay", test_fixed_wires_stay},
       {"user_layers_stay", test_user_layers_stay},
       {"layer_adherence", test_layer_adherence},
       {"layers_given_up", test_layers_given_up},

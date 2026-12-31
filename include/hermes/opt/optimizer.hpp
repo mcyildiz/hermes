@@ -90,6 +90,8 @@ struct OptHooks {
   std::function<std::shared_ptr<const RouteUsage3D>()> usage;  ///< Demand and capacity per layer; null: not known.
   /// How the routes keep to the layers of nets; null: not known.
   std::function<std::shared_ptr<const LayerAdherence>()> adherence;
+  /// Nets whose wires must stay: they get no buffers and no other layers.
+  std::function<bool(Id)> fixed_wires;
   /// Called after each operation, place or route step.
   std::function<void(const struct OptStepReport&)> on_step;
 };
@@ -123,6 +125,7 @@ struct OptContext {
   const StaEngine* sta = nullptr;
   std::shared_ptr<const RouteUsage3D> usage;
   std::shared_ptr<const LayerAdherence> adherence;  ///< Of nets whose routes fit them. Null: not known.
+  std::function<bool(Id)> fixed_wires;  ///< OptHooks::fixed_wires; may be empty.
   double um = 0.001;                    ///< Per database unit.
   double area_left = 0.0;               ///< Growth that is still allowed, um^2.
   std::vector<LayerGroup> groups;       ///< Of the design, fastest first. assign_layers uses the first OptOptions::layer_groups.

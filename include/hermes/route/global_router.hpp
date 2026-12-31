@@ -65,6 +65,13 @@
 // would add overflow, and the repair ends in the best state it went through:
 // rerouting without cell moves never raises the overflow.
 //
+// Status of wires (hermes/route/wire_status.hpp). The wires of a net that are
+// kept (Fixed) stay on their tracks and layers and count in the usage. No
+// route, reroute or repair changes them, nor does clear_routes(); on another
+// GCell grid they take the tracks where they cross its borders. Their net
+// gets no other wires: pins that have moved away stay unconnected
+// (kept_nets()) until the status changes or the wires are removed.
+//
 // State. Routes, usage and history live in the router (indexed by net id),
 // never in Design. The router reads Design only; it is not thread safe (run
 // it from one thread, e.g. a job) but uses the par:: pool inside. With a
@@ -88,6 +95,7 @@
 #include "hermes/route/route_graph.hpp"
 #include "hermes/route/route_shapes.hpp"
 #include "hermes/route/route_usage.hpp"
+#include "hermes/route/wire_status.hpp"
 
 namespace hermes {
 
@@ -329,6 +337,7 @@ struct RerouteResult {
   std::size_t nets_rerouted = 0;
   std::size_t nets_repaired = 0;    ///< Rip-ups of other nets during repair (a net can count per iteration).
   std::size_t nets_local = 0;       ///< update(): nets rerouted inside their only GCell (nothing else changes).
+  std::size_t nets_kept = 0;        ///< Asked for, but their wires are kept (wire_kept()).
   std::size_t nets_skipped = 0;     ///< Could not be connected inside the fence (kept as they were).
   int iterations = 0;
   // With RerouteRequest::report:
@@ -460,13 +469,38 @@ class GlobalRouter {
   /// are left out.
   RemovedRoutes remove_routes(std::span<const Id> nets);
   /// Takes out all routes, with the graph: routed() is false afterwards.
-  RemovedRoutes remove_all_routes();
+  /// Wires that are kept (wire_kept()) go only with `with_kept`.
+  RemovedRoutes remove_all_routes(bool with_kept = false);
+  /// Forgets all routes but wires that are kept: routed() is false afterwards.
+  void clear_routes();
   /// Puts them back, in place of what the nets have now. Returns how many nets
   /// got their route: none if there was a full route in between, or after
-  /// remove_all_routes(), any route.
+  /// remove_all_routes(), any route. A net whose wires are kept now keeps those.
   std::size_t restore_routes(RemovedRoutes removed);
   /// Nets with a wire that touches `area`.
   std::vector<Id> nets_through(const Design& design, const Rect& area) const;
+
+  // --- Status of wires ----------------------------------------------------------
+  /// None for a net without wires.
+  std::optional<WireStatus> wire_status(Id net) const;
+  /// A copy for other threads. Null: all wires are Global (no memory needed).
+  std::shared_ptr<const WireStatuses> statuses() const;
+  /// Nets with wires, by WireStatus.
+  std::vector<std::size_t> count_statuses() const;
+  struct StatusChange {
+    std::size_t changed = 0, same = 0;
+    std::size_t no_wires = 0;   ///< Nets without wires: they have no status.
+    std::size_t no_layers = 0;  ///< Not kept: their wires have no layers yet.
+    std::size_t released = 0;   ///< Of `changed`: were kept, and may change now. Without routes these wires are gone.
+    std::size_t outdated = 0;   ///< Of these: pins or layers changed meanwhile, the next update() reroutes them.
+  };
+  /// Wires that are kept from now on stay as they are at this moment.
+  StatusChange set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to);
+  struct KeptNets {
+    std::size_t nets = 0;
+    std::size_t moved = 0;      ///< Of these, nets whose pins moved or changed since: maybe unconnected.
+  };
+  KeptNets kept_nets(const Design& design) const;
 
   // --- Trials -----------------------------------------------------------------
   /// Records the routes of nets changed from here on, so a trial move
@@ -498,7 +532,8 @@ class GlobalRouter {
                         std::vector<ViaShape>* vias = nullptr) const;
   /// An immutable copy of all routes with their layers, safe to read from
   /// any thread. Null before the first route, or when routes have no layers
-  /// (cancelled full route, layer_assignment off).
+  /// (cancelled full route, layer_assignment off). After clear_routes(): the
+  /// wires that are kept.
   std::shared_ptr<const RouteShapes> shapes(const Design& design) const;
   /// 3-D usage of the current routes (per-layer demand/capacity in tracks,
   /// vias). Before any route, the estimate build_route_usage() on this

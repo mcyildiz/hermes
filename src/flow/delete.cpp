@@ -28,7 +28,8 @@ void check(RunControl* ctl, std::size_t i) {
   if (ctl && i % 4096 == 0) ctl->check_cancelled();
 }
 
-/// The target as sorted ids of objects that exist; `kept`: fixed cells left out.
+/// The target as sorted ids of objects that exist; `kept`: fixed cells, or
+/// nets with fixed wires, left out.
 std::vector<Id> pick(const Design& d, const FlowEngines& eng, DeleteKind kind, const DeleteTarget& t, std::size_t& kept) {
   std::vector<Id> out;
   if (kind == DeleteKind::Insts) {
@@ -53,7 +54,12 @@ std::vector<Id> pick(const Design& d, const FlowEngines& eng, DeleteKind kind, c
   }
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
-  if (kind == DeleteKind::Insts && !t.fixed) kept = std::erase_if(out, [&](Id i) { return d.cell(i).fixed; });
+  if (!t.fixed)
+    kept = std::erase_if(out, [&](Id i) {
+      if (kind == DeleteKind::Insts) return d.cell(i).fixed;
+      const auto s = eng.router.wire_status(i);
+      return s && wire_kept(*s);
+    });
   return out;
 }
 
@@ -122,7 +128,8 @@ DeleteResult delete_objects(Design& design, FlowEngines& eng, DeleteKind kind, c
         ++r.outdated;
       } else {
         ++r.open;
-        unroute.push_back(n);
+        const auto s = eng.router.wire_status(n);
+        if (!s || !wire_kept(*s)) unroute.push_back(n);
       }
     }
   } else if (kind == DeleteKind::Nets) {
@@ -132,7 +139,7 @@ DeleteResult delete_objects(Design& design, FlowEngines& eng, DeleteKind kind, c
     }
   }
   if (kind != DeleteKind::Insts && target.all) {
-    step.removed_ = eng.router.remove_all_routes();
+    step.removed_ = eng.router.remove_all_routes(target.fixed);
     eng.routed_version = 0;
   } else {
     step.removed_ = eng.router.remove_routes(kind == DeleteKind::Insts ? unroute : ids);
@@ -153,10 +160,13 @@ DeleteResult delete_objects(Design& design, FlowEngines& eng, DeleteKind kind, c
 
 std::string delete_text(DeleteKind kind, const DeleteResult& r) {
   std::string t;
+  const std::string fixed_wires = std::format("the wires of {} fixed and stayed (fixed=yes deletes them too)", count(r.kept_fixed, "net are", "nets are"));
   switch (kind) {
     case DeleteKind::Routes:
-      if (r.objects == 0) return "delete routes: no wires there, nothing deleted";
+      if (r.objects == 0 && r.kept_fixed == 0) return "delete routes: no wires there, nothing deleted";
+      if (r.objects == 0) return "delete routes: nothing deleted, " + fixed_wires;
       t = std::format("deleted the wires of {}; the next global_route makes new ones", count(r.objects, "net", "nets"));
+      if (r.kept_fixed > 0) t += "; " + fixed_wires;
       break;
     case DeleteKind::Insts:
       if (r.objects == 0 && r.kept_fixed == 0) return "delete insts: no cells there, nothing deleted";
@@ -168,9 +178,11 @@ std::string delete_text(DeleteKind kind, const DeleteResult& r) {
       if (r.open > 0) t += std::format("; {} left with fewer than two pins", count(r.open, "net is", "nets are"));
       break;
     case DeleteKind::Nets:
-      if (r.objects == 0) return "delete nets: no nets there, nothing deleted";
+      if (r.objects == 0 && r.kept_fixed == 0) return "delete nets: no nets there, nothing deleted";
+      if (r.objects == 0) return "delete nets: nothing deleted, " + fixed_wires;
       t = "deleted " + count(r.objects, "net", "nets");
       if (r.unrouted > 0) t += " with their wires";
+      if (r.kept_fixed > 0) t += "; " + fixed_wires;
       break;
   }
   return t + std::format(", {:.3f} s", r.seconds);

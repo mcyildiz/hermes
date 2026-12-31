@@ -276,9 +276,12 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
   std::string head = r.incremental ? std::format("global route (incremental, {} nets rerouted, {} repaired)",
                                                  r.reroute.nets_rerouted, r.reroute.nets_repaired)
                                    : std::format("global route ({} nets, {} RRR iterations)", g.nets_routed, g.iterations);
-  return std::format("{}{}: WL {}, {}, max util {:.2f}, {} vias, {:.3f} s", head,
-                     g.cancelled ? " (cancelled)" : "", um_text(g.wirelength, dbu_per_um), overflow_text(g),
-                     g.max_utilization, g.vias, r.seconds);
+  std::string t = std::format("{}{}: WL {}, {}, max util {:.2f}, {} vias, {:.3f} s", head,
+                              g.cancelled ? " (cancelled)" : "", um_text(g.wirelength, dbu_per_um), overflow_text(g),
+                              g.max_utilization, g.vias, r.seconds);
+  if (r.kept.nets > 0) t += std::format("; fixed wires of {} net{} stayed", r.kept.nets, r.kept.nets == 1 ? "" : "s");
+  if (r.kept.moved > 0) t += std::format(", {} with pins that moved or changed since and may be unconnected", r.kept.moved);
+  return t;
 }
 
 std::string timing_text(const TimingStepResult& t) {
@@ -327,6 +330,13 @@ std::string delete_args() {
   std::string t;
   for (const DeleteType& d : delete_types()) t += (t.empty() ? "" : "|") + std::string(d.name);
   return t + " <name>... | selected | region=x0,y0,x1,y1 | all [fixed=yes]";
+}
+
+/// "[global|detailed|fixed] [<net>... | ...]"
+std::string wire_status_args() {
+  std::string t;
+  for (const WireStatusInfo& s : wire_statuses()) t += (t.empty() ? "[" : "|") + std::string(s.name);
+  return t + "] [<net>... | selected | region=x0,y0,x1,y1 | all]";
 }
 
 /// Names of cells or nets in a step's argument: a,b,c; "selected" stands for
@@ -1105,7 +1115,7 @@ CommandRegistry::CommandRegistry() {
        "Delete objects. routes: the wires and vias of nets; cells, power and ground stay, the tracks are free again, timing "
        "estimates these wires, and the next global_route makes new ones. insts: cells; their nets stay, without these pins. nets: "
        "nets with their wires; the cells stay. By name, the selected ones, all of them, or by region (microns): the whole route of every net with a "
-       "wire that touches it, the cells wholly inside, the nets with all pins inside. Fixed cells stay; insts with fixed=yes deletes them too. Bring them back with 'undo'",
+       "wire that touches it, the cells wholly inside, the nets with all pins inside. Fixed cells and fixed wires ('wire_status') stay; fixed=yes deletes them too. Bring them back with 'undo'",
        true, [](CommandContext& c, std::vector<std::string> a) {
          const std::string usage = "usage: delete " + delete_args();
          const DeleteType* type = nullptr;
@@ -1119,7 +1129,6 @@ CommandRegistry::CommandRegistry() {
              ++i;
              continue;
            }
-           if (type->kind != DeleteKind::Insts) return fail("fixed= is for insts; " + usage);
            OptionValue v;
            v.text = a[i].substr(6);
            try {
@@ -1146,6 +1155,37 @@ CommandRegistry::CommandRegistry() {
          }
          if (!c.session.start_delete(type->kind, std::move(t), &why)) return fail(why);
          return ok("deleting " + std::string(type->name) + " ...");
+       }});
+  add({"wire_status", wire_status_args(),
+       "Set the status of the wires of nets, by name, the selected ones, by region (microns: every net with a wire that touches it) or all; "
+       "without a status, show it. " + [] {
+         std::string t;
+         for (const WireStatusInfo& s : wire_statuses()) t += std::format("{}{}: {}", t.empty() ? "" : ". ", s.name, s.help);
+         return t;
+       }() + ". Routing goes around fixed wires, placement and global_route leave them, 'delete' too unless fixed=yes. They do not follow "
+       "cells that move",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         const std::string usage = "usage: wire_status " + wire_status_args();
+         WireStatusRequest q;
+         std::string why;
+         std::size_t i = 1;
+         if (a.size() > 1) q.set = parse_wire_status(a[1]);
+         if (q.set) ++i;
+         if (i == a.size()) {
+           if (q.set) return fail("say which nets; " + usage);
+           q.all = true;
+         } else if (a[i] == "all" || a[i].starts_with("region=")) {
+           if (a.size() > i + 1) return fail("'" + a[i] + "' goes alone; " + usage);
+           Rect r;
+           if (a[i] == "all") q.all = true;
+           else if (!parse_region(a[i].substr(7), dbu_per_um(c.session), r, &why)) return fail(why);
+           else q.area = r;
+         } else {
+           for (; i < a.size(); ++i)
+             if (!parse_objects(c, a[i], true, q.nets, &why)) return fail(why + "; " + usage);
+         }
+         if (!c.session.start_wire_status(std::move(q), &why)) return fail(why);
+         return ok();
        }});
   add({"undo", "", "Undo the last edit (move, delete). Steps that place cells or optimize end the history", true,
        [](CommandContext& c, const std::vector<std::string>&) {

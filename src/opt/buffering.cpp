@@ -427,6 +427,7 @@ class Unbuffering : public OptOperation {
     const TimingModel& m = *c.model;
     Id from, to, in;
     if (!nets_of(c, cell, from, to, in)) return false;
+    if (c.fixed_wires && (c.fixed_wires(from) || c.fixed_wires(to))) return false;
     // The net behind goes: not if the user gave it layers that the one in front does not have.
     if (const Net &x = d.nets()[idx(from)], &y = d.nets()[idx(to)]; y.user_layers() && !(x.user_layers() && x.min_layer == y.min_layer && x.max_layer == y.max_layer)) return false;
     // A net on a pin of the design keeps its name.

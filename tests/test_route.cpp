@@ -2616,6 +2616,135 @@ void test_local_net_tracks() {
   CHECK(caps(r) == caps(fresh));
 }
 
+/// Real wires and vias of a net, to compare.
+std::vector<std::array<Dbu, 5>> real_wires(const Design& d, const GlobalRouter& r, Id n) {
+  std::vector<WireSegment> w;
+  std::vector<ViaShape> v;
+  r.net_shapes(d, n, w, &v);
+  std::vector<std::array<Dbu, 5>> out;
+  for (const auto& q : w) out.push_back({q.a.x, q.a.y, q.b.x, q.b.y, q.layer});
+  for (const auto& q : v) out.push_back({q.at.x, q.at.y, q.from, q.to, -1});
+  return out;
+}
+
+// Fixed wires stay to the last segment through every way to change routes, and
+// count in the usage; the other nets go around them.
+void test_fixed_wires() {
+  for (const bool local_tracks : {false, true}) {
+    Design d = make(6000, 1200);
+    d.set_tracking(true);
+    GlobalRouterOptions o = opts();
+    o.local_net_tracks = local_tracks;
+    o.max_iterations = 20;
+    GlobalRouter r(o);
+    CHECK(!r.wire_status(0) && !r.statuses());
+    r.attach(d);
+    r.route(d);
+    CHECK(!r.statuses());  // costs nothing before there is another status
+    std::vector<Id> some;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 7)
+      if (r.wire_status(n)) some.push_back(n);
+    CHECK(some.size() > 500 && *r.wire_status(some[0]) == WireStatus::Global);
+    const auto c = r.set_wire_status(d, some, WireStatus::Fixed);
+    CHECK(c.changed == some.size() && c.released == 0 && r.set_wire_status(d, some, WireStatus::Fixed).same == some.size());
+    std::map<Id, std::vector<std::array<Dbu, 5>>> was;
+    std::size_t with_edges = 0;
+    for (Id n : some) was[n] = real_wires(d, r, n), with_edges += !r.net_edges(n).empty();
+    CHECK(with_edges > 300);
+    const auto same = [&](const char* after) {
+      std::size_t bad = 0;
+      for (const auto& [n, w] : was) bad += real_wires(d, r, n) != w || r.wire_status(n) != WireStatus::Fixed;
+      if (bad) std::fprintf(stderr, "  %zu fixed nets changed after %s\n", bad, after);
+      return bad == 0;
+    };
+    CHECK(same("fixing") && usage_consistent(d, r));
+    const auto edges = routes(d, r);
+
+    // A full route, on the same grid: the same tracks.
+    r.route(d);
+    CHECK(same("a full route") && usage_consistent(d, r) && all_connected(d, r));
+    std::size_t other = 0;
+    const auto now = routes(d, r);
+    for (Id n : some) other += now[static_cast<std::size_t>(n)] != edges[static_cast<std::size_t>(n)];
+    if (other) std::fprintf(stderr, "  %zu of %zu fixed nets take other GCell edges\n", other, some.size());
+    CHECK(other == 0);
+    for (RouteStage st : {RouteStage::Pattern, RouteStage::RipupReroute, RouteStage::LayerAssign, RouteStage::RipupReroute}) {
+      r.run_stage(d, st);
+      CHECK(same(route_stage_name(st)) && usage_consistent(d, r));
+    }
+
+    // Asked to reroute them, or their region.
+    CHECK(r.reroute(d, {.nets = some}).nets_kept == some.size() && same("reroute"));
+    CHECK(r.reroute_region(d, {0, 0, d.die().xhi / 2, d.die().yhi / 2}).nets_kept > 50 && same("a region") && usage_consistent(d, r));
+
+    // Cells move, some away and back: the wires stay.
+    std::vector<Point> home;
+    for (Id i = 0; i < 300; ++i) home.push_back(d.cell(i).loc);
+    for (Id i = 0; i < 300; ++i) d.move_cell(i, home[static_cast<std::size_t>((i + 150) % 300)]);
+    d.flush();
+    r.update(d);
+    const auto k = r.kept_nets(d);
+    CHECK(k.nets == some.size() && k.moved > 20 && k.moved < 400 && same("moves") && usage_consistent(d, r));
+    std::size_t outdated = 0;
+    for (Id n : some) outdated += !r.route_is_current(d, n);
+    CHECK(outdated == k.moved);
+    r.route(d);
+    CHECK(same("a full route after moves") && usage_consistent(d, r));
+    CHECK(r.routes_current(d));
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+      if (!was.count(n)) CHECK(connected(d, r, n));
+
+    // Without a graph, and on another one.
+    r.clear_routes();
+    CHECK(!r.routed() && !r.complete() && same("clear_routes") && r.nets_through(d, d.die()).size() == some.size());
+    const auto alone = r.shapes(d);
+    CHECK(alone && alone->num_wires() > 0 && alone->wires(some[1]).size() + alone->vias(some[1]).size() == was[some[1]].size());
+    GlobalRouterOptions coarse = o;
+    coarse.gcell_rows = 9.0;
+    r.set_options(coarse);
+    r.route(d);
+    CHECK(same("another grid") && usage_consistent(d, r));
+    r.set_options(o);
+    r.route(d);
+    const GlobalRouter copy = r;
+    CHECK(real_wires(d, copy, some[0]) == was[some[0]]);
+
+    // Taken out with the others left, and back.
+    auto all = r.remove_all_routes();
+    CHECK(!r.routed() && same("removing the others"));
+    CHECK(r.restore_routes(std::move(all)) > 0 && r.routed() && same("undo") && usage_consistent(d, r));
+    auto gone = r.remove_routes(some);
+    CHECK(gone.nets() == some.size() && !r.wire_status(some[0]) && r.kept_nets(d).nets == 0 && usage_consistent(d, r));
+    CHECK(r.restore_routes(std::move(gone)) == some.size() && same("putting them back") && usage_consistent(d, r));
+
+    // Free again: like any other net.
+    const auto free = r.set_wire_status(d, some, WireStatus::Global);
+    CHECK(free.released == some.size() && free.outdated >= k.moved && !r.statuses());
+    r.update(d);
+    CHECK(all_connected(d, r) && usage_consistent(d, r));
+    for (Id n : some) CHECK(r.route_is_current(d, n));
+  }
+
+  // Detailed: a mark that lasts until this router changes the wires.
+  Design d = make(3000, 1200);
+  GlobalRouter r(opts());
+  r.route(d);
+  const Id c = routed_cell(d, r, 5);
+  Id net = kInvalidId;
+  for (Id p : d.cell_pins(c))
+    if (const Id n = d.pin(p).net; n != kInvalidId && !r.net_edges(n).empty()) net = n;
+  std::vector<Id> all(d.num_nets());
+  std::iota(all.begin(), all.end(), 0);
+  r.set_wire_status(d, all, WireStatus::Detailed);
+  d.move_cell(c, {d.die().xhi - d.cell(c).loc.x - 2000, d.cell(c).loc.y});
+  d.flush();
+  r.update(d);
+  const auto n = r.count_statuses();
+  CHECK(r.wire_status(net) == WireStatus::Global && n[0] > 0 && n[0] < 400 && n[1] > 1000 && n[2] == 0);
+  r.route(d);
+  CHECK(!r.statuses());
+}
+
 // Every wire has a width: the layer's default, or that of the net's rule.
 void test_wire_widths() {
   Design d = make(3000);
@@ -3039,6 +3168,7 @@ int main(int argc, char** argv) {
       {"route_stages", test_route_stages},
       {"cancel_leaves_consistent_state", test_cancel_leaves_consistent_state},
       {"route_usage_matches_stats", test_route_usage_matches_stats},
+      {"fixed_wires", test_fixed_wires},
       {"wire_widths", test_wire_widths},
       {"shapes_match_routes", test_shapes_match_routes},
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},

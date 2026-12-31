@@ -46,6 +46,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `incremental_place [cells=NAME,...\|selected] [wirelength=0] [region=x0,y0,x1,y1]` | Legal places near where they are for the listed cells and for every std cell that is not legal now (moved, resized, new, under a macro); only cells near them move |
 | `fix_dense_spots [region=x0,y0,x1,y1]` | Take cells out of places that more nets must leave than there are tracks; `place` and `flow` do this after legalization (`spots=0`: not) |
 | `delete routes\|insts\|nets <name>... \| selected \| region=x0,y0,x1,y1 \| all [fixed=yes]` | Delete the wires of nets, cells, or nets with their wires (see [Deleting](#deleting)); `undo` brings them back |
+| `wire_status [global\|detailed\|fixed] [<net>... \| selected \| region=x0,y0,x1,y1 \| all]` | Set the status of nets' wires, or show it; fixed wires stay as they are (see [Wire status](#wire-status)) |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
@@ -1458,13 +1459,13 @@ left out. Unselected nets have none.
 
 | | deletes | stays | in a region |
 |---|---|---|---|
-| `routes` | wires and vias of the nets | nets, cells, power and ground | the whole route of every net with a wire that touches it |
+| `routes` | wires and vias of the nets; with `fixed=yes` also fixed ones | nets, cells, power and ground | the whole route of every net with a wire that touches it |
 | `insts` | cells and macros that are not fixed; with `fixed=yes` also the fixed ones | their nets, without these pins | cells wholly inside |
-| `nets` | nets with their wires | cells | nets with all pins inside |
+| `nets` | nets with their wires; with `fixed=yes` also those with fixed wires | cells | nets with all pins inside |
 
 The tracks of deleted wires are free at once. A net that lost a pin to `delete insts`
 keeps its old wires until the next `global_route`, which reroutes only such nets; with
-fewer than two pins left it loses them. Timing estimates the wires of all these nets
+fewer than two pins left it loses them (fixed wires stay). Timing estimates the wires of all these nets
 until then. Deleting a macro makes the next `global_route` a full one.
 
 Delete (or Cmd/Ctrl-Backspace) deletes the selected cells (not the fixed
@@ -1473,6 +1474,30 @@ button to the toolbar; the same option in `hermes.cfg` keeps it there.
 The undo history ends at steps that place cells or optimize. After a full
 `global_route`, `undo` still brings back cells and nets, but not the old wires.
 New kinds of objects: `hermes/flow/delete.hpp`.
+
+### Wire status
+
+The wires and vias of a net have one status together. The net inspector shows it.
+
+| Status | |
+|---|---|
+| `global` | made by the global router, which may change them (every new route) |
+| `detailed` | for wires of a detailed router. There is none yet, so only `wire_status` sets it. The global router may replace them, and they are `global` again then |
+| `fixed` | stay as they are |
+
+`wire_status fixed clk` fixes the wires of a net, `wire_status global clk` frees them,
+`wire_status` alone counts the nets of each status. Fixed wires:
+
+* stay through `place`, a full `global_route` and `delete` (without `fixed=yes`); other
+  nets see their tracks as used. The congestion estimate inside `place` does not.
+* do not follow cells that move. Pins that are no longer on the wires stay unconnected;
+  `global_route` and `wire_status` say how many nets have such pins. Free the net and run
+  `global_route` to connect them.
+* keep their net as it is in `optimize`: no buffers in it, no other layers.
+
+`undo` does not take back `wire_status`, and no file stores it. It costs one byte per net
+once a net is not `global`, and about 270 bytes for each fixed net.
+New statuses: one value in `hermes/route/wire_status.hpp`, one line in `wire_status.cpp`.
 
 ### Selecting several objects
 

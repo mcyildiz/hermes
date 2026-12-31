@@ -174,6 +174,7 @@ class Runner {
   }
 
   void prepare() {
+    c_.fixed_wires = hooks_.fixed_wires;
     const Design& d = c_.design;
     const OptOptions& o = c_.options;
     c_.um = d.dbu_per_micron() > 0 ? 1.0 / d.dbu_per_micron() : 0.001;
@@ -355,6 +356,7 @@ class Runner {
       // Try everything.
       const auto t1 = Clock::now();
       std::vector<Id> targets = op.targets(c_);
+      if (op.targets_nets() && c_.fixed_wires) std::erase_if(targets, [&](Id n) { return c_.fixed_wires(n); });
       std::erase_if(targets, [&](Id t) { return blocked.contains(t) || nothing.contains(t); });
       if (round == 0) s.targets = targets.size();
       std::vector<OptChange> found(targets.size());

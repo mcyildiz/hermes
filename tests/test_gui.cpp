@@ -1186,7 +1186,7 @@ void test_delete() {
 
   // Nothing is deleted without saying what.
   for (const char* bad : {"delete", "delete all", "delete routes", "delete insts", "delete cows all", "delete routes nosuchnet", "delete insts u7 nosuchcell",
-                          "delete nets region=1,2,3", "delete insts all u7", "delete insts region=0,0,9,9 u7", "delete insts fixed=yes", "delete insts u7 fixed=maybe", "delete nets all fixed=yes"})
+                          "delete nets region=1,2,3", "delete insts all u7", "delete insts region=0,0,9,9 u7", "delete insts fixed=yes", "delete insts u7 fixed=maybe"})
     CHECK(!reg.run(ctx, bad).ok && !s.busy());
   CHECK(live_cells() == cells && live_nets() == nets && s.undo_depth() == 0);
   run({"delete routes all"});  // there are none
@@ -1299,6 +1299,88 @@ void test_delete() {
   s.adopt(small(300));
   CHECK(s.undo_depth() == 0 && !reg.run(ctx, "undo").ok);
   run({"delete insts u1"});  // left open when the session ends
+}
+
+// The status of wires: shown and set by name and region; delete, place and
+// global_route leave fixed wires.
+void test_wire_status() {
+  Session s;
+  StubView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  const auto run = [&](std::vector<std::string> lines) {
+    ScriptRunner sr;
+    sr.add(lines);
+    run_script(sr, ctx, reg);
+    CHECK(!sr.failed());
+    if (sr.failed()) std::fprintf(stderr, "  %s: %s\n", lines[0].c_str(), sr.error().c_str());
+  };
+  log::set_level("", log::Level::Info);
+  s.adopt(small(2000));
+  const auto wires = [&](Id n) {
+    std::vector<int> x;
+    if (s.routes())
+      for (const auto& q : s.routes()->wires(n)) x.insert(x.end(), {q.x, q.y, q.length, q.layer});
+    return x;
+  };
+  const auto last = [&] {
+    const auto l = s.log_lines();
+    const auto it = std::find_if(l.rbegin(), l.rend(), [](const LogLine& x) { return x.channel == "cmd"; });
+    return it == l.rend() ? std::string() : it->text;
+  };
+  run({"wire_status"});
+  CHECK(!s.wire_status(0));
+  run({"global_route"});
+  Id a = 0;
+  while (wires(a).size() < 12) ++a;
+  Id b = a + 1;
+  while (wires(b).size() < 12) ++b;
+  const std::string A(s.snapshot()->net_name(a)), B(s.snapshot()->net_name(b));
+  CHECK(s.wire_status(a) == WireStatus::Global);
+  for (const char* bad : {"wire_status fixed", "wire_status nosuchnet", "wire_status fixed nosuchnet", "wire_status fixed all n1", "wire_status fixed region=1,2"})
+    CHECK(!reg.run(ctx, bad).ok && !s.busy());
+  const auto before = s.routes();
+  run({"wire_status fixed " + A});
+  CHECK(s.wire_status(a) == WireStatus::Fixed && s.wire_status(b) == WireStatus::Global && s.routes() == before && !s.routes_stale());
+  run({"wire_status " + A});
+  CHECK(last().find("fixed") != std::string::npos);
+  const auto w = wires(a);
+
+  // Deleting.
+  run({"delete routes " + A});
+  CHECK(wires(a) == w && s.undo_depth() == 0 && last().find("fixed=yes") != std::string::npos);
+  run({"delete nets " + A + "," + B});
+  CHECK(!s.snapshot()->net(a).removed && s.snapshot()->net(b).removed && wires(a) == w);
+  run({"undo", "delete routes all"});
+  CHECK(wires(a) == w && wires(b).empty() && s.wire_status(a) == WireStatus::Fixed && !s.usage());
+  run({"global_route"});
+  CHECK(!s.last_route()->incremental && wires(a) == w && !wires(b).empty() && s.last_route()->kept.nets == 1 && s.last_route()->kept.moved == 0);
+  run({"delete routes fixed=yes " + A});
+  CHECK(wires(a).empty() && !s.wire_status(a));
+  run({"undo"});
+  CHECK(wires(a) == w && s.wire_status(a) == WireStatus::Fixed);
+  run({"delete routes all fixed=yes"});
+  CHECK(!s.routes());
+  run({"undo", "delete nets all fixed=yes", "undo"});
+  CHECK(wires(a) == w && s.wire_status(a) == WireStatus::Fixed);
+  run({"delete insts all fixed=yes"});  // the nets have no pins now
+  CHECK(wires(a) == w && wires(b).empty());
+  run({"undo"});
+
+  // Placement moves the cells away; the wires stay, also on screen.
+  run({"place"});
+  CHECK(wires(a) == w && wires(b).empty() && s.wire_status(a) == WireStatus::Fixed && !s.usage());
+  run({"timing engine=wire", "global_route", "timing"});
+  CHECK(wires(a) == w && !wires(b).empty() && s.last_route()->kept.moved == 1);
+  run({"wire_status global " + A});
+  CHECK(s.routes_stale() && s.wire_status(a) == WireStatus::Global);
+  run({"global_route"});
+  CHECK(!s.routes_stale() && wires(a) != w && s.last_route()->kept.nets == 0);
+  run({"wire_status fixed region=5,5,15,15", "wire_status"});
+  CHECK(last().find(" 0 fixed") == std::string::npos);
+  run({"wire_status fixed all", "delete routes all"});
+  CHECK(!wires(a).empty() && !wires(b).empty());
+  log::set_level("", log::Level::Warn);
 }
 
 // Routing on its own: a placed design straight from a file routes without a
@@ -1435,6 +1517,7 @@ int main() {
       {"step_commands", test_step_commands},
       {"region_commands", test_region_commands},
       {"delete", test_delete},
+      {"wire_status", test_wire_status},
       {"route_standalone", test_route_standalone},
       {"overflow_view", test_overflow_view},
       {"line_reader", test_line_reader},

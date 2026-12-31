@@ -81,8 +81,9 @@ class StoredWires {
   void add_net(const StoredWires& o, std::size_t i, bool only_kept);
   /// Those of `old` that `take` wants (0: no, 1: only what is kept, 2: all),
   /// and all of `parts`, whose nets replace those of `old`. `parts`: in
-  /// ascending order, one after the other. Null if nothing is left.
-  static std::shared_ptr<const StoredWires> merge(const StoredWires* old, const std::function<int(Id)>& take, std::span<const StoredWires> parts);
+  /// ascending order, one after the other; each is emptied once it is copied.
+  /// Null if nothing is left.
+  static std::shared_ptr<const StoredWires> merge(const StoredWires* old, const std::function<int(Id)>& take, std::span<StoredWires> parts);
 
   // --- Reading --------------------------------------------------------------------
   Point from() const { return from_; }

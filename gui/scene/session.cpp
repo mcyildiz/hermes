@@ -302,14 +302,10 @@ Session::WireStatusCount Session::wire_status(Id net) const {
   return c;
 }
 
-std::string Session::WireStatusCount::text() const {
-  std::string t;
-  for (const WireStatusInfo& i : wire_statuses()) {
-    const auto k = static_cast<std::size_t>(i.status);
-    if (empty() || wires[k] + vias[k] == 0) continue;
-    t += std::format("{}{}: {} wires, {} vias", t.empty() ? "" : "\n", i.name, wires[k], vias[k]);
-  }
-  return t;
+std::string Session::WireStatusCount::text(WireStatus s) const {
+  const auto k = static_cast<std::size_t>(s);
+  if (empty() || wires[k] + vias[k] == 0) return {};
+  return std::format("{}, {} via{}", wires[k], vias[k], vias[k] == 1 ? "" : "s");
 }
 
 bool Session::launch(std::string kind, SessionTask task, Effect effect, std::string* why) {

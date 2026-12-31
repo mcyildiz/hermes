@@ -425,7 +425,7 @@ A selected net without wires shows dashed fly lines from its driver to each othe
 
 | Command | Deletes | Keeps |
 |---|---|---|
-| `delete routes ...` | Wires and vias of nets that are not fixed; with `fixed=yes` also fixed ones | Nets, cells, power and ground |
+| `delete routes ...` | Wires and vias that are not fixed; with `fixed=yes` also fixed ones | Nets, cells, power and ground |
 | `delete insts ...` | Cells and macros that are not fixed; with `fixed=yes` also the fixed ones | Their nets, without these pins |
 | `delete nets ...` | Nets with their wires; with `fixed=yes` also those with fixed wires | Cells |
 
@@ -438,13 +438,15 @@ In the GUI, Delete (or Cmd + Backspace) deletes the selected cells that are not 
 ```
 wire_status fixed clk
 wire_status fixed selected
+wire_status fixed clicked
+wire_status fixed region=10,10,20,20
 wire_status global clk
 wire_status
 ```
 
-The wires and vias of a net have one status together: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix wires, the third frees them, the last counts the nets of each status. The net inspector shows the status, too.
+Every wire and via has its own status: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button to fix or free it.
 
-Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. `optimize` puts no buffers in their nets and does not change their layers. Fixed wires do not follow cells that move: pins that are no longer on them stay unconnected, and `global_route` warns about them. Free the net and run `global_route` to connect them.
+Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. The router makes the rest of the net and joins it to them. If cells move, fixed wires stay where they are, and `global_route` joins the pins to them with new wires. `optimize` puts no buffers in nets with fixed wires and does not change their layers.
 
 `undo` does not take back a status, and it is not saved in a file.
 

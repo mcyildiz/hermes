@@ -659,7 +659,11 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     row("Routed wire", !app.selected_wires.empty()  ? app.um(static_cast<Dbu>(wl)) + unit
                        : app.session.routes() && !app.fly_lines ? "none (inside one GCell)"
                                               : "not routed");
-    if (const auto st = app.session.wire_status(id); !st.empty()) row("Wire status", st.text());
+    {
+      const auto st = app.session.wire_status(id);
+      for (const WireStatusInfo& i : wire_statuses())
+        if (const std::string t = st.text(i.status); !t.empty()) row((std::string(i.name) + " wires").c_str(), t);
+    }
     if (app.fly_lines) {
       const Id from = net_source(s, id);
       const Id c = s.pin(from).cell;
@@ -671,7 +675,7 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
       const std::uint32_t st = app.clicked_wire->style;
       const auto w = app.clicked();
       const WireStatus now = w ? app.session.wire_status(w->first, w->second) : WireStatus::Global;
-      row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.width_um(style::width_of(st)) + unit + (w ? ", " + std::string(wire_status_name(now)) : ""));
+      row("Clicked", app.layers[style::layer_of(st)].name + (w ? ", " + std::string(wire_status_name(now)) : "") + "\nwidth " + app.width_um(style::width_of(st)) + unit);
       if (w && !app.session.busy()) {
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(1);

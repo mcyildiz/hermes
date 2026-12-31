@@ -183,8 +183,7 @@ class Session {
   struct WireStatusCount {
     std::vector<std::size_t> wires, vias;
     bool empty() const { return wires.empty(); }
-    /// "3 fixed, 12 global"; vias too.
-    std::string text() const;
+    std::string text(WireStatus s) const;  ///< "12, 3 vias"; empty: none of this status
   };
   WireStatusCount wire_status(Id net) const;
   /// Status of wire k of the net, as routes() counts them.

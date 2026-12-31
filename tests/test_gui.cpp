@@ -1422,7 +1422,7 @@ void test_wire_status() {
   // One wire, as after a click, and those in an area.
   log::set_level("", log::Level::Info);
   run({"wire_status global all", "global_route mode=full"});
-  CHECK(s.wire_status(a).text().find("fixed") == std::string::npos && !reg.run(ctx, "wire_status fixed clicked").ok);
+  CHECK(s.wire_status(a).text(WireStatus::Fixed).empty() && !reg.run(ctx, "wire_status fixed clicked").ok);
   v.wire = {a, 2};
   run({"wire_status fixed clicked"});
   CHECK(s.wire_status(a).wires[2] == 1 && s.wire_status(a).vias[2] == 0 && s.wire_status(a, 2) == WireStatus::Fixed && s.wire_status(a, 1) == WireStatus::Global);

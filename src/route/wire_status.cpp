@@ -37,15 +37,13 @@ void StoredWires::add_net(const StoredWires& o, std::size_t i, bool only_kept) {
   copy(o.vias_, o.via_status_, o.via_span(i), vias_, via_status_);
 }
 
-std::shared_ptr<const StoredWires> StoredWires::merge(const StoredWires* old, const std::function<int(Id)>& take, std::span<const StoredWires> parts) {
-  const StoredWires* like = old;
+std::shared_ptr<const StoredWires> StoredWires::merge(const StoredWires* old, const std::function<int(Id)>& take, std::span<StoredWires> parts) {
   std::size_t nets = old ? old->nets_.size() : 0, wires = old ? old->wires_.size() : 0, vias = old ? old->vias_.size() : 0;
   for (const StoredWires& p : parts) {
-    if (!like) like = &p;
     nets += p.nets_.size(), wires += p.wires_.size(), vias += p.vias_.size();
   }
   if (nets == 0) return nullptr;
-  auto out = std::make_shared<StoredWires>(like->from_, like->vertical_);
+  auto out = std::make_shared<StoredWires>(old ? old->from_ : parts[0].from_, old ? old->vertical_ : parts[0].vertical_);
   out->nets_.reserve(nets);
   out->wires_.reserve(wires), out->wire_status_.reserve(wires);
   out->vias_.reserve(vias), out->via_status_.reserve(vias);
@@ -54,12 +52,14 @@ std::shared_ptr<const StoredWires> StoredWires::merge(const StoredWires* old, co
     for (; old && a < old->nets_.size() && old->nets_[a].net < before; ++a)
       if (const int t = take(old->nets_[a].net)) out->add_net(*old, a, t == 1);
   };
-  for (const StoredWires& p : parts)
+  for (StoredWires& p : parts) {
     for (std::size_t i = 0; i < p.nets_.size(); ++i) {
       older(p.nets_[i].net);
       if (old && a < old->nets_.size() && old->nets_[a].net == p.nets_[i].net) ++a;
       out->add_net(p, i, false);
     }
+    p = StoredWires(p.from_, p.vertical_);  // gives its memory back: there are never two copies of all
+  }
   older(std::numeric_limits<Id>::max());
   if (out->nets_.empty()) return nullptr;
   if (out->wires_.size() < wires / 2) {  // most of it is gone

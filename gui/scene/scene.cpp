@@ -411,7 +411,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
   }
   // Power/ground rectangles that meet the window: a count per block and
   // layer, then each block writes its own part, by layer.
-  if (o.pg) {
+  if (o.pg && (o.via_types || o.pg->vias.empty())) {
     constexpr int L = LayerSet::kMaxLayers;
     const PgNetwork& P = *o.pg;
     const std::size_t nw = P.wires.size(), n = nw + P.vias.size();
@@ -429,7 +429,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
           continue;
         }
         const auto& v = P.vias[i - nw];
-        for (const auto& p : P.via_defs[static_cast<std::size_t>(v.def)].pads)
+        for (const ViaType::Pad& p : (*o.via_types)[v.type].pads)
           rect(p.layer, {v.at.x + p.box.xlo, v.at.y + p.box.ylo, v.at.x + p.box.xhi, v.at.y + p.box.yhi});
       }
     };
@@ -628,7 +628,7 @@ std::optional<MetalShape> metal_shape(const TechInfo& t, const DesignSnapshot& s
       out = {P.wires[i].box, P.wires[i].layer};
     } else if (i - P.wires.size() < P.vias.size()) {
       const auto& v = P.vias[i - P.wires.size()];
-      const auto& pads = P.via_defs[static_cast<std::size_t>(v.def)].pads;
+      const auto& pads = (*t.via_types)[v.type].pads;
       if (part < 0 || static_cast<std::size_t>(part) >= pads.size()) return out;
       const auto& q = pads[static_cast<std::size_t>(part)];
       out = {{v.at.x + q.box.xlo, v.at.y + q.box.ylo, v.at.x + q.box.xhi, v.at.y + q.box.yhi}, q.layer};
@@ -674,7 +674,7 @@ PickResult pick_metal(const PickContext& ctx, Point p, double tol) {
       test(P.wires[i].layer, P.wires[i].box, {PickResult::Kind::Pg, static_cast<Id>(i), -1, -1});
     for (std::size_t i = 0; i < P.vias.size(); ++i) {
       const auto& v = P.vias[i];
-      const auto& pads = P.via_defs[static_cast<std::size_t>(v.def)].pads;
+      const auto& pads = (*ctx.tech->via_types)[v.type].pads;
       for (std::size_t k = 0; k < pads.size(); ++k) {
         const Rect& b = pads[k].box;
         test(pads[k].layer, {v.at.x + b.xlo, v.at.y + b.ylo, v.at.x + b.xhi, v.at.y + b.yhi},

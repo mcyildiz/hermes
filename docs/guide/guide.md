@@ -499,7 +499,7 @@ Routing layers, vias, rows and the GCell grid start hidden. Use **All layers** a
 | `ndr on` | Only wires of nets with a non-default rule |
 | `layers` | The list of layer names |
 
-`layer_info` prints width, spacing, pitch, RC and tracks per layer. A `*` marks a value Hermes derived.
+`layer_info` prints width, spacing, pitch, RC and tracks per layer. A `*` marks a value Hermes derived. `via_types` lists the via types with their cuts and enclosures.
 
 Clicking a wire selects its whole net on all layers. Dashed white lines lead to pins the route does not reach, because their cells moved since.
 

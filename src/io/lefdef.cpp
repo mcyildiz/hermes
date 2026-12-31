@@ -65,7 +65,36 @@ void LefLibrary::add_routing_layer(LefLayer l) {
       return;
     }
   }
+  add_layer_ref(LayerRef::Kind::Routing, l.name);
   routing_layers.push_back(std::move(l));
+}
+
+void LefLibrary::add_cut_layer(LefCutLayer l) {
+  for (LefCutLayer& o : cut_layers) {
+    if (o.name == l.name) {
+      o = std::move(l);
+      return;
+    }
+  }
+  add_layer_ref(LayerRef::Kind::Cut, l.name);
+  cut_layers.push_back(std::move(l));
+}
+
+void LefLibrary::add_layer_ref(LayerRef::Kind kind, const std::string& name) {
+  for (const LayerRef& o : layer_order)
+    if (o.name == name) return;
+  layer_order.push_back({kind, name});
+}
+
+void LefLibrary::add_via(LefVia v) {
+  const auto [it, fresh] = via_index_.try_emplace(v.name, vias.size());
+  if (fresh) vias.push_back(std::move(v));
+  else vias[it->second] = std::move(v);
+}
+
+const LefVia* LefLibrary::find_via(std::string_view name) const {
+  const auto it = via_index_.find(name);
+  return it == via_index_.end() ? nullptr : &vias[it->second];
 }
 
 void LefLibrary::add_rule(LefRule r) {
@@ -320,6 +349,7 @@ struct GeneratedVia {
   double enclosure[4] = {0, 0, 0, 0}, offset[4] = {0, 0, 0, 0};  // bottom x y, top x y
   double origin[2] = {0, 0};
   double rowcol[2] = {1, 1};
+  bool pattern = false;
 
   /// Reads the values of keyword `t`; false if it is not one of these.
   bool option(Lexer& lx, std::string_view t) {
@@ -342,6 +372,9 @@ struct GeneratedVia {
       read(origin, 2);
     } else if (t == "OFFSET") {
       read(offset, 4);
+    } else if (t == "PATTERN") {
+      lx.expect_any("cut pattern");
+      pattern = true;
     } else {
       return false;
     }
@@ -350,6 +383,7 @@ struct GeneratedVia {
 
   void add_shapes(LefVia& v) const {
     if (bottom.empty()) return;
+    v.has_pattern = pattern;
     const double hx = 0.5 * (rowcol[1] * cut_size[0] + (rowcol[1] - 1) * cut_spacing[0]);
     const double hy = 0.5 * (rowcol[0] * cut_size[1] + (rowcol[0] - 1) * cut_spacing[1]);
     const auto add = [&](const std::string& layer, const double* enc, const double* off) {
@@ -358,6 +392,11 @@ struct GeneratedVia {
     };
     add(bottom, enclosure, offset);
     add(top, enclosure + 2, offset + 2);
+    for (int j = 0; j < static_cast<int>(rowcol[0]); ++j)
+      for (int i = 0; i < static_cast<int>(rowcol[1]); ++i) {
+        const double x = origin[0] - hx + i * (cut_size[0] + cut_spacing[0]), y = origin[1] - hy + j * (cut_size[1] + cut_spacing[1]);
+        v.shapes.push_back({cut, x, y, x + cut_size[0], y + cut_size[1]});
+      }
   }
 };
 
@@ -382,9 +421,9 @@ class LefParser {
         parse_layer();
       } else if (t == "NONDEFAULTRULE") {
         parse_rule();
-      } else if (t == "VIA") {
+      } else if (same_word(t, "VIA")) {
         parse_via();
-      } else if (t == "VIARULE") {
+      } else if (same_word(t, "VIARULE")) {
         const std::string name(lx_.expect_any("name"));
         // A VIARULE header line may carry extra words (e.g. DEFAULT,
         // GENERATE); skip_block scans for `END <name>` regardless.
@@ -558,7 +597,8 @@ class LefParser {
   void parse_layer() {
     LefLayer l;
     l.name = std::string(lx_.expect_any("layer name"));
-    bool routing = false;
+    std::string type;
+    double per_cut = -1.0;                                   // RESISTANCE of a cut layer
     double pitch[2] = {0.0, 0.0}, offset[2] = {-1.0, -1.0};  // x, y
     double plain = 0.0, conditional = 0.0;                   // SPACING
     std::vector<std::pair<double, double>> table;            // SPACINGTABLE: wider than, spacing
@@ -578,7 +618,7 @@ class LefParser {
         break;
       }
       if (t == "TYPE") {
-        routing = lx_.expect_any("layer type") == "ROUTING";
+        type = std::string(lx_.expect_any("layer type"));
         lx_.skip_statement();
       } else if (t == "DIRECTION") {
         l.horizontal = lx_.expect_any("direction") == "HORIZONTAL";
@@ -618,8 +658,10 @@ class LefParser {
         }
       } else if (t == "SPACINGTABLE") {
         parse_spacing_table(table, l);
+      } else if (t == "RESISTANCE" && type == "CUT") {
+        per_cut = lx_.number("resistance per cut");
+        finish();
       } else if (t == "RESISTANCE" || t == "CAPACITANCE") {
-        // Per-cut values of cut layers have no keyword.
         double& v = t == "RESISTANCE" ? l.res_sq : l.cap_area;
         if (lx_.peek() == "RPERSQ" || lx_.peek() == "CPERSQDIST") {
           lx_.next();
@@ -633,7 +675,9 @@ class LefParser {
         lx_.skip_statement();
       }
     }
-    if (!routing) return;
+    if (type == "MASTERSLICE") lib_.add_layer_ref(LefLibrary::LayerRef::Kind::Master, l.name);
+    if (type == "CUT") lib_.add_cut_layer({l.name, per_cut});
+    if (type != "ROUTING") return;
     l.pitch = pitch[l.horizontal ? 1 : 0];
     l.offset = offset[l.horizontal ? 1 : 0];
     double from_table = table.empty() ? 0.0 : table.front().second;
@@ -746,13 +790,20 @@ class LefParser {
         while (lx_.peek() != ";") c.push_back(lx_.number("coordinate"));
         lx_.next();
         add_via_shape(v, layer, c, lx_);
-      } else if (!gen.option(lx_, t) && t != ";" && !same_word(t, "DEFAULT") && !same_word(t, "GENERATED") && !same_word(t, "TOPOFSTACKONLY")) {
+      } else if (same_word(t, "DEFAULT")) {
+        v.is_default = true;
+      } else if (t == "RESISTANCE") {
+        v.resistance = lx_.number("resistance");
+        lx_.skip_statement();
+      } else if (same_word(t, "VIARULE")) {
+        v.rule = std::string(lx_.expect_any("rule name"));
+        lx_.skip_statement();
+      } else if (!gen.option(lx_, t) && t != ";" && !same_word(t, "GENERATED") && !same_word(t, "TOPOFSTACKONLY")) {
         lx_.skip_statement();
       }
     }
     gen.add_shapes(v);
-    std::string key = v.name;
-    lib_.vias.insert_or_assign(std::move(key), std::move(v));
+    lib_.add_via(std::move(v));
   }
 
   void parse_site() {
@@ -1679,9 +1730,9 @@ class DefParser {
       std::vector<Rect> rects;
       for (const LefShape& s : v) {
         if (!s.via.empty()) {
-          const auto it = lib_.vias.find(s.via);
-          if (it == lib_.vias.end()) continue;
-          for (const LefVia::Shape& q : it->second.shapes)
+          const LefVia* v = lib_.find_via(s.via);
+          if (!v) continue;
+          for (const LefVia::Shape& q : v->shapes)
             add(q.layer, {um(s.points[0] + q.xlo), um(s.points[1] + q.ylo), um(s.points[0] + q.xhi), um(s.points[1] + q.yhi)}, any_width, -1);
           continue;
         }
@@ -1753,14 +1804,84 @@ class DefParser {
             c.push_back(static_cast<double>(p.y));
           }
           add_via_shape(v, layer, c, lx_);
+        } else if (u == "VIARULE") {
+          v.rule = std::string(lx_.expect_any("rule name"));
         } else {
           gen.option(lx_, u);
         }
       }
       gen.add_shapes(v);
       std::string key = v.name;
-      def_vias_.insert_or_assign(std::move(key), std::move(v));
+      const auto [it, fresh] = def_via_index_.try_emplace(std::move(key), def_vias_.size());
+      if (fresh) def_vias_.push_back(std::move(v));
+      else def_vias_[it->second] = std::move(v);
     }
+  }
+
+  /// The design's via types: those of the LEF, then those of the DEF, which
+  /// replace LEF vias of the same name. Once: VIAS comes before all that uses it.
+  const ViaTypes& via_types() {
+    if (via_types_) return *via_types_;
+    via_types_ = std::make_shared<ViaTypes>();
+    ViaTypes& out = *via_types_;
+    std::unordered_map<std::string_view, std::int32_t> routing, cut;
+    for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i) routing.emplace(lib_.routing_layers[i].name, static_cast<std::int32_t>(i));
+    std::vector<CutLayer> cuts;
+    for (const LefCutLayer& l : lib_.cut_layers) {
+      cut.emplace(l.name, static_cast<std::int32_t>(cuts.size()));
+      cuts.push_back({l.name, -1, -1, l.resistance});
+    }
+    // The next metal or master layer each way.
+    using Kind = LefLibrary::LayerRef::Kind;
+    const auto metal = [&](const LefLibrary::LayerRef& r) { return r.kind == Kind::Routing ? routing.at(r.name) : -1; };
+    std::int32_t last = -1;
+    std::vector<std::int32_t> open;  // cut layers without a layer above so far
+    for (const auto& r : lib_.layer_order) {
+      if (r.kind == Kind::Cut) {
+        open.push_back(cut.at(r.name));
+        cuts[static_cast<std::size_t>(open.back())].below = last;
+        continue;
+      }
+      last = metal(r);
+      for (const std::int32_t c : open) cuts[static_cast<std::size_t>(c)].above = last;
+      open.clear();
+    }
+    out.set_cut_layers(std::move(cuts));
+    std::size_t mixed = 0, patterns = 0;
+    const auto add = [&](const LefVia& v, double scale, ViaSource source) {
+      ViaType t;
+      t.name = v.name;
+      t.source = source;
+      t.is_default = v.is_default;
+      t.resistance = v.resistance;
+      t.rule = v.rule;
+      bool other = false;
+      for (const LefVia::Shape& s : v.shapes) {
+        const auto dbu = [&](double x) { return to_dbu(x * scale); };
+        if (const auto l = routing.find(s.layer); l != routing.end()) {
+          t.pads.push_back({l->second, {dbu(s.xlo), dbu(s.ylo), dbu(s.xhi), dbu(s.yhi)}});
+        } else if (const auto c = cut.find(s.layer); c != cut.end()) {
+          if (t.cut_layer >= 0 && t.cut_layer != c->second) {
+            other = true;
+            continue;
+          }
+          t.cut_layer = c->second;
+          // From its corner: rounding must not change its size.
+          const Dbu x = dbu(s.xlo), y = dbu(s.ylo);
+          t.cuts.push_back({x, y, x + dbu(s.xhi - s.xlo), y + dbu(s.yhi - s.ylo)});
+        }
+      }
+      mixed += other;
+      patterns += v.has_pattern;
+      out.add(std::move(t));
+    };
+    for (const LefVia& v : lib_.vias)
+      if (!def_via_index_.contains(v.name)) add(v, dbu_, ViaSource::Lef);
+    for (const LefVia& v : def_vias_) add(v, 1.0, ViaSource::Def);
+    if (mixed) HERMES_DEF_WARN("DEF-0020", std::to_string(mixed) + " via types have cuts on more than one layer; only those of the first are kept");
+    if (patterns) HERMES_DEF_WARN("DEF-0021", std::to_string(patterns) + " via types leave out some cuts of their array (PATTERN); hermes keeps all of them");
+    def_vias_ = {};
+    return out;
   }
 
   /// "[+ MASK n] ( x y ) ( x y ) ..." up to the next word that is no point.
@@ -1784,7 +1905,7 @@ class DefParser {
     std::vector<PgNetwork::Use> uses;
     PgNetwork::Use carried_use = PgNetwork::Use::Other;  // a USE met while the net was -1
     std::vector<PgNetwork::Wire> wires;
-    std::vector<PgNetwork::Via> vias;       // def = index into pg_via_list_
+    std::vector<PgNetwork::Via> vias;       // type = index into via_types()
     std::vector<std::pair<std::uint32_t, Orient>> turned;  // vias not in orientation N
     std::vector<std::string_view> bad_layers, bad_vias;
     std::size_t diagonal = 0;
@@ -1808,23 +1929,10 @@ class DefParser {
     std::unordered_map<std::string_view, std::int32_t> layers, vias;
     for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i)
       layers.emplace(lib_.routing_layers[i].name, static_cast<std::int32_t>(i));
-    std::vector<PgNetwork::ViaDef> defs;
-    const auto add_defs = [&](const StringMap<LefVia>& from, double scale) {
-      for (const auto& [name, v] : from) {
-        if (!vias.emplace(name, static_cast<std::int32_t>(defs.size())).second) continue;
-        PgNetwork::ViaDef& d = defs.emplace_back();
-        d.name = name;
-        for (const LefVia::Shape& s : v.shapes) {
-          const auto l = layers.find(s.layer);
-          if (l == layers.end()) continue;  // A cut layer.
-          d.pads.push_back({l->second, {to_dbu(s.xlo * scale), to_dbu(s.ylo * scale), to_dbu(s.xhi * scale), to_dbu(s.yhi * scale)}});
-        }
-      }
-    };
-    add_defs(def_vias_, 1.0);
-    add_defs(lib_.vias, dbu_);
+    const ViaTypes& types = via_types();
+    for (std::size_t i = 0; i < types.size(); ++i) vias.emplace(types.all()[i].name, static_cast<std::int32_t>(i));
     auto chunks = parse_section<PgChunk>("SPECIALNETS", [&](Lexer& lx, PgChunk& c) {
-      parse_special_chunk(lx, c, layers, vias, defs);
+      parse_special_chunk(lx, c, layers, vias, types);
     }, &starts_special);
     pt.lap("parse");
 
@@ -1840,35 +1948,25 @@ class DefParser {
       for (std::size_t k = 0; k < chunks[i].nets.size(); ++k)
         pg.nets.push_back({std::string(chunks[i].nets[k]), chunks[i].uses[k]});
     }
-    // Rotated vias get types of their own, unused types go.
-    std::vector<std::int32_t> used(defs.size(), -1);
+    // Rotated vias get types of their own.
     std::map<std::pair<std::int32_t, Orient>, std::int32_t> turned;
-    for (PgChunk& c : chunks) {
-      std::size_t t = 0;
-      for (std::uint32_t k = 0; k < c.vias.size(); ++k) {
+    for (PgChunk& c : chunks)
+      for (const auto& [k, o] : c.turned) {
         PgNetwork::Via& v = c.vias[k];
-        if (t < c.turned.size() && c.turned[t].first == k) {
-          const Orient o = c.turned[t++].second;
-          const auto [it, fresh] = turned.try_emplace({v.def, o}, static_cast<std::int32_t>(pg.via_defs.size()));
-          if (fresh) {
-            PgNetwork::ViaDef d = defs[static_cast<std::size_t>(v.def)];
-            for (auto& p : d.pads) {
-              const Point a = orient_about_origin({p.box.xlo, p.box.ylo}, o), b = orient_about_origin({p.box.xhi, p.box.yhi}, o);
-              p.box = {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
-            }
-            pg.via_defs.push_back(std::move(d));
-          }
-          v.def = it->second;
-          continue;
+        const auto [it, fresh] = turned.try_emplace({v.type, o}, static_cast<std::int32_t>(types.size()));
+        if (fresh) {
+          ViaType t = types[v.type];
+          t.orient = o;
+          const auto turn = [&](Rect& r) {
+            const Point a = orient_about_origin({r.xlo, r.ylo}, o), b = orient_about_origin({r.xhi, r.yhi}, o);
+            r = {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
+          };
+          for (ViaType::Pad& p : t.pads) turn(p.box);
+          for (Rect& r : t.cuts) turn(r);
+          via_types_->add(std::move(t));
         }
-        std::int32_t& u = used[static_cast<std::size_t>(v.def)];
-        if (u < 0) {
-          u = static_cast<std::int32_t>(pg.via_defs.size());
-          pg.via_defs.push_back(defs[static_cast<std::size_t>(v.def)]);
-        }
-        v.def = u;
+        v.type = it->second;
       }
-    }
     par::parallel_for_each(0, chunks.size(), [&](std::size_t i) {
       for (auto& w : chunks[i].wires) w.net = w.net < 0 ? carry[i] : base[i] + w.net;
       for (auto& v : chunks[i].vias) v.net = v.net < 0 ? carry[i] : base[i] + v.net;
@@ -1926,7 +2024,7 @@ class DefParser {
 
   static void parse_special_chunk(Lexer& lx, PgChunk& c, const std::unordered_map<std::string_view, std::int32_t>& layers,
                                   const std::unordered_map<std::string_view, std::int32_t>& vias,
-                                  const std::vector<PgNetwork::ViaDef>& defs) {
+                                  const ViaTypes& types) {
     std::int32_t net = -1;
     const auto layer_of = [&](std::string_view name) {
       const auto it = layers.find(name);
@@ -2017,7 +2115,7 @@ class DefParser {
           }
           // The path goes on on the via's other layer.
           if (id >= 0) {
-            const auto& pads = defs[static_cast<std::size_t>(id)].pads;
+            const auto& pads = types[id].pads;
             const auto other = std::find_if(pads.begin(), pads.end(), [&](const auto& p) { return p.layer != layer; });
             const bool here = std::any_of(pads.begin(), pads.end(), [&](const auto& p) { return p.layer == layer; });
             if (here && other != pads.end()) layer = other->layer;
@@ -2692,6 +2790,9 @@ class DefParser {
         if (!no_area.empty())
           HERMES_DEF_WARN("DEF-0014", "the LEF has no minimum area for" + no_area + ": the shortest wire there is taken to be as long as wide");
       }
+      via_types();
+      rep_.num_via_types = via_types_->size();
+      design_.set_via_types(std::move(via_types_));
       rep_.num_pg_wires = pg_.wires.size();
       rep_.num_pg_vias = pg_.vias.size();
       if (!pg_.empty()) design_.set_pg(std::make_shared<const PgNetwork>(std::move(pg_)));
@@ -2732,7 +2833,9 @@ class DefParser {
     std::vector<Layer> layers;
   };
   std::vector<DefRule> def_rules_;
-  StringMap<LefVia> def_vias_;  // DBU
+  std::vector<LefVia> def_vias_;  // DBU
+  StringMap<std::size_t> def_via_index_;
+  std::shared_ptr<ViaTypes> via_types_;
   PgNetwork pg_;
   struct DefTracks {
     TrackGrid grid;  // layer not set yet

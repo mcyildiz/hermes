@@ -101,14 +101,12 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
   };
 
   // The pads of each via type on this layer.
-  std::vector<std::vector<Pad>> pads(pg ? pg->via_defs.size() : 0);
+  std::vector<std::vector<Pad>> pads(pg && d.via_types() ? d.via_types()->size() : 0);
   bool any = !boxes.empty();
   for (std::size_t v = 0; v < pads.size(); ++v)
-    for (const auto& p : pg->via_defs[v].pads)
-      if (p.layer == layer) {
-        pads[v].push_back(pad(p.box));
-        any = true;
-      }
+    for (const ViaType::Pad& p : d.via_types()->all()[v].pads)
+      if (p.layer == layer) pads[v].push_back(pad(p.box));
+  any = any || (pg && std::any_of(pg->vias.begin(), pg->vias.end(), [&](const auto& v) { return !pads[static_cast<std::size_t>(v.type)].empty(); }));
   any = any || (pg && std::any_of(pg->wires.begin(), pg->wires.end(), [&](const auto& w) { return w.layer == layer; }));
 
   // The shapes of each library cell on this layer.
@@ -159,7 +157,7 @@ BlockedShare blocked_tracks(const Design& d, const LayerInfo& li, int layer, boo
           emit(p.box, p.across, p.along, false, f);
         }
       for (const auto& v : pg->vias)
-        for (const Pad& p : pads[static_cast<std::size_t>(v.def)])
+        for (const Pad& p : pads[static_cast<std::size_t>(v.type)])
           emit({v.at.x + p.box.xlo, v.at.y + p.box.ylo, v.at.x + p.box.xhi, v.at.y + p.box.yhi}, p.across, p.along, false, f);
     }
     if (!any_shape) return;

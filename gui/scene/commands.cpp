@@ -14,6 +14,7 @@
 #include "gui/scene/layer_info.hpp"
 #include "gui/scene/selection.hpp"
 #include "gui/scene/session.hpp"
+#include "gui/scene/via_info.hpp"
 #include "hermes/config/declare.hpp"
 #include "hermes/io/ispd_gr.hpp"
 #include "hermes/log/log_options.hpp"
@@ -1085,6 +1086,13 @@ CommandRegistry::CommandRegistry() {
          if (!t) return fail("no design loaded");
          std::string s = layer_report(*t, dbu_per_um(c.session), a.size() > 1 ? a[1] : std::string());
          return s.empty() ? fail("no routing layer named '" + a[1] + "' (see 'layer_info')") : ok(std::move(s));
+       }});
+  add({"via_types", "[<cut layer>|<type>]", "Via types of the design: cuts, enclosures, resistance and source. With a cut layer: its types; with a type: all its shapes", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         const auto t = c.session.tech();
+         if (!t) return fail("no design loaded");
+         std::string s = via_type_report(*t, dbu_per_um(c.session), a.size() > 1 ? a[1] : std::string());
+         return s.empty() ? fail("no cut layer or via type named '" + a[1] + "' (see 'via_types')") : ok(std::move(s));
        }});
   add({"heatmap", "<name>|off", "Show a heatmap overlay (see 'heatmaps')", false,
        [](CommandContext& c, const std::vector<std::string>& a) {

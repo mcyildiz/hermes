@@ -53,6 +53,7 @@ add_library(hermes_core
   src/db/name_table.cpp
   src/db/snapshot.cpp
   src/db/synthetic.cpp
+  src/db/via_types.cpp
   src/timing/sta.cpp
   src/timing/wire_delay_sta.cpp
   src/timing/graph_sta.cpp
@@ -191,6 +192,7 @@ if(HERMES_BUILD_GUI OR HERMES_BUILD_TESTS OR HERMES_BUILD_APPS OR HERMES_BUILD_P
   add_library(hermes_gui_scene STATIC
     gui/scene/layers.cpp
     gui/scene/layer_info.cpp
+    gui/scene/via_info.cpp
     gui/scene/layer_usage.cpp
     gui/scene/scene.cpp
     gui/scene/selection.cpp

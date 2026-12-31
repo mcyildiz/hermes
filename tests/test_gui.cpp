@@ -21,6 +21,7 @@
 
 #include "gui/scene/commands.hpp"
 #include "gui/scene/layer_info.hpp"
+#include "gui/scene/via_info.hpp"
 #include "gui/scene/layer_usage.hpp"
 #include "gui/scene/line_reader.hpp"
 #include "gui/scene/scene.hpp"
@@ -247,7 +248,10 @@ void test_pg_layer() {
   const Rect die = d.die();
   auto pg = std::make_shared<PgNetwork>();
   pg->nets.push_back({"VDD", PgNetwork::Use::Power});
-  pg->via_defs.push_back({"v", {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}}});
+  ViaType vt;
+  vt.name = "v";
+  vt.pads = {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}};
+  CHECK(d.add_via_types({vt}) == 0);
   pg->wires.push_back({{die.xlo, die.ylo, die.xhi, die.ylo + 400}, 0, 0});
   pg->vias.push_back({{die.xlo + 1000, die.ylo + 200}, 0, 0});
   d.set_pg(pg);
@@ -256,6 +260,7 @@ void test_pg_layer() {
   DetailOptions o;
   o.window = die;
   o.pg = make_tech_info(d)->pg;
+  o.via_types = make_tech_info(d)->via_types;
   CHECK(o.pg == d.pg());
   o.layer_mask.set();
   CHECK(build_detail(*sc, o)->pg.size() == 3);
@@ -296,7 +301,10 @@ void test_obstruction_layer() {
   d.set_master_shapes(ms);
   auto pg = std::make_shared<PgNetwork>();
   pg->nets.push_back({"VDD", PgNetwork::Use::Power});
-  pg->via_defs.push_back({"v", {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}}});
+  ViaType vt;
+  vt.name = "v";
+  vt.pads = {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}};
+  CHECK(d.add_via_types({vt}) == 0);
   pg->wires.push_back({{0, 0, 20000, 400}, 0, 0});
   pg->vias.push_back({{1000, 200}, 0, 0});
   d.set_pg(pg);
@@ -309,6 +317,7 @@ void test_obstruction_layer() {
   o.window = d.die();
   o.obs = tech->obs;
   o.pg = tech->pg;
+  o.via_types = tech->via_types;
   auto det = build_detail(*sc, o);
   CHECK(det->obs.size() == 3 && det->obs_begin[LayerSet::kFirstMetal + 1] == 2);
   const Instance& turned = det->obs.back();  // M2, orientation S: the opposite corner
@@ -381,6 +390,28 @@ void test_layer_info() {
   visible_tracks(*t, 1, die, {0, 0}, 1.0, 5.0, v);
   CHECK(!v.empty());
   for (const Instance& i : v) CHECK(static_cast<Dbu>(i.x0) % 250 == 50 && i.x0 == i.x1);
+}
+
+void test_via_types_report() {
+  Design d = small(300);
+  CHECK(via_type_report(*make_tech_info(d), 1.0).starts_with("The design has no via types") && via_type_report(*make_tech_info(d), 1.0, "V1").empty());
+  RoutingLayer a, b;
+  a.name = "A", b.name = "B", b.dir = LayerDir::Vertical;
+  d.set_routing_layers({a, b});
+  auto types = std::make_shared<ViaTypes>();
+  types->set_cut_layers({{"V1", 0, 1, 6.0}});
+  ViaType v;
+  v.name = "pair", v.source = ViaSource::Def, v.cut_layer = 0;
+  v.cuts = {{-150, -50, -50, 50}, {50, -50, 150, 50}};
+  v.pads = {{0, {-170, -50, 170, 50}}, {1, {-150, -80, 150, 90}}};
+  types->add(v);
+  d.set_via_types(types);
+  const auto t = make_tech_info(d);
+  CHECK(via_cuts_text(*t->via_types, 0, 1000.0) == "2 cuts of 0.1 x 0.1 um on V1");
+  const auto has = [](const std::string& s, const char* w) { return s.find(w) != std::string::npos; };
+  const std::string all = via_type_report(*t, 1000.0, "V1");
+  CHECK(all == via_type_report(*t, 1000.0) && has(all, "0.02 0 ") && has(all, "0 0.03") && has(all, "DEF") && has(all, " 3\n"));
+  CHECK(has(via_type_report(*t, 1000.0, "pair"), "-0.15 -0.05  -0.05 0.05") && via_type_report(*t, 1000.0, "nosuch").empty());
 }
 
 void test_pick() {
@@ -1564,6 +1595,7 @@ int main() {
       {"pg_layer", test_pg_layer},
       {"obstruction_layer", test_obstruction_layer},
       {"layer_info", test_layer_info},
+      {"via_types_report", test_via_types_report},
       {"fractional_width", test_fractional_width},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},

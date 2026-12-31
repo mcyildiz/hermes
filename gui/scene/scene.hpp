@@ -91,6 +91,7 @@ struct TechInfo {
   std::vector<bool> tracks_derived;  ///< Per layer: from the pitch, not from the input.
   Rect die;
   std::shared_ptr<const PgNetwork> pg;  ///< Power/ground metal; layers index the stack. Null if none.
+  std::shared_ptr<const ViaTypes> via_types;  ///< Of pg and of the routes; their layers index the stack. Null if none.
   std::shared_ptr<const MasterShapes> obs;  ///< Obstructions by master, the same way. Null if none.
 };
 
@@ -166,6 +167,7 @@ struct DetailOptions {
   std::shared_ptr<const RouteShapes> routes;
   /// Power/ground metal to include (layers of layer_mask only); null = none.
   std::shared_ptr<const PgNetwork> pg;
+  std::shared_ptr<const ViaTypes> via_types;  ///< TechInfo::via_types; needed for the vias of pg.
   /// Obstructions of the cells to include (layers of layer_mask only); null = none.
   std::shared_ptr<const MasterShapes> obs;
   bool cell_obs = true;           ///< Those of std cells, too, not only of macros.

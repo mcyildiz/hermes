@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "hermes/core/types.hpp"
@@ -33,11 +34,26 @@ struct WireShape {
   bool operator==(const WireShape&) const = default;
 };
 
-/// Vias at (x, y) from layer lo up to layer hi.
+/// Vias at (x, y) from layer lo up to layer hi: either any vias that join
+/// these layers, as the global router makes them, or one via of a known type
+/// (Design::via_types()). A type covers one cut layer, so a stack of typed vias
+/// is several of these at one point.
 struct ViaStack {
+  /// Bits for the type: what two layers leave of 32. Types from kMaxTypes on
+  /// cannot be used for wires' vias.
+  static constexpr int kTypeBits = 32 - 2 * kLayerBits;
+  static constexpr std::int32_t kMaxTypes = (1 << kTypeBits) - 1;
   std::int32_t x = 0, y = 0;
-  std::uint8_t lo = 0, hi = 0;
-  std::uint16_t type = 0;  ///< Free for the kind of via.
+  std::uint32_t lo : kLayerBits = 0;
+  std::uint32_t hi : kLayerBits = 0;
+  std::uint32_t type_code : kTypeBits = 0;  ///< Type + 1; 0: none.
+
+  ViaStack() = default;
+  ViaStack(std::int32_t x_, std::int32_t y_, int lo_, int hi_, std::int32_t type = -1)
+      : x(x_), y(y_), lo(static_cast<std::uint32_t>(lo_) & kMaxRoutingLayers), hi(static_cast<std::uint32_t>(hi_) & kMaxRoutingLayers), type_code(static_cast<std::uint32_t>(type + 1) & kMaxTypes) {
+    if (type >= kMaxTypes) throw std::out_of_range("too many via types");
+  }
+  std::int32_t type() const { return static_cast<std::int32_t>(type_code) - 1; }
   bool operator==(const ViaStack&) const = default;
 };
 

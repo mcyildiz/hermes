@@ -12,6 +12,7 @@ void add_layer_rules(TechInfo& t, const Design& d) {
   const std::size_t n = t.stack.layers.size();
   t.die = d.die();
   t.pg = t.stack.source == "lef" ? d.pg() : nullptr;
+  t.via_types = t.stack.source == "lef" ? d.via_types() : nullptr;
   t.obs = t.stack.source == "lef" ? d.master_shapes() : nullptr;
   if (t.obs && std::ranges::none_of(t.obs->masters, [](const auto& m) { return m.obs_end > m.begin; })) t.obs = nullptr;
   t.rules.assign(n, {});

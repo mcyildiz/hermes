@@ -132,19 +132,9 @@ struct PgNetwork {
     std::int32_t net = 0;
     std::int32_t layer = 0;
   };
-  /// The metal of a via type around its origin: the cut array plus the
-  /// enclosure, one entry per rectangle and layer. Orientation is applied.
-  struct ViaDef {
-    struct Pad {
-      std::int32_t layer = 0;
-      Rect box;
-    };
-    std::string name;
-    std::vector<Pad> pads;
-  };
   struct Via {
     Point at;
-    std::int32_t def = 0;
+    std::int32_t type = 0;  ///< Index into Design::via_types().
     std::int32_t net = 0;
   };
   /// Spacing to a wide shape of one layer (LEF SPACINGTABLE
@@ -173,7 +163,6 @@ struct PgNetwork {
 
   std::vector<Net> nets;
   std::vector<Wire> wires;
-  std::vector<ViaDef> via_defs;
   std::vector<Via> vias;
   std::vector<SpacingTable> spacing;  ///< Per routing layer (may be empty).
 

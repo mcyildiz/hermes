@@ -874,7 +874,7 @@ std::string App::describe(const Selection& sel) const {
       const PgNetwork& P = *tech->pg;
       const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
       return i < nw ? std::format("{}: wire {}", pg_net_text(sel), on)
-                    : std::format("{}: via {} {}", pg_net_text(sel), P.via_defs[static_cast<std::size_t>(P.vias[i - nw].def)].name, on);
+                    : std::format("{}: via {} {}", pg_net_text(sel), (*tech->via_types)[P.vias[i - nw].type].name, on);
     }
     default:
       return {};
@@ -1016,6 +1016,7 @@ void App::request_detail_if_needed() {
   o.layer_mask = layers.visible_mask();
   o.routes = want_routes;
   o.pg = pg;
+  o.via_types = tech ? tech->via_types : nullptr;
   o.obs = obs;
   o.cell_obs = close;
   pending_detail_ = o;

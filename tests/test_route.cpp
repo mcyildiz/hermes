@@ -3113,6 +3113,24 @@ void test_many_layers() {
   }
 }
 
+// A stored via keeps its type next to the highest layers; one without has none.
+void test_typed_vias() {
+  const int top = kMaxRoutingLayers - 1;
+  const std::int32_t last = ViaStack::kMaxTypes - 1;
+  const std::vector<ViaStack> in{{1, -2, 0, top}, {3, 4, top - 1, top, last}, {3, 4, 0, 1, 0}, {5, 6, 2, 3, 77}};
+  const LayerDirections vertical;
+  StoredWires t({0, 0}, vertical);
+  t.begin_net(3, 0);
+  for (const ViaStack& v : in) t.add(v, WireStatus::Fixed);
+  std::vector<ViaStack> out;
+  t.each(0, [](const WireShape&, WireStatus) {}, [&](const ViaStack& v, WireStatus) { out.push_back(v); });
+  CHECK(out == in && sizeof(ViaStack) == 12);
+  CHECK(out[0].type() == -1 && out[0].hi == static_cast<unsigned>(top) && out[1].type() == last && out[1].lo == static_cast<unsigned>(top - 1) && out[2].type() == 0 && out[3].type() == 77);
+  bool threw = false;
+  try { ViaStack(0, 0, 0, 1, ViaStack::kMaxTypes); } catch (const std::out_of_range&) { threw = true; }
+  CHECK(threw);
+}
+
 // Wires longer than one record holds are one wire everywhere.
 void test_long_wires() {
   const std::int32_t m = PackedWire::kMaxLength;
@@ -3590,6 +3608,7 @@ int main(int argc, char** argv) {
       {"partly_fixed_nets", test_partly_fixed_nets},
       {"connected_by_place", test_connected_by_place},
       {"many_layers", test_many_layers},
+      {"typed_vias", test_typed_vias},
       {"long_wires", test_long_wires},
       {"wire_widths", test_wire_widths},
       {"shapes_match_routes", test_shapes_match_routes},

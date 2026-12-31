@@ -11,6 +11,7 @@
 #include "hermes/core/types.hpp"
 #include "hermes/db/changes.hpp"
 #include "hermes/db/floorplan.hpp"
+#include "hermes/db/via_types.hpp"
 #include "hermes/db/id_list_pool.hpp"
 #include "hermes/db/lending.hpp"
 #include "hermes/db/name_table.hpp"
@@ -194,10 +195,21 @@ class Design {
   void set_route_rules(std::vector<RouteRule> rules);
   std::span<const RouteRule> route_rules() const { return route_rules_; }
 
+  /// Via types and cut layers, for signal and power/ground vias alike; null if
+  /// the input has none (e.g. Bookshelf). Shared like pg(). Set the routing
+  /// layers first. Throws std::invalid_argument for unknown layers, or if a
+  /// type that pg() uses would be missing.
+  void set_via_types(std::shared_ptr<const ViaTypes> types);
+  const std::shared_ptr<const ViaTypes>& via_types() const { return via_types_; }
+  /// Adds types behind the present ones, which keep their numbers; copies of
+  /// the design and others that hold the old table are not affected. Returns
+  /// the number of the first.
+  std::int32_t add_via_types(std::vector<ViaType> types);
+
   /// Power/ground metal of the input (DEF SPECIALNETS); null if it has none.
   /// Shared, not copied, between copies of the design. Throws
   /// std::invalid_argument for shapes on unknown layers, nets or via types
-  /// (set the routing layers first).
+  /// (set the routing layers and via types first).
   void set_pg(std::shared_ptr<const PgNetwork> pg);
   const std::shared_ptr<const PgNetwork>& pg() const { return pg_; }
 
@@ -497,6 +509,7 @@ class Design {
   std::vector<RoutingBlockage> routing_blockages_;
   std::vector<RouteRule> route_rules_;
   CellEdgeRules cell_edge_rules_;
+  std::shared_ptr<const ViaTypes> via_types_;
   std::shared_ptr<const PgNetwork> pg_;
   std::shared_ptr<const MasterShapes> master_shapes_;
   std::shared_ptr<const PinShapes> pin_shapes_;

@@ -2285,7 +2285,7 @@ void stored_route(const GlobalRouter::State& s, Id net, bool only_kept, LocalRou
         if (!only_kept || wire_kept(st)) r.wires.push_back({{o.x + w.x, o.y + w.y}, {o.x + w.x1(), o.y + w.y1()}, w.layer});
       },
       [&](const ViaStack& v, WireStatus st) {
-        if (!only_kept || wire_kept(st)) r.vias.push_back({{o.x + v.x, o.y + v.y}, v.lo, v.hi});
+        if (!only_kept || wire_kept(st)) r.vias.push_back({{o.x + v.x, o.y + v.y}, static_cast<int>(v.lo), static_cast<int>(v.hi), v.type()});
       });
 }
 /// f(area, layer): where wires and vias are connected to a pin. A pin without
@@ -2606,7 +2606,7 @@ WireShape shape_of(const WireSegment& w, Point o) {
           static_cast<std::int32_t>(vertical ? w.b.y - w.a.y : w.b.x - w.a.x), static_cast<std::uint8_t>(w.layer), vertical};
 }
 ViaStack shape_of(const ViaShape& v, Point o) {
-  return {static_cast<std::int32_t>(v.at.x - o.x), static_cast<std::int32_t>(v.at.y - o.y), static_cast<std::uint8_t>(v.from), static_cast<std::uint8_t>(v.to)};
+  return {static_cast<std::int32_t>(v.at.x - o.x), static_cast<std::int32_t>(v.at.y - o.y), v.from, v.to, v.type};
 }
 LayerDirections directions(const LayerStack& stack) {
   LayerDirections v;

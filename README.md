@@ -171,6 +171,7 @@ include/hermes/
   db/id_list_pool.hpp       Flat pool of per-net/per-cell pin lists
   db/name_table.hpp         Compact id <-> name tables (names kept out of hot structs)
   db/floorplan.hpp          Rows and the Bookshelf .route grid (floorplan data in the Design)
+  db/via_types.hpp          Cut layers and via types: one table for signal and power/ground vias
   db/design_access.hpp      Bulk-load access for readers (not for algorithms)
   db/synthetic.hpp          Synthetic mixed-size designs (benchmarks, demos, GUI tests)
   io/big_design.hpp         Synthetic LEF/DEF of up to 500M instances, streamed to disk
@@ -625,6 +626,28 @@ The native save/restore format (`hermes info x.hdb` shows its sections):
 Bookshelf and DEF are the interchange formats; `.hdb` is the fast,
 lossless one (names, masters, removed objects, weights, rows and route grid
 included).
+
+### Via types
+
+A design has one table of via types (`Design::via_types()`, `db/via_types.hpp`),
+for signal and power/ground vias alike. A type is the cuts on one cut layer and the
+metal on the layers below and above, with its name, resistance and source.
+
+* **From the LEF:** `LAYER ... TYPE CUT` and `VIA`. **From the DEF:** `VIAS`; a DEF
+  via replaces a LEF via of the same name. A special net's via that is placed turned
+  gets a type of its own. Vias made from parameters (`CUTSIZE`, `ROWCOL`, ...) get all
+  cuts of their array; a `PATTERN` that leaves some out is not applied (warning).
+* **A placed via** is a point and the number of its type. New types are added at
+  the end, so numbers stay. Types that nothing uses are kept.
+* **The global router** still makes stacks without a type: a point, the lowest and the
+  highest layer. The same 12 bytes also hold the type of a via that has one
+  (`ViaStack::type()`, up to 262,143 types with 7 layer bits).
+* **In a design file** the table is the section `via.types`. Older files load: their
+  power/ground via types come without cuts and with the source "unknown". Older
+  versions of hermes can read new files.
+
+`via_types` lists them, `via_types Via3` those of a cut layer, `via_types VIA34` the
+shapes of one.
 
 ### Speed
 
@@ -1384,6 +1407,7 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 
 ### Layer rules, tracks and overflow
 
+`via_types [cut layer|type]` lists the via types of the design (see [Via types](#via-types)).
 `layer_info [layer]` lists each routing layer's default width, spacing, pitch
 (when it is more than width + spacing), sheet resistance, area and edge
 capacitance, and tracks. They come from the technology LEF (or a Bookshelf
@@ -1562,7 +1586,7 @@ One command registry serves the console, `-c`/`--script`, `hermes shell`,
 Python (`hermes.Console`) and the AI assistant's tools. `help` lists commands: the steps
 (`place global_place legalize global_route timing qor flow`), `open synth
 cancel wait settle report results save write source select selection find clear zoom
-zoomfrac click select_box ndr layer layers layer_info heatmap heatmaps move delete undo info threads screenshot panel
+zoomfrac click select_box ndr layer layers layer_info via_types heatmap heatmaps move delete undo info threads screenshot panel
 frames sleep bench_frames bench_report echo quit`. One `ScriptRunner`
 (`gui/scene/commands.hpp`) runs startup commands, command files, queued
 console input and the headless modes the same way: a step waits for the

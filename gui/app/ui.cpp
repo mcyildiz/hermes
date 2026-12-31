@@ -7,6 +7,7 @@
 #include <format>
 
 #include "gui/scene/layer_info.hpp"
+#include "gui/scene/via_info.hpp"
 #include "gui/scene/layer_usage.hpp"
 #include "gui/app/app.hpp"
 #include "hermes/par/parallel.hpp"
@@ -757,7 +758,7 @@ void metal_details(App& app, const DesignSnapshot& s, const Selection& sel) {
     const PgNetwork& P = *tech->pg;
     const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
     title = P.nets[static_cast<std::size_t>(i < nw ? P.wires[i].net : P.vias[i - nw].net)].name;
-    shape = i < nw ? "wire" : "via " + P.via_defs[static_cast<std::size_t>(P.vias[i - nw].def)].name;
+    shape = i < nw ? "wire" : "via " + (*tech->via_types)[P.vias[i - nw].type].name;
   }
   if (app.font_big) ImGui::PushFont(app.font_big);
   ImGui::TextWrapped("%s", title.c_str());
@@ -765,6 +766,11 @@ void metal_details(App& app, const DesignSnapshot& s, const Selection& sel) {
   chip(pg ? "power/ground" : "obstruction", rgba(pg ? 0xffd166 : 0xd08bff));
   const char* unit = app.dbu_per_um() > 0 ? " um" : " dbu";
   if (pg) ImGui::TextWrapped("%s, %s", app.pg_net_text(sel).c_str(), shape.c_str());
+  if (pg) {
+    const PgNetwork& P = *tech->pg;
+    const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
+    if (const std::string cuts = i < nw ? "" : via_cuts_text(*tech->via_types, P.vias[i - nw].type, app.dbu_per_um()); !cuts.empty()) ImGui::TextWrapped("%s", cuts.c_str());
+  }
   ImGui::Text("Layer %s", layer.c_str());
   ImGui::Text("Size %s x %s%s", app.um(m->box.width()).c_str(), app.um(m->box.height()).c_str(), unit);
   ImGui::Text("at %s, %s", app.um(m->box.xlo).c_str(), app.um(m->box.ylo).c_str());

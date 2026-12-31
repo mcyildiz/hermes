@@ -42,6 +42,7 @@ struct DrawStyle {
   float min_px = 0.0f;          ///< Rectangles are drawn at least this big.
   float grow_px = 0.0f;         ///< Inflate rectangles and segments (selection halo).
   float line_px = 1.0f;         ///< Minimum segment width; wires wider than this on screen keep their width.
+  float dash_px = 0.0f;         ///< Segments: length of the dashes and of the gaps (0 = solid).
   float alpha = 1.0f;           ///< Global alpha multiplier.
   float pattern_px = 1.0f;      ///< Size of the PG and obstruction fill patterns (1 = for a standard display).
   bool outline_only = false;

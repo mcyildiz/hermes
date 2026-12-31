@@ -28,6 +28,8 @@ const auto g_start = std::chrono::steady_clock::now();
 constexpr Color kBackground{0.059f, 0.067f, 0.082f, 1.0f};  // #0f1115
 constexpr Color kSelect{1.0f, 0.82f, 0.30f, 1.0f};         // amber
 constexpr Color kNetHi{0.22f, 0.90f, 1.0f, 1.0f};          // cyan
+constexpr Color kFlyLine{0.95f, 0.95f, 1.0f, 1.0f};        // dashed: where wires are missing
+constexpr std::size_t kMaxFlyLines = 50000;  // of one net: a few milliseconds
 constexpr std::size_t kDensityMinCells = 100000;  // fewer cells in view are drawn one by one
 constexpr Color kRegion{0.55f, 1.0f, 0.25f, 1.0f};         // lime: no layer or selection has it
 constexpr Color kHover{1.0f, 1.0f, 1.0f, 0.55f};
@@ -893,6 +895,7 @@ void App::update_selection_geometry() {
   sel_built_ = selection;
   sel_version_ = snap->version();
   selected_wires.clear();
+  fly_lines = fly_lines_left_out = 0;
   std::vector<Instance> rects, wires, guides, marks;
   const std::uint32_t rs = style::make(LayerSet::kStdCells);
   auto add_cell = [&](Id c) {
@@ -905,7 +908,7 @@ void App::update_selection_geometry() {
   };
   auto add_net = [&](Id n) {
     if (routes) net_wires(*routes, n, *scene_, wires);
-    net_guides(routes.get(), n, *scene_, guides);
+    fly_lines_left_out += net_guides(routes.get(), n, *scene_, guides, kMaxFlyLines);
   };
   if (selection.kind == PickResult::Kind::Cell && static_cast<std::size_t>(selection.id) < snap->num_cells()) {
     add_cell(selection.id);
@@ -931,6 +934,7 @@ void App::update_selection_geometry() {
         per[static_cast<std::size_t>(i)].layer = i;
         selected_wires.push_back(per[static_cast<std::size_t>(i)]);
       }
+    if (wires.empty()) fly_lines = guides.size();
     if (clicked_wire) wires.push_back(*clicked_wire);  // last: drawn in the selection color
     for (Id p : snap->net_pins(selection.id)) add_pin(p);
   } else if (selection.kind == PickResult::Kind::Pin && static_cast<std::size_t>(selection.id) < snap->num_pins()) {
@@ -1238,11 +1242,15 @@ void App::render() {
       s.override_color = true;
       s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       const std::size_t nw = r.size(BufferId::SelWires);
-      s.line_px = std::max(1.0f, ui_scale * 0.5f);
-      s.color = kNetHi;
-      s.alpha = 0.7f;
+      s.line_px = 1.5f * std::max(1.0f, ui_scale * 0.75f);
+      s.color = kBackground;  // solid casing: the dashes show over cells, too
+      s.grow_px = 2.0f;
       r.draw_segments(BufferId::SelGuides, 0, r.size(BufferId::SelGuides), s);
-      s.alpha = 1.0f;
+      s.color = kFlyLine;
+      s.grow_px = 0.0f;
+      s.dash_px = 6.0f * std::max(1.0f, ui_scale);
+      r.draw_segments(BufferId::SelGuides, 0, r.size(BufferId::SelGuides), s);
+      s.dash_px = 0.0f;
       s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       s.color = kBackground;  // dark casing for contrast over busy areas
       s.grow_px = 2.0f;

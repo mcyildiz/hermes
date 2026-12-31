@@ -650,6 +650,13 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     row("Routed wire", !app.selected_wires.empty()  ? app.um(static_cast<Dbu>(wl)) + unit
                        : app.session.routes() ? "none (inside one GCell)"
                                               : "not routed");
+    if (app.fly_lines) {
+      const Id from = net_source(s, id);
+      const Id c = s.pin(from).cell;
+      row("Fly lines", std::format("{}{} from {}{}", app.fly_lines,
+                                   app.fly_lines_left_out ? std::format(" of {}", app.fly_lines + app.fly_lines_left_out) : std::string(),
+                                   c == kInvalidId ? "I/O " : std::string(s.cell_name(c)) + "/", s.pin_name(from)));
+    }
     if (app.clicked_wire) {
       const std::uint32_t st = app.clicked_wire->style;
       row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.width_um(style::width_of(st)) + unit);

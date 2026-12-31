@@ -519,10 +519,22 @@ void test_ndr_wires() {
     for (const Instance& w : wires) on |= l.x1 >= w.x0 && l.x1 <= w.x1 && l.y1 >= w.y0 && l.y1 <= w.y1;
     CHECK(on);
   }
-  // Not routed: plain lines from the first pin.
+  // Not routed: fly lines from the driver to each other pin.
   lines.clear();
-  net_guides(nullptr, net, *sc, lines);
+  CHECK(net_guides(nullptr, net, *sc, lines) == 0);
   CHECK(lines.size() == pins.size() - 1);
+  const Id from = net_source(*snap, net);
+  CHECK(snap->pin(from).dir == PinDir::Output);
+  const Point at = snap->pin_location(from);
+  for (const Instance& l : lines) CHECK(l.x0 == sc->fx(at.x) && l.y0 == sc->fy(at.y));
+  // Over the limit: the rest is counted.
+  for (Id n = 0; n < static_cast<Id>(snap->num_nets()); ++n) {
+    const std::size_t np = snap->net_pins(n).size();
+    if (np < 4) continue;
+    lines.clear();
+    CHECK(net_guides(nullptr, n, *sc, lines, 2) == np - 3 && lines.size() == 2);
+    break;
+  }
 }
 
 // Pins with shapes: the route may end anywhere in the shape, and a pin on a

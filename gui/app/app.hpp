@@ -132,6 +132,8 @@ class App final : public ViewApi {
     bool ndr = false;
   };
   std::vector<LayerWires> selected_wires;
+  /// Fly lines of the selected net (it is not routed), and those over the limit.
+  std::size_t fly_lines = 0, fly_lines_left_out = 0;
   std::vector<HeatmapEntry> heatmaps;
   int heatmap = -1;               ///< Index into heatmaps, -1 = off.
   float heat_alpha = 0.65f;

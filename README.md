@@ -1436,10 +1436,16 @@ on). The global router does not yet charge
 extra tracks for wide wires.
 
 Clicking a wire selects its net: the whole net is highlighted, across the whole
-die and on all layers, with the clicked wire in amber and thin lines from the
-route to the pins, and the inspector lists the net's rule and
+die and on all layers, with the clicked wire in amber and dashed white lines from the
+route to pins it does not reach (their cells moved since), and the inspector lists the net's rule and
 wire widths per layer. `App::click_target` is the one place that decides what a
 click on a wire selects. Console: `click x y` (um).
+
+A selected net that is not routed shows **fly lines**: dashed white lines from
+the pin that drives it (without one: from an inout pin, else the first pin)
+straight to each other pin. They go away once the net has wires. At most 50,000
+are drawn for one net; the inspector gives their number and says when some are
+left out. Unselected nets have none.
 
 ### Power and obstructions
 

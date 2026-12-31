@@ -114,11 +114,13 @@ uniform float u_grow_px;
 uniform int u_override;
 uniform vec4 u_color;
 out vec4 v_color;
+out float v_along;  // pixels from the first end
 void main() {
   uint layer = a_style & 255u;
   if (((u_mask >> layer) & 1u) == 0u) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0);
+    v_along = 0.0;
     return;
   }
   vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
@@ -136,6 +138,7 @@ void main() {
   float width_px = width * u_scale.x / u_px2ndc.x;
   float hw = 0.5 * (max(min_px, width_px) + u_grow_px);
   vec2 cpx = mix(-dir * hw, dpx + dir * hw, corner.x) + n * hw * (corner.y * 2.0 - 1.0);
+  v_along = corner.x * len;
   gl_Position = vec4(a + cpx * u_px2ndc, 0.0, 1.0);
   v_color = u_override != 0 ? u_color : u_palette[layer];
 }
@@ -143,9 +146,14 @@ void main() {
 
 const char* kSegFs = R"(#version 330 core
 in vec4 v_color;
+in float v_along;
 uniform float u_alpha;
+uniform float u_dash_px;
 out vec4 o_color;
-void main() { o_color = vec4(v_color.rgb, v_color.a * u_alpha); }
+void main() {
+  if (u_dash_px > 0.0 && mod(v_along, 2.0 * u_dash_px) > u_dash_px) discard;
+  o_color = vec4(v_color.rgb, v_color.a * u_alpha);
+}
 )";
 
 const char* kImgVs = R"(#version 330 core
@@ -255,7 +263,7 @@ struct Program {
   GLuint id = 0;
   GLint scale = -1, offset = -1, px2ndc = -1, palette = -1, mask = -1, min_px = -1, grow_px = -1, override_ = -1,
         color = -1, fill_alpha = -1, border_px = -1, outline_only = -1, line_px = -1, alpha = -1, rect = -1, tex = -1,
-        lut = -1, pattern = -1, vmin = -1, vmax = -1, mono = -1, zero = -1, div = -1;
+        lut = -1, pattern = -1, dash = -1, vmin = -1, vmax = -1, mono = -1, zero = -1, div = -1;
   void locate() {
     auto L = [&](const char* n) { return glGetUniformLocation(id, n); };
     scale = L("u_scale");
@@ -271,6 +279,7 @@ struct Program {
     border_px = L("u_border_px");
     outline_only = L("u_outline_only");
     line_px = L("u_line_px");
+    dash = L("u_dash_px");
     pattern = L("u_pattern_px");
     alpha = L("u_alpha");
     rect = L("u_rect");
@@ -456,6 +465,7 @@ class GlRenderer final : public Renderer {
     if (!count) return;
     common(seg_, s);
     glUniform1f(seg_.line_px, s.line_px);
+    glUniform1f(seg_.dash, s.dash_px);
     glUniform1f(seg_.grow_px, s.grow_px);
     bind(b, first);
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(count));

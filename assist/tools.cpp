@@ -552,7 +552,7 @@ void add_builtin_tools(ToolRegistry& R) {
          schema({}), Access::Read, [](ToolContext& c, const Json&) { return ok(c.commands.help()); }});
 
   R.add({"get_selection", "Current selection",
-         "What the engineer has selected in the viewer (cell, net or pin), or nothing.", schema({}), Access::Read,
+         "What the engineer has selected in the viewer (one object, or several with their number, first names and totals), or nothing.", schema({}), Access::Read,
          [](ToolContext& c, const Json&) {
            const std::string s = c.view.selection_text();
            return ok(s.empty() ? "nothing selected" : s);
@@ -676,6 +676,15 @@ void add_builtin_tools(ToolRegistry& R) {
            [](ToolContext& c, const Json& a) {
              gui::CommandContext cc{c.session, c.view};
              gui::CommandResult r = c.commands.run(cc, need_string(a, "line"));
+             if (r.finish) {  // A selection that takes a moment.
+               ToolResult later = ok("selecting");
+               later.wait_until = std::move(r.wait_until);
+               later.then = [finish = std::move(r.finish)] {
+                 const gui::CommandResult f = finish();
+                 return f.ok ? ok(f.text) : fail(f.text);
+               };
+               return later;
+             }
              ToolResult t2{r.ok, r.text.empty() ? (r.ok ? "ok" : "failed") : r.text, {}, {}, 0.0};
              return t2;
            }};
@@ -775,22 +784,57 @@ bool HeadlessView::screenshot(const std::string&, std::string* why) {
   return false;
 }
 bool HeadlessView::select_cell(std::string_view name, bool, std::string* why) {
-  auto snap = s_.snapshot();
-  if (!snap || snap->find_cell(name) == kInvalidId) {
-    if (why) *why = "no cell named '" + std::string(name) + "'";
+  gui::SelectionRequest r;
+  r.names = {std::string(name)};
+  if (gui::has_wildcard(name) && (!s_.snapshot() || s_.snapshot()->find_cell(name) == kInvalidId)) {  // One cell, not a pattern.
+    if (why) *why = "no cell named '" + r.names[0] + "'";
     return false;
   }
-  sel_ = "cell " + std::string(name) + " (" + std::string(snap->cell_master(snap->find_cell(name))) + ")";
-  return true;
+  change_selection(std::move(r));
+  if (!reply_.ok && why) *why = reply_.text;
+  return reply_.ok;
 }
 bool HeadlessView::select_net(std::string_view name, bool, std::string* why) {
-  auto snap = s_.snapshot();
-  if (!snap || snap->find_net(name) == kInvalidId) {
-    if (why) *why = "no net named '" + std::string(name) + "'";
+  gui::SelectionRequest r;
+  r.nets = true;
+  r.names = {std::string(name)};
+  if (gui::has_wildcard(name) && (!s_.snapshot() || s_.snapshot()->find_net(name) == kInvalidId)) {
+    if (why) *why = "no net named '" + r.names[0] + "'";
     return false;
   }
-  sel_ = std::format("net {} ({} pins)", name, snap->net_pins(snap->find_net(name)).size());
-  return true;
+  change_selection(std::move(r));
+  if (!reply_.ok && why) *why = reply_.text;
+  return reply_.ok;
+}
+std::uint64_t HeadlessView::change_selection(gui::SelectionRequest r) {
+  const auto snap = s_.snapshot();
+  std::string why = "no design loaded";
+  const auto before = selected();
+  static const gui::SelectionSet kNone;
+  auto set = snap ? gui::change_selection(*snap, s_.routes().get(), before ? *before : kNone, r, &why) : std::nullopt;
+  reply_ = {set.has_value(), set ? (set->empty() ? "nothing selected" : gui::selection_counts(*set) + " selected") : why};
+  if (set) {
+    set_ = set->empty() ? nullptr : std::make_shared<const gui::SelectionSet>(std::move(*set));
+    set_generation_ = s_.generation();
+  }
+  return ++tickets_;
+}
+std::optional<gui::ViewApi::SelectionReply> HeadlessView::selection_reply(std::uint64_t) { return reply_; }
+std::shared_ptr<const gui::SelectionSet> HeadlessView::selected() const {
+  const auto snap = s_.snapshot();
+  if (!set_ || !snap || set_generation_ != s_.generation()) return nullptr;
+  auto alive = gui::drop_removed(*snap, set_);
+  return alive->empty() ? nullptr : alive;
+}
+std::string HeadlessView::selection_text() const {
+  const auto snap = s_.snapshot();
+  const auto set = selected();
+  if (!set) return {};
+  if (set->size() == 1 && !set->cells.empty())
+    return std::format("cell {} ({})", snap->cell_name(set->cells[0]), snap->cell_master(set->cells[0]));
+  if (set->size() == 1 && !set->nets.empty())
+    return std::format("net {} ({} pins)", snap->net_name(set->nets[0]), snap->net_pins(set->nets[0]).size());
+  return gui::selection_summary(*snap, *set, gui::selection_totals(*snap, s_.routes().get(), *set));
 }
 std::string HeadlessView::stats() const { return design_summary(s_).dump(1); }
 

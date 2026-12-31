@@ -43,8 +43,9 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `place [route=1] [density= padding= density_regions= dp=1 iters= ...]` | Global placement with timing and routability feedback (the global router is the congestion oracle), then legalization. `route=1` also routes the result |
 | `global_place [...]` | Global placement only |
 | `legalize [macros=0] [cells=0] [padding=1] [wirelength=0] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations), then shorten the wires (detailed placement; `wirelength=0`: not); with `region` (microns) only cells inside it move |
-| `incremental_place [cells=NAME,...] [wirelength=0] [region=x0,y0,x1,y1]` | Legal places near where they are for the listed cells and for every std cell that is not legal now (moved, resized, new, under a macro); only cells near them move |
+| `incremental_place [cells=NAME,...\|selected] [wirelength=0] [region=x0,y0,x1,y1]` | Legal places near where they are for the listed cells and for every std cell that is not legal now (moved, resized, new, under a macro); only cells near them move |
 | `fix_dense_spots [region=x0,y0,x1,y1]` | Take cells out of places that more nets must leave than there are tracks; `place` and `flow` do this after legalization (`spots=0`: not) |
+| `delete routes\|insts\|nets <name>... \| selected \| region=x0,y0,x1,y1 \| all` | Delete the wires of nets, cells, or nets with their wires (see [Deleting](#deleting)); `undo` brings them back |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
@@ -1329,6 +1330,8 @@ Zoom and pan (EDA-style; the mouse actions need the mouse on the canvas):
 |---|---|---|
 | Zoom in / out | wheel (about the cursor); Mac: pinch, or Cmd + two-finger scroll | `=`/`+`, `-`, PageUp/PageDown (about the center) |
 | Zoom to a box | right-drag, or Shift + left-drag | |
+| Select an object / add it or take it out | click / Shift + click | `select cell NAME`, `select add ...`, `select remove ...` |
+| Select what is in a box / add it | Option (Alt) + left-drag / with Shift, too | `select region=x0,y0,x1,y1` |
 | Set the region to work in | R, then left-drag (Esc: never mind) | `region set x0,y0,x1,y1` |
 | Pan | left-drag on the canvas, middle-drag; Mac: two-finger scroll; Shift + wheel sideways | arrows (15% of the window), Shift + arrows (50%) |
 | Fit the whole design | | `F`, Home, Ctrl/Cmd + 0 |
@@ -1346,6 +1349,7 @@ A assistant. Dropping a directory or file on the window opens it.
 Panels float over the full-window canvas: a top bar (open, run flow, place,
 QoR, cancel, progress), **Layers** (show / pick per layer, colors, counts,
 heatmap overlay with opacity, range and legend), **Inspector** (find by name;
+of several selected objects, their number, area, wire length and a list;
 cell, net and pin details with clickable pins and nets; last run and QoR
 summary with map buttons), an optional **Console**, an optional
 **Assistant** chat (see [AI assistant](#ai-assistant-optional)), and a status bar
@@ -1436,10 +1440,57 @@ on). The global router does not yet charge
 extra tracks for wide wires.
 
 Clicking a wire selects its net: the whole net is highlighted, across the whole
-die and on all layers, with the clicked wire in amber and thin lines from the
-route to the pins, and the inspector lists the net's rule and
+die and on all layers, with the clicked wire in amber and dashed white lines from the
+route to pins it does not reach (their cells moved since), and the inspector lists the net's rule and
 wire widths per layer. `App::click_target` is the one place that decides what a
 click on a wire selects. Console: `click x y` (um).
+
+A selected net that is not routed shows **fly lines**: dashed white lines from
+the pin that drives it (without one: from an inout pin, else the first pin)
+straight to each other pin. They go away once the net has wires. At most 50,000
+are drawn for one net; the inspector gives their number and says when some are
+left out. Unselected nets have none.
+
+### Deleting
+
+`delete routes|insts|nets` takes names, `selected`, `region=x0,y0,x1,y1` (microns) or
+`all`. Without a target it is an error. `undo` brings everything back, wires too.
+
+| | deletes | stays | in a region |
+|---|---|---|---|
+| `routes` | wires and vias of the nets | nets, cells, power and ground | the whole route of every net with a wire that touches it |
+| `insts` | cells, also fixed ones and macros | their nets, without these pins | cells wholly inside |
+| `nets` | nets with their wires | cells | nets with all pins inside |
+
+The tracks of deleted wires are free at once. A net that lost a pin to `delete insts`
+keeps its old wires until the next `global_route`, which reroutes only such nets; with
+fewer than two pins left it loses them. Timing estimates the wires of all these nets
+until then. Deleting a macro makes the next `global_route` a full one.
+
+Delete (or Cmd/Ctrl-Backspace) deletes the selected cells and the wires of the selected nets.
+The undo history ends at steps that place cells or optimize. After a full
+`global_route`, `undo` still brings back cells and nets, but not the old wires.
+New kinds of objects: `hermes/flow/delete.hpp`.
+
+### Selecting several objects
+
+* `select cell u1 u2 u3`, `select net clk*` (wildcards `*` and `?`; `[` and `]`
+  are plain characters), `select region=x0,y0,x1,y1` (cells wholly inside),
+  `select net region=...` (nets with all pins inside), names and a region together.
+  `select add ...` and `select remove ...` change the selection, `selection`
+  prints it. If a name or a pattern matches nothing, that is an error and the
+  selection stays as it was.
+* Option/Alt-drag takes what is shown and can be picked: cells, macros and I/O
+  pins wholly inside the box, and nets with a visible wire inside it. It leaves
+  out cell pins, power metal and obstructions; Shift-click adds those.
+* Steps: `incremental_place cells=selected`, `layer_adherence net=selected`.
+
+`SelectionWorker` (`gui/scene/selection.hpp`) finds the objects, adds them up and
+builds the highlight on its own thread, so a box over millions of cells does not
+stop the view. A selection takes 4 bytes per object. Over 300,000 selected cells
+are drawn as an image, and one by one once zoomed in. The highlight has at most
+400,000 wires and 100,000 fly lines; the inspector says how many nets are left out.
+Commands get the ids from `ViewApi::selected()`.
 
 ### Power and obstructions
 
@@ -1471,8 +1522,8 @@ since that report.
 One command registry serves the console, `-c`/`--script`, `hermes shell`,
 Python (`hermes.Console`) and the AI assistant's tools. `help` lists commands: the steps
 (`place global_place legalize global_route timing qor flow`), `open synth
-cancel wait settle report results save write source select find clear zoom
-zoomfrac click ndr layer layers layer_info heatmap heatmaps move undo info threads screenshot panel
+cancel wait settle report results save write source select selection find clear zoom
+zoomfrac click select_box ndr layer layers layer_info heatmap heatmaps move delete undo info threads screenshot panel
 frames sleep bench_frames bench_report echo quit`. One `ScriptRunner`
 (`gui/scene/commands.hpp`) runs startup commands, command files, queued
 console input and the headless modes the same way: a step waits for the

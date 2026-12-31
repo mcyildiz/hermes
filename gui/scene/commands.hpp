@@ -9,10 +9,13 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "gui/scene/selection.hpp"
 #include "hermes/core/types.hpp"
 
 namespace hermes::gui {
@@ -35,6 +38,19 @@ class ViewApi {
   virtual bool select_cell(std::string_view name, bool zoom, std::string* why) = 0;
   virtual bool select_net(std::string_view name, bool zoom, std::string* why) = 0;
   virtual void clear_selection() = 0;
+  /// Changes the selection (several objects, wildcards, a box) and returns a
+  /// ticket at once; the work may go on in the background.
+  virtual std::uint64_t change_selection(SelectionRequest) { return 0; }
+  struct SelectionReply {
+    bool ok = false;
+    std::string text;   ///< What is selected now, or why nothing changed.
+  };
+  /// The outcome, once: empty while the request runs.
+  virtual std::optional<SelectionReply> selection_reply(std::uint64_t /*ticket*/) {
+    return SelectionReply{false, "this view cannot select several objects"};
+  }
+  /// What is selected (null = nothing). Ids are those of the session's design.
+  virtual std::shared_ptr<const SelectionSet> selected() const { return nullptr; }
   virtual bool set_heatmap(std::string_view name, std::string* why) = 0;
   virtual std::string heatmap_list() const = 0;
   virtual bool screenshot(const std::string& path, std::string* why) = 0;
@@ -56,6 +72,9 @@ struct CommandResult {
   std::function<bool()> wait_until;
   /// Lines to run next, before the rest of the script ('source').
   std::vector<std::string> insert_lines;
+  /// With wait_until: the outcome, asked for once wait_until returned true. It
+  /// takes the place of ok and text.
+  std::function<CommandResult()> finish = nullptr;
 };
 
 struct CommandContext {
@@ -98,6 +117,10 @@ class CommandRegistry {
 
 std::vector<std::string> split_command_line(std::string_view line);
 
+/// The result of a command that called ViewApi::change_selection(): the outcome
+/// if it is there, else it comes with CommandResult::finish.
+CommandResult selection_result(ViewApi& v, std::uint64_t ticket);
+
 /// "x0,y0,x1,y1" in microns, as 'region set' and region= take it.
 std::string region_text(const Rect& r, double dbu_per_um);
 
@@ -133,6 +156,8 @@ class ScriptRunner {
   bool check_job(CommandContext& ctx);
   std::deque<std::string> lines_;
   std::function<bool()> wait_;
+  std::function<CommandResult()> finish_;  ///< Of the line that wait_ belongs to.
+  std::string finish_line_;
   bool watch_job_ = false;
   std::uint64_t job_serial_ = 0;
   bool failed_ = false;

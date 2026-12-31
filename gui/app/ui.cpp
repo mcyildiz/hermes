@@ -648,8 +648,15 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     double wl = 0;
     for (const auto& w : app.selected_wires) wl += w.length;
     row("Routed wire", !app.selected_wires.empty()  ? app.um(static_cast<Dbu>(wl)) + unit
-                       : app.session.routes() ? "none (inside one GCell)"
+                       : app.session.routes() && !app.fly_lines ? "none (inside one GCell)"
                                               : "not routed");
+    if (app.fly_lines) {
+      const Id from = net_source(s, id);
+      const Id c = s.pin(from).cell;
+      row("Fly lines", std::format("{}{} from {}{}", app.fly_lines,
+                                   app.fly_lines_left_out ? std::format(" of {}", app.fly_lines + app.fly_lines_left_out) : std::string(),
+                                   c == kInvalidId ? "I/O " : std::string(s.cell_name(c)) + "/", s.pin_name(from)));
+    }
     if (app.clicked_wire) {
       const std::uint32_t st = app.clicked_wire->style;
       row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.width_um(style::width_of(st)) + unit);
@@ -742,6 +749,67 @@ void metal_details(App& app, const DesignSnapshot& s, const Selection& sel) {
   if (!pg && ImGui::Button(std::format("Cell {}", s.cell_name(sel.id)).c_str())) app.select({PickResult::Kind::Cell, sel.id});
 }
 
+void several_details(App& app, const DesignSnapshot& s) {
+  const SelectionSet& set = *app.several;
+  const SelectionTotals& t = app.several_totals;
+  if (app.font_big) ImGui::PushFont(app.font_big);
+  ImGui::TextWrapped("%s", selection_counts(set).c_str());
+  if (app.font_big) ImGui::PopFont();
+  chip("selected", rgba(0xffd14d));
+  if (ImGui::BeginTable("props", 2)) {
+    auto row = [&](const char* k, const std::string& v) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+      ImGui::TextUnformatted(k);
+      ImGui::PopStyleColor();
+      ImGui::TableSetColumnIndex(1);
+      ImGui::TextUnformatted(v.c_str());
+    };
+    const double u = app.dbu_per_um() > 0 ? app.dbu_per_um() : 1.0;
+    const char* unit = app.dbu_per_um() > 0 ? " um" : " dbu";
+    const auto area = [&](double a) { return std::format("{:.6g}{}^2", a / (u * u), unit); };
+    if (t.std_cells) row("Std cells", std::format("{}, {}", t.std_cells, area(t.std_area)));
+    if (t.macros) row("Macros", std::format("{}, {}", t.macros, area(t.macro_area)));
+    if (t.fixed) row("Fixed", std::to_string(t.fixed));
+    if (t.nets) {
+      row("Net pins", std::to_string(t.net_pins));
+      row("HPWL", app.um(static_cast<Dbu>(t.hpwl)) + unit);
+      row("Routed wire", app.session.routes() ? app.um(static_cast<Dbu>(t.wirelength)) + unit : "not routed");
+      if (app.session.routes() && t.routed_nets < t.nets) row("Without wires", std::format("{} nets", t.nets - t.routed_nets));
+    }
+    if (t.box) row("Box", app.um(t.box->width()) + " x " + app.um(t.box->height()) + unit);
+    ImGui::EndTable();
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+  if (app.nets_without_wires) ImGui::TextWrapped("Too many wires to highlight: %zu nets are left out.", app.nets_without_wires);
+  if (app.nets_without_lines) ImGui::TextWrapped("Too many fly lines to draw: %zu nets have none.", app.nets_without_lines);
+  ImGui::PopStyleColor();
+  constexpr std::size_t kList = 10000;
+  const std::size_t n = std::min(kList, set.size());
+  section(n < set.size() ? std::format("OBJECTS (first {})", n).c_str() : "OBJECTS");
+  Selection pick;
+  if (ImGui::BeginChild("objects", {0, std::min(300.0f, 26.0f * static_cast<float>(n) + 8)})) {
+    ImGuiListClipper clip;
+    clip.Begin(static_cast<int>(n));
+    while (clip.Step())
+      for (int k = clip.DisplayStart; k < clip.DisplayEnd; ++k) {
+        const Selection o = set.at(static_cast<std::size_t>(k));
+        ImGui::PushID(k);
+        // An edit may have removed it a moment ago.
+        const bool there = (o.kind != PickResult::Kind::Cell || static_cast<std::size_t>(o.id) < s.num_cells()) &&
+                           (o.kind != PickResult::Kind::Net || static_cast<std::size_t>(o.id) < s.num_nets());
+        if (ImGui::Selectable(there ? app.describe(o).c_str() : "(gone)") && there) pick = o;
+        ImGui::PopID();
+      }
+  }
+  ImGui::EndChild();
+  if (!pick.empty()) {
+    if (ImGui::GetIO().KeyShift) app.toggle(pick);
+    else app.select(pick);
+  }
+}
+
 void inspector_panel(App& app, float x, float y, float h) {
   ImGui::SetNextWindowPos({x, y});
   ImGui::SetNextWindowSize({330, h});
@@ -769,9 +837,12 @@ void inspector_panel(App& app, float x, float y, float h) {
   ImGui::Spacing();
   auto snap = s.snapshot();
   const Selection sel = app.selection;
-  if (!snap || sel.empty()) {
+  const bool several = snap && app.several;
+  if (several) {
+    several_details(app, *snap);
+  } else if (!snap || sel.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped(snap ? "Click a cell, macro, pin, wire, power shape or obstruction to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back. R, then drag, sets the region to work in."
+    ImGui::TextWrapped(snap ? "Click a cell, macro, pin, wire, power shape or obstruction to inspect it. Wheel zooms, drag pans, right-drag (or Shift-drag) zooms to a box, F fits, B goes back. Shift-click adds or removes an object, Option/Alt-drag selects what is in a box. R, then drag, sets the region to work in."
                             : "Open a design to start.");
     ImGui::PopStyleColor();
   } else if (sel.kind == PickResult::Kind::Cell && static_cast<std::size_t>(sel.id) < snap->num_cells()) {
@@ -783,7 +854,7 @@ void inspector_panel(App& app, float x, float y, float h) {
   } else if (sel.kind == PickResult::Kind::Pg || sel.kind == PickResult::Kind::Obs) {
     metal_details(app, *snap, sel);
   }
-  if (snap && !sel.empty()) {
+  if (snap && (several || !sel.empty())) {
     if (ImGui::Button("Zoom to  Z")) app.zoom_to_selection(true);
     ImGui::SameLine();
     if (ImGui::Button("Clear  Esc")) app.clear_selection();

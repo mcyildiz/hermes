@@ -523,9 +523,20 @@ void net_wires(const RouteShapes& R, Id net, const Scene& sc, std::vector<Instan
   for (const RouteShapes::Wire& w : R.wires(net)) wires.push_back(wire_instance(R, sc, w, rule));
 }
 
-void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Instance>& lines) {
+Id net_source(const DesignSnapshot& s, Id net) {
+  const auto pins = s.net_pins(net);
+  Id inout = kInvalidId;
+  for (Id p : pins) {
+    const Pin& q = s.pin(p);
+    if (q.dir == PinDir::Output) return p;
+    if (q.dir == PinDir::Inout && inout == kInvalidId) inout = p;
+  }
+  return inout != kInvalidId || pins.empty() ? inout : pins[0];
+}
+
+std::size_t net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Instance>& lines, std::size_t max_lines) {
   const DesignSnapshot& s = *sc.snap;
-  if (net < 0 || static_cast<std::size_t>(net) >= s.num_nets()) return;
+  if (net < 0 || static_cast<std::size_t>(net) >= s.num_nets()) return 0;
   const auto pins = s.net_pins(net);
   const std::uint32_t st = style::make(LayerSet::kPins);
   auto line = [&](Point p, double x, double y) {
@@ -533,17 +544,24 @@ void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Insta
   };
   const auto ws = R ? R->wires(net) : std::span<const RouteShapes::Wire>{};
   if (ws.empty()) {
-    for (std::size_t k = 1; k < pins.size(); ++k) {
-      const Point a = s.pin_location(pins[0]);
-      line(s.pin_location(pins[k]), sc.fx(a.x), sc.fy(a.y));
+    if (pins.size() < 2 || (R && !R->vias(net).empty())) return 0;
+    const Id from = net_source(s, net);
+    const Point a = s.pin_location(from);
+    std::size_t n = 0;
+    for (Id p : pins) {
+      if (p == from) continue;
+      if (n == max_lines) break;
+      const Point b = s.pin_location(p);
+      line(a, sc.fx(b.x), sc.fy(b.y));
+      ++n;
     }
-    return;
+    return pins.size() - 1 - n;
   }
   // The route has a via or a wire on every pin, unless its cell moved since:
   // then a line to the nearest wire. Not for huge nets, where the search is
   // too slow.
   const auto vs = R->vias(net);
-  if (pins.size() * (ws.size() + vs.size()) > 40000000) return;
+  if (pins.size() * (ws.size() + vs.size()) > 40000000) return 0;
   const Point o{R->grid().region().xlo, R->grid().region().ylo};
   for (Id p : pins) {
     const Point q = s.pin_location(p) - o;
@@ -571,6 +589,7 @@ void net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vector<Insta
     }
     line(q + o, sc.fx(o.x + to.x), sc.fy(o.y + to.y));
   }
+  return 0;
 }
 
 // --- Picking ------------------------------------------------------------------

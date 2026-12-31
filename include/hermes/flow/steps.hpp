@@ -243,6 +243,7 @@ struct LayerAdherenceStepResult {
 struct LayerAdherenceStepOptions {
   std::size_t count = 20;   ///< Nets in the text.
   std::string net;          ///< Only this net, with all its sinks.
+  std::vector<Id> nets;     ///< The same for several nets.
   double climb = -1.0;      ///< See FlowEngines::adherence().
 };
 LayerAdherenceStepResult layer_adherence_design(const Design& design, FlowEngines& eng, const LayerAdherenceStepOptions& opts = {}, RunControl* ctl = nullptr);

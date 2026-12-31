@@ -99,7 +99,7 @@ void handle_input(App& app, float sc) {
   if (!io.WantCaptureMouse) {
     if (ImGui::IsMouseClicked(0)) app.on_mouse_button(0, true, mx, my, mods);
     if (ImGui::IsMouseClicked(1)) app.on_mouse_button(1, true, mx, my, mods);
-    if (ImGui::IsMouseDoubleClicked(0)) app.zoom_to_selection(true);
+    if (ImGui::IsMouseDoubleClicked(0) && !io.KeyShift && !io.KeyAlt) app.zoom_to_selection(true);
     if (io.MouseWheel != 0 || io.MouseWheelH != 0)
       app.on_scroll(io.MouseWheelH, io.MouseWheel, mx, my, mods, platform_last_scroll_precise());
     if (pinch != 0) app.on_pinch(pinch, mx, my);
@@ -141,7 +141,7 @@ void handle_input(App& app, float sc) {
       ImGui::GetFrameCount() - app.text_focus_frame > 3) {
     if (esc) app.on_key(ImGuiKey_Escape, mods);
     press({ImGuiKey_F, ImGuiKey_W, ImGuiKey_L, ImGuiKey_I, ImGuiKey_A, ImGuiKey_Z, ImGuiKey_Equal, ImGuiKey_KeypadAdd, ImGuiKey_Minus,
-           ImGuiKey_KeypadSubtract, ImGuiKey_B, ImGuiKey_Backspace, ImGuiKey_0, ImGuiKey_Keypad0});
+           ImGuiKey_KeypadSubtract, ImGuiKey_B, ImGuiKey_Backspace, ImGuiKey_Delete, ImGuiKey_0, ImGuiKey_Keypad0});
   }
   // These scroll or step through a panel that has the keyboard.
   if (!ImGui::GetCurrentContext()->NavWindow && !io.WantTextInput && !popup)

@@ -196,10 +196,16 @@ std::shared_ptr<Detail> build_detail(const Scene& scene, const DetailOptions& o)
 /// in Detail.
 void net_wires(const RouteShapes& routes, Id net, const Scene& scene, std::vector<Instance>& wires);
 
-/// Thin lines (no layer, no width) that complete a net's picture: from each
-/// pin the route does not reach (its cell moved since) to the nearest wire.
-/// For a net without wires (not routed) from its first pin to the others.
-void net_guides(const RouteShapes* routes, Id net, const Scene& scene, std::vector<Instance>& lines);
+/// The pin that drives a net: an Output pin (of a cell, or an input port
+/// of the design, which the readers store as Output). If there is none, an inout pin, else the first pin. kInvalidId without pins.
+Id net_source(const DesignSnapshot& snap, Id net);
+
+/// Straight lines (no layer, no width) that complete a net's picture: from
+/// each pin the route does not reach (its cell moved since) to the nearest
+/// wire. A net that is not routed gets fly lines: from net_source() to each
+/// other pin, at most `max_lines`. Returns how many it left out.
+std::size_t net_guides(const RouteShapes* routes, Id net, const Scene& scene, std::vector<Instance>& lines,
+                       std::size_t max_lines = static_cast<std::size_t>(-1));
 
 // --- Picking ---------------------------------------------------------------
 

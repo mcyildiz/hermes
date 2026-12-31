@@ -28,6 +28,8 @@ const auto g_start = std::chrono::steady_clock::now();
 constexpr Color kBackground{0.059f, 0.067f, 0.082f, 1.0f};  // #0f1115
 constexpr Color kSelect{1.0f, 0.82f, 0.30f, 1.0f};         // amber
 constexpr Color kNetHi{0.22f, 0.90f, 1.0f, 1.0f};          // cyan
+constexpr Color kFlyLine{0.95f, 0.95f, 1.0f, 1.0f};        // dashed: where wires are missing
+constexpr std::size_t kMaxFlyLines = 50000;  // of one net: a few milliseconds
 constexpr std::size_t kDensityMinCells = 100000;  // fewer cells in view are drawn one by one
 constexpr Color kRegion{0.55f, 1.0f, 0.25f, 1.0f};         // lime: no layer or selection has it
 constexpr Color kHover{1.0f, 1.0f, 1.0f, 0.55f};
@@ -54,6 +56,9 @@ static bool g_bench_active = false;
 
 App::App() {
   worker_ = std::make_unique<SceneWorker>([this] {
+    if (wakeup_) wakeup_();
+  });
+  sel_worker_ = std::make_unique<SelectionWorker>([this] {
     if (wakeup_) wakeup_();
   });
   last_frame_ = std::chrono::steady_clock::now();
@@ -103,12 +108,29 @@ App::App() {
                            static_cast<Dbu>(y + h / 2)});
                   return CommandResult{};
                 }});
-  commands.add({"click", "<x> <y>", "Click the design at x, y (um; DBU without units): selects what is there", false,
+  commands.add({"select_box", "<x0> <y0> <x1> <y1> [add]", "Select what is shown and can be picked in a box (um), as Option/Alt-drag does: cells, macros "
+                "and I/O pins wholly inside, and nets with a wire inside", false,
+                [this](CommandContext&, const std::vector<std::string>& a) {
+                  if (a.size() < 5 || a.size() > 6 || (a.size() == 6 && a[5] != "add") || !session.has_design())
+                    return CommandResult{false, "usage: select_box <x0> <y0> <x1> <y1> [add] (needs a design)", {}, {}};
+                  const double u = dbu_per_um() > 0 ? dbu_per_um() : 1.0;
+                  Dbu v[4];
+                  for (std::size_t i = 0; i < 4; ++i) v[i] = static_cast<Dbu>(std::llround(std::atof(a[i + 1].c_str()) * u));
+                  const std::uint64_t t = select_box({std::min(v[0], v[2]), std::min(v[1], v[3]), std::max(v[0], v[2]), std::max(v[1], v[3])}, a.size() == 6);
+                  sel_waiting_.insert(t);
+                  return selection_result(*this, t);
+                }});
+  commands.add({"click", "<x> <y> [add]", "Click the design at x, y (um; DBU without units): selects what is there; add: as with Shift, adds it or takes it out", false,
                 [this](CommandContext&, const std::vector<std::string>& a) {
                   if (a.size() < 3 || !scene_) return CommandResult{false, "usage: click <x> <y> (needs a design)", {}};
                   const double u = dbu_per_um() > 0 ? dbu_per_um() : 1.0;
                   click({static_cast<Dbu>(std::llround(std::atof(a[1].c_str()) * u)),
-                         static_cast<Dbu>(std::llround(std::atof(a[2].c_str()) * u))});
+                         static_cast<Dbu>(std::llround(std::atof(a[2].c_str()) * u))},
+                        a.size() > 3 && a[3] == "add");
+                  if (a.size() > 3) return CommandResult{true, {}, [this] { return !selecting(); }, {}, [this] {
+                                                           const std::string now = selection_text();
+                                                           return CommandResult{true, now.empty() ? "nothing selected" : now, {}, {}};
+                                                         }};
                   const std::string t = selection_text();
                   return CommandResult{true, t.empty() ? "nothing there" : t, {}};
                 }});
@@ -226,7 +248,12 @@ void App::show_result(const std::string& line, const CommandResult& r, bool echo
 
 void App::execute(const std::string& line, bool echo) {
   CommandContext ctx{session, *this};
-  const CommandResult r = commands.run(ctx, line);
+  CommandResult r = commands.run(ctx, line);
+  if (r.finish) {
+    show_result(line, {}, echo);  // The line now, the outcome when it is there.
+    finishing_.push_back({line, std::move(r)});
+    return;
+  }
   show_result(line, r, echo);
   if (r.ok && !r.insert_lines.empty()) script_.add(r.insert_lines);
 }
@@ -266,6 +293,7 @@ void App::add_script(const std::vector<std::string>& lines) { script_.add(lines)
 
 void App::step_script() {
   if (!screenshot_path_.empty()) return;
+  if (selecting() || !finishing_.empty()) return;  // The next step may use the selection.
   CommandContext ctx{session, *this};
   script_.step(ctx, commands, [this](const std::string& line, const CommandResult& r) {
     const bool echoed = !line.empty() && line.back() == ' ';
@@ -434,7 +462,7 @@ void App::step_anim() {
 }
 
 int App::box_button() const {
-  if (left_down_ && (box_zoom_ || region_box_)) return 0;
+  if (left_down_ && (box_zoom_ || region_box_ || select_box_)) return 0;
   if (right_down_ && right_box_) return 1;
   return -1;
 }
@@ -505,7 +533,84 @@ bool App::select_net(std::string_view name, bool zoom, std::string* why) {
 
 void App::clear_selection() { select({}); }
 
+std::uint64_t App::change_selection(SelectionRequest r) {
+  auto snap = session.snapshot();
+  if (!snap) {
+    sel_replies_[0] = {false, "no design loaded"};
+    return 0;
+  }
+  const std::uint64_t t = sel_worker_->change(std::move(r), several || selection.empty() ? several : std::make_shared<const SelectionSet>(make_selection_set(selection)),
+                                              std::move(snap), session.routes());
+  sel_waiting_.insert(t);
+  return t;
+}
+
+std::optional<ViewApi::SelectionReply> App::selection_reply(std::uint64_t ticket) {
+  const auto it = sel_replies_.find(ticket);
+  if (it == sel_replies_.end()) return std::nullopt;
+  std::optional<SelectionReply> r = std::move(it->second);
+  sel_replies_.erase(it);
+  return r;
+}
+
+std::shared_ptr<const SelectionSet> App::selected() const {
+  const auto snap = session.snapshot();
+  if (!snap || (selection.empty() && !several)) return nullptr;
+  auto set = drop_removed(*snap, several ? several : std::make_shared<const SelectionSet>(make_selection_set(selection)));
+  return set->empty() ? nullptr : set;
+}
+
+void App::set_selection(const SelectionWorker::Set& set) {
+  several = set && set->size() > 1 ? set : nullptr;
+  selection = set && set->size() == 1 ? set->at(0) : Selection{};
+  hover = {};
+  clicked_wire.reset();
+  sel_version_ = ~std::uint64_t{0};
+}
+
+void App::take_selection_replies() {
+  for (SelectionWorker::Reply& a : sel_worker_->take_replies()) {
+    if (a.ok) {
+      set_selection(a.set);
+      several_totals = a.totals;
+      if (a.zoom) zoom_to_selection();
+      if (a.ticket == box_ticket_ && a.set->empty()) toast("Nothing that can be picked is wholly inside the box", 1);
+    }
+    if (sel_waiting_.erase(a.ticket)) sel_replies_[a.ticket] = {a.ok, std::move(a.text)};
+  }
+  while (!finishing_.empty() && (!finishing_.front().result.wait_until || finishing_.front().result.wait_until())) {
+    const Finishing f = std::move(finishing_.front());
+    finishing_.pop_front();
+    const bool typed = std::exchange(typed_in_terminal_, true);  // The line is there already.
+    show_result(f.line, f.result.finish(), false);
+    typed_in_terminal_ = typed;
+  }
+}
+
+void App::cancel_selection_changes() {
+  if (!sel_worker_->busy() && sel_waiting_.empty()) return;
+  sel_worker_->cancel();
+  asked_set_.reset();
+  for (std::uint64_t t : sel_waiting_) sel_replies_[t] = {false, "not selected: the selection was changed in the meantime"};
+  sel_waiting_.clear();
+}
+
+std::uint64_t App::select_box(const Rect& r, bool add) {
+  auto snap = session.snapshot();
+  if (!snap) return 0;
+  SelectionRequest q;
+  q.op = add ? SelectionRequest::Op::Add : SelectionRequest::Op::Replace;
+  q.region = r;
+  q.box = SelectionRequest::Box{layers, ndr_only};
+  const std::uint64_t t = change_selection(std::move(q));
+  sel_waiting_.erase(t);  // No command fetches the answer.
+  return t;
+}
+
 void App::select(Selection s, bool zoom) {
+  cancel_selection_changes();
+  several.reset();
+  sel_version_ = ~std::uint64_t{0};
   selection = s;
   clicked_wire.reset();
   if (zoom) zoom_to_selection();
@@ -533,12 +638,23 @@ std::string App::pg_net_text(const Selection& s) const {
   return std::format("{} net {}", use, n.name);
 }
 
-void App::click(Point p) {
+void App::toggle(const Selection& s) {
+  SelectionRequest q;
+  q.op = SelectionRequest::Op::Toggle;
+  q.objects = {s};
+  sel_waiting_.erase(change_selection(std::move(q)));
+}
+
+void App::click(Point p, bool add) {
   if (!scene_) return;
   const Detail* d = detail_wanted_ ? detail_.get() : nullptr;
   const auto tech = session.tech();
   const PickContext ctx{scene_.get(), d, &layers, view_.world_per_px(), 4.0 * std::max(1.0f, ui_scale), tech.get()};
   const PickResult r = pick(ctx, p);
+  if (add) {
+    if (r.kind == PickResult::Kind::None) return;  // A miss does not lose the selection.
+    return toggle(click_target(r));
+  }
   select(click_target(r));
   if (d && r.wire >= 0) clicked_wire = d->wires[static_cast<std::size_t>(r.wire)];
   sel_version_ = ~std::uint64_t{0};  // the clicked segment may differ on the same net
@@ -546,9 +662,17 @@ void App::click(Point p) {
 
 void App::zoom_to_selection(bool animate) {
   auto snap = session.snapshot();
-  if (!snap || selection.empty()) return;
+  if (!snap || (selection.empty() && !several)) return;
   Rect r;
-  if (selection.kind == PickResult::Kind::Cell) {
+  if (several) {
+    std::optional<Rect> b = several_totals.box;
+    for (const Selection& m : several->metal)
+      if (const auto s = metal_of(m))
+        b = b ? Rect{std::min(b->xlo, s->box.xlo), std::min(b->ylo, s->box.ylo), std::max(b->xhi, s->box.xhi), std::max(b->yhi, s->box.yhi)} : s->box;
+    if (!b) return;
+    const Dbu m = std::max<Dbu>({b->width() / 10, b->height() / 10, snap->row_height() * 4});
+    r = {b->xlo - m, b->ylo - m, b->xhi + m, b->yhi + m};
+  } else if (selection.kind == PickResult::Kind::Cell) {
     r = snap->cell(selection.id).bbox();
     const Dbu m = std::max<Dbu>(r.width(), r.height()) * 6;
     r = {r.xlo - m, r.ylo - m, r.xhi + m, r.yhi + m};
@@ -624,6 +748,8 @@ bool App::view_settled() const {
   auto snap = session.snapshot();
   if (!scene_ || !snap || scene_->version != snap->version()) return false;
   if (!worker_->idle()) return false;
+  if (selecting() || sel_worker_->view_pending()) return false;
+  if (several && (asked_set_ != several || asked_version_ != scene_->version || asked_routes_ != session.routes())) return false;
   if (detail_wanted_) {
     if (!detail_ || detail_->version != scene_->version) return false;
     if (detail_->opts.routes && detail_->opts.routes != session.routes()) return false;
@@ -660,6 +786,10 @@ std::string App::stats() const {
 }
 
 std::string App::selection_text() const {
+  if (several) {
+    const auto snap = session.snapshot();
+    return snap ? selection_summary(*snap, *several, several_totals) : std::string();
+  }
   const std::string d = describe(selection);
   if (d.empty()) return {};
   return selection.kind == PickResult::Kind::Cell ? "cell " + d : d;
@@ -771,6 +901,11 @@ void App::sync_design() {
   worker_->reset();
   scene_.reset();
   detail_.reset();
+  cancel_selection_changes();
+  sel_worker_->cancel();  // A highlight, too.
+  asked_set_.reset();
+  asked_routes_.reset();
+  several.reset();
   selection = hover = {};
   clicked_wire.reset();
   selected_wires.clear();
@@ -885,6 +1020,12 @@ void App::request_detail_if_needed() {
 void App::update_selection_geometry() {
   auto snap = scene_ ? scene_->snap : nullptr;
   if (!snap) return;
+  // Gone from the design since.
+  if (!selection.empty() && drop_removed(*snap, std::make_shared<const SelectionSet>(make_selection_set(selection)))->empty()) {
+    selection = {};
+    clicked_wire.reset();
+  }
+  if (several) return update_several_geometry();
   const auto routes = session.routes();
   if (sel_built_ == selection && sel_version_ == snap->version() && sel_routes_ == routes) return;
   // New routes may not have the clicked segment (the net stays selected).
@@ -893,6 +1034,7 @@ void App::update_selection_geometry() {
   sel_built_ = selection;
   sel_version_ = snap->version();
   selected_wires.clear();
+  fly_lines = fly_lines_left_out = 0;
   std::vector<Instance> rects, wires, guides, marks;
   const std::uint32_t rs = style::make(LayerSet::kStdCells);
   auto add_cell = [&](Id c) {
@@ -905,7 +1047,7 @@ void App::update_selection_geometry() {
   };
   auto add_net = [&](Id n) {
     if (routes) net_wires(*routes, n, *scene_, wires);
-    net_guides(routes.get(), n, *scene_, guides);
+    fly_lines_left_out += net_guides(routes.get(), n, *scene_, guides, kMaxFlyLines);
   };
   if (selection.kind == PickResult::Kind::Cell && static_cast<std::size_t>(selection.id) < snap->num_cells()) {
     add_cell(selection.id);
@@ -931,6 +1073,7 @@ void App::update_selection_geometry() {
         per[static_cast<std::size_t>(i)].layer = i;
         selected_wires.push_back(per[static_cast<std::size_t>(i)]);
       }
+    if (wires.empty()) fly_lines = guides.size();
     if (clicked_wire) wires.push_back(*clicked_wire);  // last: drawn in the selection color
     for (Id p : snap->net_pins(selection.id)) add_pin(p);
   } else if (selection.kind == PickResult::Kind::Pin && static_cast<std::size_t>(selection.id) < snap->num_pins()) {
@@ -946,6 +1089,49 @@ void App::update_selection_geometry() {
   renderer_->upload(BufferId::SelMarkers, marks);
 }
 
+void App::update_several_geometry() {
+  const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
+  const auto rect = [&](double k) {
+    return Rect{static_cast<Dbu>(view_.cx - k * hw), static_cast<Dbu>(view_.cy - k * hh), static_cast<Dbu>(view_.cx + k * hw),
+                static_cast<Dbu>(view_.cy + k * hh)};
+  };
+  const Rect vis = rect(1.0);
+  const auto routes = session.routes();
+  if (const auto v = sel_worker_->take_view(); v && v->set == several) {
+    const SelectionHighlight& h = v->highlight;
+    if (v->alive != v->set) {
+      if (asked_set_ == several) asked_set_ = v->alive;
+      set_selection(v->alive);
+    }
+    several_totals = v->totals;
+    selected_wires.clear();
+    fly_lines = fly_lines_left_out = 0;
+    nets_without_wires = h.nets_without_wires;
+    nets_without_lines = h.nets_without_lines;
+    cells_in_window_ = h.cells_in_window;
+    rects_complete_ = h.rects_complete;
+    rects_window_ = h.window;
+    renderer_->upload(BufferId::SelRects, h.rects);
+    renderer_->upload(BufferId::SelWires, h.wires);
+    renderer_->upload(BufferId::SelGuides, h.lines);
+    renderer_->upload(BufferId::SelMarkers, h.markers);
+    if (h.image && selected_image_.lock() != h.image) renderer_->upload_image(ImageId::Selected, *h.image);
+    selected_image_ = h.image;
+    if (!several) return;  // At most one is left: the next frame draws it.
+  }
+  // With very many cells, those near the view have rectangles: ask again
+  // when it leaves their window, or came much closer and there were too many.
+  const bool left = asked_window_.xlo > vis.xlo || asked_window_.ylo > vis.ylo || asked_window_.xhi < vis.xhi || asked_window_.yhi < vis.yhi;
+  const bool closer = !rects_complete_ && asked_window_.width() > 3 * vis.width();
+  const bool same = asked_set_ == several && asked_version_ == scene_->version && asked_routes_ == routes;
+  if (same && !(cells_in_window_ && !sel_worker_->view_pending() && (left || closer))) return;
+  asked_set_ = several;
+  asked_version_ = scene_->version;
+  asked_routes_ = routes;
+  asked_window_ = rect(2.0);
+  sel_worker_->request_view(several, scene_, routes, session.tech(), asked_window_);
+}
+
 void App::update(int fb_w, int fb_h, float fb_scale) {
   const auto t0 = std::chrono::steady_clock::now();
   view_.fb_w = std::max(1, fb_w);
@@ -956,6 +1142,7 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
   ai.pump(session, *this);
   pull_assistant();
   sync_design();
+  take_selection_replies();
   if (session.qor() && heatmaps.size() <= kLiveMaps) sync_heatmaps();
   if (!session.qor() && heatmaps.size() > kLiveMaps) sync_heatmaps();
 
@@ -1232,17 +1419,36 @@ void App::render() {
       r.draw_rects(BufferId::Region, 0, 1, s);
     }
     // Selection on top.
-    if (!selection.empty()) {
+    if (!selection.empty() || several) {
+      // Too many cells for rectangles: where they are.
+      const Rect& w = rects_window_;
+      const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
+      if (several && cells_in_window_ && r.has_image(ImageId::Selected) &&
+          (!rects_complete_ || static_cast<double>(w.xlo) > view_.cx - hw || static_cast<double>(w.xhi) < view_.cx + hw ||
+           static_cast<double>(w.ylo) > view_.cy - hh || static_cast<double>(w.yhi) < view_.cy + hh)) {
+        ImageStyle is;
+        is.mono = true;
+        is.color = kSelect;
+        is.vmin = 0;
+        is.vmax = 1.0f;
+        is.alpha = 0.85f;
+        is.linear = scene_->die.width() * view_.scale < 1024;
+        r.draw_image(ImageId::Selected, is);
+      }
       DrawStyle s = st;
       s.visible_mask = 0xffffffffu;
       s.override_color = true;
       s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       const std::size_t nw = r.size(BufferId::SelWires);
-      s.line_px = std::max(1.0f, ui_scale * 0.5f);
-      s.color = kNetHi;
-      s.alpha = 0.7f;
+      s.line_px = 1.5f * std::max(1.0f, ui_scale * 0.75f);
+      s.color = kBackground;  // solid casing: the dashes show over cells, too
+      s.grow_px = 2.0f;
       r.draw_segments(BufferId::SelGuides, 0, r.size(BufferId::SelGuides), s);
-      s.alpha = 1.0f;
+      s.color = kFlyLine;
+      s.grow_px = 0.0f;
+      s.dash_px = 6.0f * std::max(1.0f, ui_scale);
+      r.draw_segments(BufferId::SelGuides, 0, r.size(BufferId::SelGuides), s);
+      s.dash_px = 0.0f;
       s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       s.color = kBackground;  // dark casing for contrast over busy areas
       s.grow_px = 2.0f;
@@ -1255,7 +1461,9 @@ void App::render() {
       s.outline_only = true;
       s.border_px = 2.0f;
       s.grow_px = 2.0f;
-      s.min_px = 6.0f;
+      // Many small ones at this size would cover all that is between them.
+      s.min_px = r.size(BufferId::SelRects) <= 1000 ? 6.0f : 2.0f;
+      if (r.size(BufferId::SelRects) > 1000) s.grow_px = 0.0f;
       r.draw_rects(BufferId::SelRects, 0, r.size(BufferId::SelRects), s);
       s.outline_only = false;
       s.grow_px = 0.5f;
@@ -1328,7 +1536,7 @@ void App::after_frame() {
 }
 
 bool App::animating() const {
-  return session.busy() || !worker_->idle() || script_running() || g_bench_active || !screenshot_path_.empty() ||
+  return session.busy() || !worker_->idle() || selecting() || sel_worker_->view_pending() || !finishing_.empty() || script_running() || g_bench_active || !screenshot_path_.empty() ||
          !toasts.empty() || left_down_ || right_down_ || anim_active_ || !hover_done_ || detail_pending_ || session.has_design() != (scene_ != nullptr);
 }
 
@@ -1336,7 +1544,7 @@ bool App::animating() const {
 
 void App::on_mouse_move(double x, double y) {
   if (right_down_ && !right_box_ && std::hypot(x - rdown_x_, y - rdown_y_) > 6) right_box_ = true;
-  if (left_down_ && !box_zoom_ && !region_box_ && drag_cell_ == kInvalidId) {
+  if (left_down_ && !box_zoom_ && !region_box_ && !select_box_ && drag_cell_ == kInvalidId) {
     if (!panning_ && std::hypot(x - down_x_, y - down_y_) > 4) {
       panning_ = true;
       remember_view();
@@ -1354,6 +1562,7 @@ void App::on_mouse_move(double x, double y) {
 
 void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
   const bool shift = mods & ImGuiMod_Shift, ctrl = (mods & ImGuiMod_Ctrl) || (mods & ImGuiMod_Super);
+  const bool alt = mods & ImGuiMod_Alt;
   // Right button: drag a box to zoom into it (KLayout/Virtuoso style).
   if (button == 1) {
     if (down) {
@@ -1374,7 +1583,9 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
     left_down_ = true;
     panning_ = false;
     region_box_ = draw_region;
-    box_zoom_ = shift && !region_box_;
+    select_box_ = alt && !region_box_ && scene_;
+    box_zoom_ = shift && !region_box_ && !select_box_;
+    shift_down_ = shift;
     down_x_ = last_x_ = x;
     down_y_ = last_y_ = y;
     if (region_box_) return;
@@ -1428,15 +1639,24 @@ void App::on_mouse_button(int button, bool down, double x, double y, int mods) {
       std::string why;
       if (!session.move_cell(drag_cell_, at, &why)) toast(why, 2);
       drag_cell_ = kInvalidId;
+    } else if (select_box_) {
+      if (std::hypot(x - down_x_, y - down_y_) > 6) {
+        const Point a = screen_to_world(down_x_, down_y_), b = screen_to_world(x, y);
+        box_ticket_ = select_box({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}, shift_down_);
+      } else {
+        click(screen_to_world(x, y), shift_down_);
+      }
     } else if (box_zoom_) {
       if (std::hypot(x - down_x_, y - down_y_) > 6) {
         const Point a = screen_to_world(down_x_, down_y_), b = screen_to_world(x, y);
         go_to(fit_cam({std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}), true, true);
+      } else {
+        click(screen_to_world(x, y), true);
       }
     } else if (!panning_) {
       click(screen_to_world(x, y));
     }
-    panning_ = box_zoom_ = false;
+    panning_ = box_zoom_ = select_box_ = false;
   }
 }
 
@@ -1467,6 +1687,18 @@ void App::on_pinch(double m, double x, double y) {
   zoom_at(x, y, std::exp(m));
 }
 
+void App::delete_selected() {
+  const auto set = selected();
+  if (!set || (set->nets.empty() && set->cells.empty())) return toast("Nothing to delete: select cells or nets", 1);
+  // Later the selection may be another one.
+  if (session.busy() || !script_.idle()) return toast("Not while " + (session.busy() ? session.job_kind() : std::string("commands")) + " runs", 1);
+  // Of nets the wires; the nets themselves only by command.
+  if (!set->nets.empty()) run_command("delete routes selected");
+  if (!set->cells.empty()) run_command("delete insts selected");
+  toast("Deleting " + selection_counts({set->cells, {}, {}, {}}) + (set->cells.empty() || set->nets.empty() ? "" : " and ") +
+        (set->nets.empty() ? "" : std::format("the wires of {} net{}", set->nets.size(), set->nets.size() == 1 ? "" : "s")) + " (Cmd/Ctrl-Z: undo)");
+}
+
 void App::on_key(int key, int mods) {
   const bool ctrl = (mods & ImGuiMod_Ctrl) || (mods & ImGuiMod_Super);
   const bool shift = mods & ImGuiMod_Shift;
@@ -1491,8 +1723,15 @@ void App::on_key(int key, int mods) {
     case ImGuiKey_Keypad0:
       if (ctrl) fit_view(true);
       break;
+    case ImGuiKey_Delete:
+      delete_selected();
+      break;
     case ImGuiKey_B:
     case ImGuiKey_Backspace:
+      if (key == ImGuiKey_Backspace && ctrl) {  // Mac keyboards without a Delete key
+        delete_selected();
+        break;
+      }
       if (back_.empty()) {
         toast("No previous view", 1);
       } else {

@@ -23,12 +23,12 @@ GUI_ONLY = {
 GROUPS = {
     "Steps": "place global_place legalize incremental_place fix_dense_spots global_route timing optimize layer_adherence qor flow run region",
     "Design and files": "open synth save write save_routes report results info layer_info",
-    "Select and edit": "select selection find clear move delete undo",
+    "Select and edit": "select selection find clear move delete wire_status undo",
     "View": "zoom layer layers heatmap heatmaps ndr panel select_box click screenshot settle",
     "Options": "options set reset read_options write_options",
     "Session and scripts": "help source echo wait cancel threads quit",
 }
-ALSO = {"delete": "remove wires rip up unroute", "global_route": "router wires", "timing": "sta slack wns tns", "undo": "revert",
+ALSO = {"wire_status": "fix freeze lock keep wires routes detailed global", "delete": "remove wires rip up unroute", "global_route": "router wires", "timing": "sta slack wns tns", "undo": "revert",
         "place": "placer placement", "optimize": "sizing buffering", "layer_adherence": "layers kept report", "save": "write export",
         "select": "multiple wildcard", "region": "box area", "qor": "quality congestion", "cancel": "stop abort", "quit": "exit close"}
 

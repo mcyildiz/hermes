@@ -425,13 +425,28 @@ A selected net without wires shows dashed fly lines from its driver to each othe
 
 | Command | Deletes | Keeps |
 |---|---|---|
-| `delete routes ...` | Wires and vias of nets | Nets, cells, power and ground |
+| `delete routes ...` | Wires and vias of nets that are not fixed; with `fixed=yes` also fixed ones | Nets, cells, power and ground |
 | `delete insts ...` | Cells and macros that are not fixed; with `fixed=yes` also the fixed ones | Their nets, without these pins |
-| `delete nets ...` | Nets with their wires | Cells |
+| `delete nets ...` | Nets with their wires; with `fixed=yes` also those with fixed wires | Cells |
 
 Say which ones with names, `selected`, `region=x0,y0,x1,y1` or `all`. Without that it is an error. In a region: `routes` takes the whole route of every net with a wire that touches the box, `insts` cells wholly inside, `nets` those with all pins inside.
 
 In the GUI, Delete (or Cmd + Backspace) deletes the selected cells that are not fixed, and the wires of the selected nets but not the nets.
+
+### Wire status {#wire-status k="fixed wires fix freeze lock keep routes detailed global wire_status"}
+
+```
+wire_status fixed clk
+wire_status fixed selected
+wire_status global clk
+wire_status
+```
+
+The wires and vias of a net have one status together: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix wires, the third frees them, the last counts the nets of each status. The net inspector shows the status, too.
+
+Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. `optimize` puts no buffers in their nets and does not change their layers. Fixed wires do not follow cells that move: pins that are no longer on them stay unconnected, and `global_route` warns about them. Free the net and run `global_route` to connect them.
+
+`undo` does not take back a status, and it is not saved in a file.
 
 ### Moving and undo {#undo k="undo revert move cell drag ctrl-z history"}
 
@@ -672,5 +687,4 @@ Needs CMake 3.20 or newer and a C++20 compiler; on macOS also `brew install glfw
 - A Verilog reader. Netlists come from DEF, Bookshelf or `.hdb`.
 - Routes are not saved in `.hdb`. Run `global_route` after loading.
 - Wide (NDR) wires do not take extra tracks in the global router.
-
-Being built now, and not in this version: a status for wires (global, detailed, fixed), and `delete` that skips fixed wires unless told otherwise.
+- The status of wires is not read from DEF or written to it.

@@ -1696,7 +1696,7 @@ void App::delete_selected() {
   if (!set->nets.empty()) run_command("delete routes selected");
   if (!set->cells.empty()) run_command("delete insts selected");
   toast("Deleting " + selection_counts({set->cells, {}, {}, {}}) + (set->cells.empty() || set->nets.empty() ? "" : " and ") +
-        (set->nets.empty() ? "" : std::format("the wires of {} net{}", set->nets.size(), set->nets.size() == 1 ? "" : "s")) + " (Cmd/Ctrl-Z: undo)");
+        (set->nets.empty() ? "" : std::format("the wires of {} net{}", set->nets.size(), set->nets.size() == 1 ? "" : "s")) + (set->cells.empty() ? "" : ", fixed cells stay") + " (Cmd/Ctrl-Z: undo)");
 }
 
 void App::on_key(int key, int mods) {

@@ -42,16 +42,18 @@ std::span<const DeleteType> delete_types();
 
 /// Which ones: all, else those in `area`, else `ids`. In an area are the nets with
 /// a wire that touches it (Routes: they lose their whole route), the cells
-/// wholly inside, and the nets with all pins inside.
+/// wholly inside, and the nets with all pins inside. Fixed cells stay unless `fixed`.
 struct DeleteTarget {
   std::vector<Id> ids;
   std::optional<Rect> area;
   bool all = false;
+  bool fixed = false;  ///< Insts: also the fixed ones.
 };
 
 struct DeleteResult {
   std::size_t objects = 0;        ///< Deleted; for Routes, nets that had a route.
   std::size_t macros = 0;         ///< Of the cells.
+  std::size_t kept_fixed = 0;     ///< Fixed cells of the target that stay.
   std::size_t unrouted = 0;       ///< Nets that lost their route.
   std::size_t outdated = 0;       ///< Nets that lost a pin and still have two or more.
   std::size_t open = 0;           ///< Nets left with fewer than two pins.

@@ -28,8 +28,8 @@ void check(RunControl* ctl, std::size_t i) {
   if (ctl && i % 4096 == 0) ctl->check_cancelled();
 }
 
-/// The target as sorted ids of objects that exist.
-std::vector<Id> pick(const Design& d, const FlowEngines& eng, DeleteKind kind, const DeleteTarget& t) {
+/// The target as sorted ids of objects that exist; `kept`: fixed cells left out.
+std::vector<Id> pick(const Design& d, const FlowEngines& eng, DeleteKind kind, const DeleteTarget& t, std::size_t& kept) {
   std::vector<Id> out;
   if (kind == DeleteKind::Insts) {
     if (!t.all && !t.area) out = t.ids;
@@ -53,6 +53,7 @@ std::vector<Id> pick(const Design& d, const FlowEngines& eng, DeleteKind kind, c
   }
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
+  if (kind == DeleteKind::Insts && !t.fixed) kept = std::erase_if(out, [&](Id i) { return d.cell(i).fixed; });
   return out;
 }
 
@@ -107,7 +108,7 @@ DeleteResult delete_objects(Design& design, FlowEngines& eng, DeleteKind kind, c
   DeleteResult r;
   UndoStep own;
   UndoStep& step = undo ? *undo : own;
-  const std::vector<Id> ids = pick(design, eng, kind, target);
+  const std::vector<Id> ids = pick(design, eng, kind, target, r.kept_fixed);
   if (ctl) ctl->check_cancelled();
   step.begin(design, eng, std::string("delete ") + std::string(kTypes[static_cast<std::size_t>(kind)].name));
   // The design first: up to its end a cancel takes everything back.
@@ -158,9 +159,11 @@ std::string delete_text(DeleteKind kind, const DeleteResult& r) {
       t = std::format("deleted the wires of {}; the next global_route makes new ones", count(r.objects, "net", "nets"));
       break;
     case DeleteKind::Insts:
-      if (r.objects == 0) return "delete insts: no cells there, nothing deleted";
+      if (r.objects == 0 && r.kept_fixed == 0) return "delete insts: no cells there, nothing deleted";
+      if (r.objects == 0) return std::format("delete insts: nothing deleted, {} fixed (fixed=yes deletes fixed cells too)", count(r.kept_fixed, "cell is", "cells are"));
       t = "deleted " + count(r.objects, "cell", "cells");
       if (r.macros > 0) t += std::format(" ({})", count(r.macros, "macro", "macros"));
+      if (r.kept_fixed > 0) t += std::format("; {} fixed and stayed (fixed=yes deletes fixed cells too)", count(r.kept_fixed, "cell is", "cells are"));
       if (r.outdated > 0) t += std::format("; {} lost a pin: the next global_route brings the wires up to date", count(r.outdated, "net", "nets"));
       if (r.open > 0) t += std::format("; {} left with fewer than two pins", count(r.open, "net is", "nets are"));
       break;

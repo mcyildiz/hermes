@@ -14,6 +14,7 @@
 #include "gui/scene/layer_info.hpp"
 #include "gui/scene/selection.hpp"
 #include "gui/scene/session.hpp"
+#include "hermes/config/declare.hpp"
 #include "hermes/io/ispd_gr.hpp"
 #include "hermes/log/log_options.hpp"
 #include "hermes/par/parallel.hpp"
@@ -325,7 +326,7 @@ std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
 std::string delete_args() {
   std::string t;
   for (const DeleteType& d : delete_types()) t += (t.empty() ? "" : "|") + std::string(d.name);
-  return t + " <name>... | selected | region=x0,y0,x1,y1 | all";
+  return t + " <name>... | selected | region=x0,y0,x1,y1 | all [fixed=yes]";
 }
 
 /// Names of cells or nets in a step's argument: a,b,c; "selected" stands for
@@ -1104,16 +1105,31 @@ CommandRegistry::CommandRegistry() {
        "Delete objects. routes: the wires and vias of nets; cells, power and ground stay, the tracks are free again, timing "
        "estimates these wires, and the next global_route makes new ones. insts: cells; their nets stay, without these pins. nets: "
        "nets with their wires; the cells stay. By name, the selected ones, all of them, or by region (microns): the whole route of every net with a "
-       "wire that touches it, the cells wholly inside, the nets with all pins inside. Bring them back with 'undo'",
-       true, [](CommandContext& c, const std::vector<std::string>& a) {
+       "wire that touches it, the cells wholly inside, the nets with all pins inside. Fixed cells stay; insts with fixed=yes deletes them too. Bring them back with 'undo'",
+       true, [](CommandContext& c, std::vector<std::string> a) {
          const std::string usage = "usage: delete " + delete_args();
          const DeleteType* type = nullptr;
          if (a.size() > 1)
            for (const DeleteType& t : delete_types())
              if (a[1] == t.name || a[1] == t.one) type = &t;
          if (!type) return fail(a.size() > 1 ? "cannot delete '" + a[1] + "'; " + usage : usage);
-         if (a.size() < 3) return fail("say which " + std::string(type->name) + " to delete; " + usage);
          DeleteTarget t;
+         for (std::size_t i = 2; i < a.size();) {
+           if (!a[i].starts_with("fixed=")) {
+             ++i;
+             continue;
+           }
+           if (type->kind != DeleteKind::Insts) return fail("fixed= is for insts; " + usage);
+           OptionValue v;
+           v.text = a[i].substr(6);
+           try {
+             t.fixed = v.as_bool();
+           } catch (const ConfigError&) {
+             return fail("fixed= takes yes or no; " + usage);
+           }
+           a.erase(a.begin() + static_cast<std::ptrdiff_t>(i));
+         }
+         if (a.size() < 3) return fail("say which " + std::string(type->name) + " to delete; " + usage);
          std::string why;
          if (a[2] == "all" || a[2].starts_with("region=")) {
            if (a.size() > 3) return fail("'" + a[2] + "' goes alone; " + usage);

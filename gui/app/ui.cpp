@@ -248,6 +248,15 @@ void top_bar(App& app, float W) {
   if (ImGui::Button("QoR")) app.run_command("qor");
   if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compute the QoR report: density, congestion and wirelength maps");
   ImGui::EndDisabled();
+  if (s.config().of<GuiOptions>().undo_button) {
+    ImGui::SameLine();
+    const std::string what = s.undo_what();
+    ImGui::BeginDisabled(what.empty());
+    if (ImGui::Button("Undo")) app.run_command("undo");
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("%s", (what.empty() ? "Nothing to undo" : "Undo: " + what + " (Cmd/Ctrl-Z, command: undo)").c_str());
+  }
   ImGui::EndDisabled();
   // The region can change while a job runs: it counts from the next step.
   if (s.has_design()) {

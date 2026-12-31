@@ -46,6 +46,7 @@ namespace hermes::gui {
 struct GuiOptions {
   int width = 1600, height = 1000;
   bool show_layers = true, show_inspector = true, show_console = false, show_assistant = false, show_stats = false;
+  bool undo_button = false;  ///< In the toolbar; can change while hermes runs.
   double heatmap_opacity = 0.65;
   bool vsync = true, hidden = false;
 };
@@ -188,6 +189,8 @@ class Session {
   /// The history ends at a step that changes the whole design (place, ...).
   bool undo(std::string* why = nullptr);
   std::size_t undo_depth() const { return undo_.size(); }
+  /// What undo() would take back ("delete insts"), empty if nothing.
+  std::string undo_what() const { return undo_.empty() ? std::string() : undo_.back()->what(); }
 
   // --- Messages -----------------------------------------------------------------
   /// Log records (Info and above) from every thread, newest last.

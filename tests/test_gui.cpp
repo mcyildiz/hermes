@@ -1186,7 +1186,7 @@ void test_delete() {
 
   // Nothing is deleted without saying what.
   for (const char* bad : {"delete", "delete all", "delete routes", "delete insts", "delete cows all", "delete routes nosuchnet", "delete insts u7 nosuchcell",
-                          "delete nets region=1,2,3", "delete insts all u7", "delete insts region=0,0,9,9 u7"})
+                          "delete nets region=1,2,3", "delete insts all u7", "delete insts region=0,0,9,9 u7", "delete insts fixed=yes", "delete insts u7 fixed=maybe", "delete nets all fixed=yes"})
     CHECK(!reg.run(ctx, bad).ok && !s.busy());
   CHECK(live_cells() == cells && live_nets() == nets && s.undo_depth() == 0);
   run({"delete routes all"});  // there are none
@@ -1248,7 +1248,7 @@ void test_delete() {
   run({"global_route"});
   CHECK(!s.routes_stale() && s.snapshot()->cell(cell).removed);
   const auto w3 = wires();
-  run({"delete insts region=10,10,20,20", "undo", "delete insts all"});
+  run({"delete insts region=10,10,20,20", "undo", "delete insts all fixed=yes"});
   CHECK(live_cells() == 0 && live_nets() == nets);
   run({"timing", "qor", "undo"});
   CHECK(live_cells() == cells - 2 && wires() == w3 && !s.routes_stale());
@@ -1262,6 +1262,31 @@ void test_delete() {
   CHECK(live_nets() == 0 && !s.routes() && s.undo_depth() == 2);
   run({"undo", "undo"});
   CHECK(live_nets() == nets && s.routes());
+
+  // Fixed cells stay unless asked for.
+  std::vector<Id> fixed;
+  for (Id i = 0; i < static_cast<Id>(s.snapshot()->num_cells()); ++i)
+    if (!s.snapshot()->cell(i).removed && s.snapshot()->cell(i).fixed) fixed.push_back(i);
+  CHECK(!fixed.empty());
+  const std::size_t live = live_cells();
+  const std::string f0(s.snapshot()->cell_name(fixed[0]));
+  run({"delete insts " + f0});
+  CHECK(live_cells() == live && s.undo_depth() == 0);
+  run({"delete insts u20 " + f0});
+  CHECK(live_cells() == live - 1 && s.undo_what() == "delete insts" && s.snapshot()->find_cell(f0) != kInvalidId);
+  run({"undo", "delete insts all"});
+  CHECK(live_cells() == fixed.size());
+  run({"undo", "delete insts " + f0 + " fixed=yes"});
+  CHECK(live_cells() == live - 1 && s.snapshot()->find_cell(f0) == kInvalidId);
+  run({"undo", "delete insts fixed=1 all"});
+  CHECK(live_cells() == 0);
+  run({"undo"});
+  CHECK(live_cells() == live && s.snapshot()->cell(fixed[0]).fixed && s.undo_what().empty());
+
+  // The undo button is an option that can change at any time.
+  CHECK(!s.config().of<GuiOptions>().undo_button);
+  run({"set gui.user.undo_button true"});
+  CHECK(s.config().of<GuiOptions>().undo_button);
 
   // Moves and deletes undo in turn; a new design forgets them.
   const Id u12 = s.snapshot()->find_cell("u12");

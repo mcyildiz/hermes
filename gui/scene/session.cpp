@@ -528,6 +528,7 @@ const OptionArea<GuiOptions> kGuiOptions("gui", "GUI", 70, [](auto& o) {
   o.user("show_inspector", &G::show_inspector, "Inspector open at start").startup_only();
   o.user("show_console", &G::show_console, "Console open at start").startup_only();
   o.user("show_assistant", &G::show_assistant, "Assistant panel open at start").startup_only();
+  o.user("undo_button", &G::undo_button, "Undo button in the toolbar (Cmd/Ctrl-Z works without it)");
   o.user("heatmap_opacity", &G::heatmap_opacity, "Heatmap opacity at start", OptionRange{0.05, 1}).startup_only();
   o.debug("show_stats", &G::show_stats, "Frame statistics open at start").startup_only();
   o.debug("vsync", &G::vsync, "Wait for the display; false = draw as fast as possible").startup_only();

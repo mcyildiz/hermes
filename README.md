@@ -45,7 +45,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `legalize [macros=0] [cells=0] [padding=1] [wirelength=0] [region=x0,y0,x1,y1]` | Legalize the current placement (macros, then std cells to the nearest legal locations), then shorten the wires (detailed placement; `wirelength=0`: not); with `region` (microns) only cells inside it move |
 | `incremental_place [cells=NAME,...\|selected] [wirelength=0] [region=x0,y0,x1,y1]` | Legal places near where they are for the listed cells and for every std cell that is not legal now (moved, resized, new, under a macro); only cells near them move |
 | `fix_dense_spots [region=x0,y0,x1,y1]` | Take cells out of places that more nets must leave than there are tracks; `place` and `flow` do this after legalization (`spots=0`: not) |
-| `delete routes\|insts\|nets <name>... \| selected \| region=x0,y0,x1,y1 \| all` | Delete the wires of nets, cells, or nets with their wires (see [Deleting](#deleting)); `undo` brings them back |
+| `delete routes\|insts\|nets <name>... \| selected \| region=x0,y0,x1,y1 \| all [fixed=yes]` | Delete the wires of nets, cells, or nets with their wires (see [Deleting](#deleting)); `undo` brings them back |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
@@ -1459,7 +1459,7 @@ left out. Unselected nets have none.
 | | deletes | stays | in a region |
 |---|---|---|---|
 | `routes` | wires and vias of the nets | nets, cells, power and ground | the whole route of every net with a wire that touches it |
-| `insts` | cells, also fixed ones and macros | their nets, without these pins | cells wholly inside |
+| `insts` | cells and macros that are not fixed; with `fixed=yes` also the fixed ones | their nets, without these pins | cells wholly inside |
 | `nets` | nets with their wires | cells | nets with all pins inside |
 
 The tracks of deleted wires are free at once. A net that lost a pin to `delete insts`
@@ -1467,7 +1467,9 @@ keeps its old wires until the next `global_route`, which reroutes only such nets
 fewer than two pins left it loses them. Timing estimates the wires of all these nets
 until then. Deleting a macro makes the next `global_route` a full one.
 
-Delete (or Cmd/Ctrl-Backspace) deletes the selected cells and the wires of the selected nets.
+Delete (or Cmd/Ctrl-Backspace) deletes the selected cells (not the fixed
+ones) and the wires of the selected nets. `set gui.user.undo_button true` adds an Undo
+button to the toolbar; the same option in `hermes.cfg` keeps it there.
 The undo history ends at steps that place cells or optimize. After a full
 `global_route`, `undo` still brings back cells and nets, but not the old wires.
 New kinds of objects: `hermes/flow/delete.hpp`.

@@ -467,7 +467,9 @@ class GlobalRouter {
   /// Takes the routes of these nets out; their tracks are free again. The next
   /// update() routes those that are still in the design. Nets without a route
   /// are left out.
-  RemovedRoutes remove_routes(std::span<const Id> nets);
+  /// Wires that are kept (wire_kept()) stay, unless `with_kept`; a net with
+  /// nothing else is left out then, too.
+  RemovedRoutes remove_routes(const Design& design, std::span<const Id> nets, bool with_kept = true);
   /// Takes out all routes, with the graph: routed() is false afterwards.
   /// Wires that are kept (wire_kept()) go only with `with_kept`.
   RemovedRoutes remove_all_routes(bool with_kept = false);
@@ -481,26 +483,53 @@ class GlobalRouter {
   std::vector<Id> nets_through(const Design& design, const Rect& area) const;
 
   // --- Status of wires ----------------------------------------------------------
-  /// None for a net without wires.
-  std::optional<WireStatus> wire_status(Id net) const;
-  /// A copy for other threads. Null: all wires are Global (no memory needed).
-  std::shared_ptr<const WireStatuses> statuses() const;
-  /// Nets with wires, by WireStatus.
-  std::vector<std::size_t> count_statuses() const;
-  struct StatusChange {
-    std::size_t changed = 0, same = 0;
-    std::size_t no_wires = 0;   ///< Nets without wires: they have no status.
-    std::size_t no_layers = 0;  ///< Not kept: their wires have no layers yet.
-    std::size_t released = 0;   ///< Of `changed`: were kept, and may change now. Without routes these wires are gone.
-    std::size_t outdated = 0;   ///< Of these: pins or layers changed meanwhile, the next update() reroutes them.
+  // Each wire and each via stack of a net has one, by its place in
+  // net_shapes() and RouteShapes. Setting it changes no wire: the other wires
+  // of a net with kept ones change when the net is routed the next time.
+  bool has_wires(Id net) const;
+  /// Whether any wire or via of the net is kept (wire_kept()). Cheap.
+  bool has_kept(Id net) const;
+  /// Whether all are.
+  bool all_kept(Id net) const;
+  /// All wires that are not Global, for other threads. Null: there are none (no memory needed).
+  std::shared_ptr<const StoredWires> statuses() const;
+  /// Wires and vias of nets, by WireStatus.
+  struct StatusCount {
+    std::vector<std::size_t> wires, vias;
+    std::size_t nets = 0;       ///< With wires.
+    std::size_t nets_kept = 0;  ///< Of these, with wires that are kept.
   };
-  /// Wires that are kept from now on stay as they are at this moment.
+  /// Some wires and vias of a net, or all.
+  struct WirePick {
+    Id net = kInvalidId;
+    bool all = true;
+    std::vector<std::uint32_t> wires, vias;
+  };
+  StatusCount count_statuses(const Design& design, std::span<const Id> nets) const;
+  StatusCount count_statuses(const Design& design, std::span<const WirePick> wires) const;
+  /// The wires that touch `area`, and the vias inside.
+  std::vector<WirePick> wires_in(const Design& design, const Rect& area) const;
+  struct StatusChange {
+    std::size_t nets = 0;       ///< With a change.
+    std::size_t wires = 0, vias = 0;
+    std::size_t same = 0;       ///< Nets where all had it already.
+    std::size_t no_wires = 0;   ///< Nets without wires, or without those asked for.
+    std::size_t no_layers = 0;  ///< Nets left as they were: their wires have no layers yet.
+    std::size_t released = 0;   ///< Nets where wires were kept and may change now. Without routes these wires are gone.
+    std::size_t outdated = 0;   ///< Of these: the next update() reroutes them.
+  };
+  StatusChange set_wire_status(const Design& design, std::span<const WirePick> wires, WireStatus to);
   StatusChange set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to);
   struct KeptNets {
-    std::size_t nets = 0;
-    std::size_t moved = 0;      ///< Of these, nets whose pins moved or changed since: maybe unconnected.
+    std::size_t nets = 0;       ///< With wires that are kept.
+    std::size_t open = 0;       ///< Of these, not connected: a pin that no wire reaches, or wires in pieces.
+    std::size_t open_pins = 0;
   };
+  /// From where the wires and the pins are, for the nets whose pins moved or
+  /// whose other wires are missing.
   KeptNets kept_nets(const Design& design) const;
+  /// The same for any net: pins that no wire or via reaches.
+  std::size_t open_pins(const Design& design, Id net) const;
 
   // --- Trials -----------------------------------------------------------------
   /// Records the routes of nets changed from here on, so a trial move
@@ -549,6 +578,8 @@ class GlobalRouter {
 
  private:
   GlobalRouterOptions opts_;
+  StatusChange change_status(const Design& design, std::span<const Id> of_nets, std::span<const WirePick> of_wires, WireStatus to);
+
   std::unique_ptr<State> st_;
 };
 

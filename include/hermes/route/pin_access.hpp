@@ -40,6 +40,11 @@ PinReach pin_reach(const TrackMap& t, Point at, int layer);
 /// `at`: the pin's location, `boxes`: its shapes, relative to it.
 PinSpot pin_spot(const TrackMap& t, Point at, std::span<const PinShapes::Box> boxes);
 
+/// Where the middle line of a wire, or a via, on the layer of a pin's shape is
+/// connected to it: half a wire width or more inside; the middle of a shape
+/// that is narrower. `box` relative to the pin's location `at`.
+Rect pin_contact(const TrackMap& t, Point at, const PinShapes::Box& box);
+
 /// The layer pin_spot() joins a pin on, for each entry of `shapes`, wherever
 /// the pin is. (A pin that no track meets there may use a lower one.) Empty if that is the lowest layer for all.
 std::vector<std::uint8_t> pin_layers(const TrackMap& t, const PinShapes* shapes);

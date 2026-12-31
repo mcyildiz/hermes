@@ -25,6 +25,12 @@ Place place(const TrackAxis& a, Dbu half_wire, Dbu at, Dbu lo, Dbu hi) {
 }
 }  // namespace
 
+Rect pin_contact(const TrackMap& t, Point at, const PinShapes::Box& b) {
+  const Dbu half = (t.width[static_cast<std::size_t>(b.layer)] + 1) / 2;
+  const Dbu mx = std::min<Dbu>(half, (b.xhi - b.xlo) / 2), my = std::min<Dbu>(half, (b.yhi - b.ylo) / 2);
+  return {at.x + b.xlo + mx, at.y + b.ylo + my, at.x + b.xhi - mx, at.y + b.yhi - my};
+}
+
 PinReach pin_reach(const TrackMap& t, Point at, int layer) {
   if (t.crossed(at, layer)) return PinReach::Track;
   const TrackMap::Rule& r = t.rule[static_cast<std::size_t>(layer)];

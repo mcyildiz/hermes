@@ -1794,12 +1794,14 @@ void test_shapes_match_routes() {
       const auto sv = sh->vias(net);
       CHECK(sw.size() == w.size() && sv.size() == v.size());
       const Point o{g.region().xlo, g.region().ylo};
-      for (std::size_t k = 0; k < std::min(w.size(), sw.size()); ++k) {
-        const auto& q = sw[k];
+      std::size_t k = 0;
+      for (const RouteShapes::Wire q : sw) {
+        if (k == w.size()) break;
         differ += o + Point{q.x, q.y} != w[k].a || o + Point{q.x1(), q.y1()} != w[k].b || q.layer != w[k].layer || q.length <= 0;
         wrong_dir += ((sh->stack().layers[q.layer].dir == LayerDir::Vertical) != (q.vertical != 0)) || (q.layer > 0 && !sh->stack().layers[q.layer].routable);
         wl[q.layer] += static_cast<double>(q.length);
         ++count[q.layer];
+        ++k;
       }
       for (const auto& q : sv) vias += static_cast<std::uint64_t>(q.hi - q.lo);
     }
@@ -2627,8 +2629,124 @@ std::vector<std::array<Dbu, 5>> real_wires(const Design& d, const GlobalRouter& 
   return out;
 }
 
+/// The wires and vias of a net with this status, as real_wires() gives them.
+std::vector<std::array<Dbu, 5>> wires_with(const GlobalRouter& r, Id n, WireStatus want) {
+  std::vector<std::array<Dbu, 5>> out;
+  const auto t = r.statuses();
+  const std::size_t i = t ? t->find(n) : StoredWires::kNone;
+  if (i == StoredWires::kNone) return out;
+  const Point o = t->from();
+  t->each(
+      i,
+      [&](const WireShape& w, WireStatus s) {
+        if (s == want) out.push_back({o.x + w.x, o.y + w.y, o.x + w.x1(), o.y + w.y1(), w.layer});
+      },
+      [&](const ViaStack& v, WireStatus s) {
+        if (s == want) out.push_back({o.x + v.x, o.y + v.y, v.lo, v.hi, -1});
+      });
+  return out;
+}
+
+/// Cells with pins that have shapes on several layers, and wire widths.
+Design lef_like_design() {
+  Design d = make(3000, 1200);
+  auto shapes = std::make_shared<PinShapes>();
+  for (int l : {0, 0, 0, 1, 1, 3}) {
+    const PinShapes::Box b{-400, -400, 400, 400, l};
+    shapes->add({&b, 1});
+  }
+  std::vector<RoutingLayer> ls(d.routing_layers().begin(), d.routing_layers().end());
+  for (RoutingLayer& l : ls) l.width = l.pitch / 2;
+  d.set_routing_layers(ls);
+  d.set_pin_shapes(shapes);
+  for (Id p = 0; p < static_cast<Id>(d.num_pins()); ++p) d.set_pin_shape(p, p % 6);
+  d.flush();
+  return d;
+}
+
+/// In how many pieces a net is, from nothing but where its wires, vias and pins
+/// are. Every shape with every other one.
+int pieces(const Design& d, const GlobalRouter& r, Id n) {
+  std::vector<WireSegment> w;
+  std::vector<ViaShape> v;
+  r.net_shapes(d, n, w, &v);
+  const auto pins = d.net_pins(n);
+  std::vector<std::size_t> up(w.size() + v.size() + pins.size());
+  std::iota(up.begin(), up.end(), std::size_t{0});
+  const auto find = [&](std::size_t a) {
+    while (up[a] != a) a = up[a];
+    return a;
+  };
+  const auto on = [](const WireSegment& q, Rect b, int l) { return q.layer == l && q.a.x <= b.xhi && q.b.x >= b.xlo && q.a.y <= b.yhi && q.b.y >= b.ylo; };
+  const auto at = [](Point p) { return Rect{p.x, p.y, p.x, p.y}; };
+  const TrackMap tracks(d, r.graph()->stack(), r.graph()->h_layers(), r.graph()->v_layers());
+  for (std::size_t a = 0; a < w.size(); ++a)
+    for (std::size_t b = 0; b < a; ++b)
+      if (on(w[a], {w[b].a.x, w[b].a.y, w[b].b.x, w[b].b.y}, w[b].layer)) up[find(a)] = find(b);
+  for (std::size_t a = 0; a < v.size(); ++a) {
+    for (std::size_t b = 0; b < w.size(); ++b)
+      if (w[b].layer >= v[a].from && w[b].layer <= v[a].to && on(w[b], at(v[a].at), w[b].layer)) up[find(w.size() + a)] = find(b);
+    for (std::size_t b = 0; b < a; ++b)
+      if (v[a].at == v[b].at && v[a].from <= v[b].to && v[b].from <= v[a].to) up[find(w.size() + a)] = find(w.size() + b);
+  }
+  for (std::size_t k = 0; k < pins.size(); ++k) {
+    const std::size_t me = w.size() + v.size() + k;
+    const Point p = pin_location(d, pins[k]);
+    const auto touch = [&](Rect box, int l) {
+      for (std::size_t b = 0; b < w.size(); ++b)
+        if (on(w[b], box, l)) up[find(me)] = find(b);
+      for (std::size_t b = 0; b < v.size(); ++b)
+        if (v[b].from <= l && l <= v[b].to && v[b].at.x >= box.xlo && v[b].at.x <= box.xhi && v[b].at.y >= box.ylo && v[b].at.y <= box.yhi) up[find(me)] = find(w.size() + b);
+    };
+    const std::int32_t q = d.pin_shapes() && r.graph()->stack().source == "lef" ? d.pin(pins[k]).shape : -1;
+    if (q < 0) touch(at(p), 0);
+    else
+      for (const PinShapes::Box& b : d.pin_shapes()->of(q)) touch(pin_contact(tracks, p, b), b.layer);
+  }
+  int count = 0;
+  for (std::size_t a = 0; a < up.size(); ++a) count += find(a) == a;
+  return count;
+}
+/// All of them.
+std::vector<std::vector<std::array<Dbu, 5>>> shape_list(const Design& d, const GlobalRouter& r) {
+  std::vector<std::vector<std::array<Dbu, 5>>> v;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) v.push_back(real_wires(d, r, n));
+  return v;
+}
+Dbu length_of(const WireSegment& w) { return w.b.x - w.a.x + w.b.y - w.a.y; }
+
+std::size_t open_nets(const Design& d, const GlobalRouter& r, const char* after) {
+  std::size_t bad = 0;
+  Id one = kInvalidId;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
+    if (!d.net(n).removed && d.net_pins(n).size() > 1 && pieces(d, r, n) != 1) ++bad, one = n;
+  if (bad) std::fprintf(stderr, "  %zu nets not connected after %s, such as %d (fixed wires: %d, all: %d)\n", bad, after, static_cast<int>(one), r.has_kept(one), r.all_kept(one));
+  return bad;
+}
+
+/// The bits per net against all wires.
+bool bits_right(const Design& d, const GlobalRouter& r) {
+  const auto t = r.statuses();
+  std::size_t bad = 0;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    const std::size_t fixed = wires_with(r, n, WireStatus::Fixed).size();
+    bad += r.has_kept(n) != (fixed > 0);
+    if (r.all_kept(n)) bad += fixed != real_wires(d, r, n).size();
+  }
+  std::size_t shapes = 0;
+  if (t)
+    for (const auto& q : t->nets()) {
+      const auto c = t->count(q.net);
+      shapes += c[1] + c[2];
+      bad += c[1] + c[2] == 0;  // a net without any of these has nothing to store
+    }
+  if (bad) std::fprintf(stderr, "  bits of %zu nets do not fit their wires\n", bad);
+  return bad == 0 && (t == nullptr) == (shapes == 0);
+}
+
 // Fixed wires stay to the last segment through every way to change routes, and
-// count in the usage; the other nets go around them.
+// count in the usage; the other nets go around them, and pins that move away
+// are joined to them.
 void test_fixed_wires() {
   for (const bool local_tracks : {false, true}) {
     Design d = make(6000, 1200);
@@ -2637,32 +2755,32 @@ void test_fixed_wires() {
     o.local_net_tracks = local_tracks;
     o.max_iterations = 20;
     GlobalRouter r(o);
-    CHECK(!r.wire_status(0) && !r.statuses());
+    CHECK(!r.has_wires(0) && !r.statuses());
     r.attach(d);
     r.route(d);
-    CHECK(!r.statuses());  // costs nothing before there is another status
+    CHECK(!r.statuses() && open_nets(d, r, "the first route") == 0);  // costs nothing before there is another status
     std::vector<Id> some;
     for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 7)
-      if (r.wire_status(n)) some.push_back(n);
-    CHECK(some.size() > 500 && *r.wire_status(some[0]) == WireStatus::Global);
+      if (r.has_wires(n)) some.push_back(n);
+    CHECK(some.size() > 500 && !r.has_kept(some[0]));
     const auto c = r.set_wire_status(d, some, WireStatus::Fixed);
-    CHECK(c.changed == some.size() && c.released == 0 && r.set_wire_status(d, some, WireStatus::Fixed).same == some.size());
+    CHECK(c.nets == some.size() && c.released == 0 && r.set_wire_status(d, some, WireStatus::Fixed).same == some.size());
     std::map<Id, std::vector<std::array<Dbu, 5>>> was;
     std::size_t with_edges = 0;
     for (Id n : some) was[n] = real_wires(d, r, n), with_edges += !r.net_edges(n).empty();
     CHECK(with_edges > 300);
     const auto same = [&](const char* after) {
       std::size_t bad = 0;
-      for (const auto& [n, w] : was) bad += real_wires(d, r, n) != w || r.wire_status(n) != WireStatus::Fixed;
+      for (const auto& [n, w] : was) bad += wires_with(r, n, WireStatus::Fixed) != w || !r.has_kept(n);
       if (bad) std::fprintf(stderr, "  %zu fixed nets changed after %s\n", bad, after);
-      return bad == 0;
+      return bad == 0 && bits_right(d, r);
     };
     CHECK(same("fixing") && usage_consistent(d, r));
     const auto edges = routes(d, r);
 
     // A full route, on the same grid: the same tracks.
     r.route(d);
-    CHECK(same("a full route") && usage_consistent(d, r) && all_connected(d, r));
+    CHECK(same("a full route") && usage_consistent(d, r) && all_connected(d, r) && open_nets(d, r, "a full route") == 0);
     std::size_t other = 0;
     const auto now = routes(d, r);
     for (Id n : some) other += now[static_cast<std::size_t>(n)] != edges[static_cast<std::size_t>(n)];
@@ -2677,22 +2795,25 @@ void test_fixed_wires() {
     CHECK(r.reroute(d, {.nets = some}).nets_kept == some.size() && same("reroute"));
     CHECK(r.reroute_region(d, {0, 0, d.die().xhi / 2, d.die().yhi / 2}).nets_kept > 50 && same("a region") && usage_consistent(d, r));
 
-    // Cells move, some away and back: the wires stay.
+    // Cells move: the wires stay, and new ones lead to the pins.
     std::vector<Point> home;
     for (Id i = 0; i < 300; ++i) home.push_back(d.cell(i).loc);
     for (Id i = 0; i < 300; ++i) d.move_cell(i, home[static_cast<std::size_t>((i + 150) % 300)]);
     d.flush();
-    r.update(d);
     const auto k = r.kept_nets(d);
-    CHECK(k.nets == some.size() && k.moved > 20 && k.moved < 400 && same("moves") && usage_consistent(d, r));
-    std::size_t outdated = 0;
-    for (Id n : some) outdated += !r.route_is_current(d, n);
-    CHECK(outdated == k.moved);
-    r.route(d);
-    CHECK(same("a full route after moves") && usage_consistent(d, r));
+    CHECK(k.nets == some.size() && k.open > 20 && k.open < 400 && k.open_pins >= k.open);
+    r.update(d);
+    CHECK(r.kept_nets(d).open == 0 && same("moves") && usage_consistent(d, r) && open_nets(d, r, "moves") == 0);
     CHECK(r.routes_current(d));
-    for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n)
-      if (!was.count(n)) CHECK(connected(d, r, n));
+    r.route(d);
+    CHECK(same("a full route after moves") && usage_consistent(d, r) && open_nets(d, r, "a full route after moves") == 0);
+    CHECK(r.routes_current(d) && r.kept_nets(d).open == 0);
+    CHECK(r.update(d).nets_rerouted == 0);
+    for (RouteStage st : {RouteStage::Pattern, RouteStage::RipupReroute, RouteStage::LayerAssign}) {
+      r.run_stage(d, st);
+      CHECK(same(route_stage_name(st)) && usage_consistent(d, r));
+    }
+    CHECK(open_nets(d, r, "stages after moves") == 0);
 
     // Without a graph, and on another one.
     r.clear_routes();
@@ -2703,25 +2824,25 @@ void test_fixed_wires() {
     coarse.gcell_rows = 9.0;
     r.set_options(coarse);
     r.route(d);
-    CHECK(same("another grid") && usage_consistent(d, r));
+    CHECK(same("another grid") && usage_consistent(d, r) && open_nets(d, r, "another grid") == 0);
     r.set_options(o);
     r.route(d);
     const GlobalRouter copy = r;
-    CHECK(real_wires(d, copy, some[0]) == was[some[0]]);
+    CHECK(wires_with(copy, some[0], WireStatus::Fixed) == was[some[0]]);
 
     // Taken out with the others left, and back.
     auto all = r.remove_all_routes();
     CHECK(!r.routed() && same("removing the others"));
-    CHECK(r.restore_routes(std::move(all)) > 0 && r.routed() && same("undo") && usage_consistent(d, r));
-    auto gone = r.remove_routes(some);
-    CHECK(gone.nets() == some.size() && !r.wire_status(some[0]) && r.kept_nets(d).nets == 0 && usage_consistent(d, r));
+    CHECK(r.restore_routes(std::move(all)) > 0 && r.routed() && same("undo") && usage_consistent(d, r) && open_nets(d, r, "undo") == 0);
+    auto gone = r.remove_routes(d, some);
+    CHECK(gone.nets() == some.size() && !r.has_wires(some[0]) && r.kept_nets(d).nets == 0 && usage_consistent(d, r) && bits_right(d, r));
     CHECK(r.restore_routes(std::move(gone)) == some.size() && same("putting them back") && usage_consistent(d, r));
 
     // Free again: like any other net.
     const auto free = r.set_wire_status(d, some, WireStatus::Global);
-    CHECK(free.released == some.size() && free.outdated >= k.moved && !r.statuses());
+    CHECK(free.released == some.size() && free.outdated >= k.open && !r.statuses() && bits_right(d, r));
     r.update(d);
-    CHECK(all_connected(d, r) && usage_consistent(d, r));
+    CHECK(all_connected(d, r) && usage_consistent(d, r) && open_nets(d, r, "freeing them") == 0);
     for (Id n : some) CHECK(r.route_is_current(d, n));
   }
 
@@ -2739,10 +2860,246 @@ void test_fixed_wires() {
   d.move_cell(c, {d.die().xhi - d.cell(c).loc.x - 2000, d.cell(c).loc.y});
   d.flush();
   r.update(d);
-  const auto n = r.count_statuses();
-  CHECK(r.wire_status(net) == WireStatus::Global && n[0] > 0 && n[0] < 400 && n[1] > 1000 && n[2] == 0);
+  const auto n = r.count_statuses(d, all);
+  CHECK(wires_with(r, net, WireStatus::Detailed).empty() && n.wires[0] > 0 && n.wires[1] > 10 * n.wires[0] && n.wires[2] == 0 && n.nets_kept == 0 && bits_right(d, r));
   r.route(d);
   CHECK(!r.statuses());
+}
+
+// Single fixed wires of a net: the router keeps those and makes the rest.
+void test_partly_fixed_nets() {
+  for (const bool lef : {false, true}) {
+    Design d = lef ? lef_like_design() : make(6000, 1200);
+    d.set_tracking(true);
+    GlobalRouterOptions o = opts();
+    o.max_iterations = 20;
+    GlobalRouter r(o);
+    r.attach(d);
+    r.route(d);
+    CHECK(open_nets(d, r, "the first route") == 0);
+    // Every third wire and fifth via of every other net.
+    std::vector<GlobalRouter::WirePick> picks;
+    std::map<Id, std::vector<std::array<Dbu, 5>>> was;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 2) {
+      std::vector<WireSegment> w;
+      std::vector<ViaShape> v;
+      r.net_shapes(d, n, w, &v);
+      GlobalRouter::WirePick p{n, false, {}, {}};
+      for (std::uint32_t i = static_cast<std::uint32_t>(n) % 3; i < w.size(); i += 3) p.wires.push_back(i);
+      for (std::uint32_t i = static_cast<std::uint32_t>(n) % 5; i < v.size(); i += 5) p.vias.push_back(i);
+      if (p.wires.empty() && p.vias.empty()) continue;
+      const auto all = real_wires(d, r, n);
+      for (std::uint32_t i : p.wires) was[n].push_back(all[i]);
+      for (std::uint32_t i : p.vias) was[n].push_back(all[w.size() + i]);
+      picks.push_back(std::move(p));
+    }
+    const auto before = shape_list(d, r);
+    const auto c = r.set_wire_status(d, picks, WireStatus::Fixed);
+    CHECK(c.nets == picks.size() && c.nets > (lef ? 20u : 1000u) && c.released == 0 && c.outdated == 0);
+    CHECK(shape_list(d, r) == before);  // nothing but the status changed
+    const auto good = [&](const char* after, bool joined = true) {
+      std::size_t bad = 0;
+      for (const auto& [n, w] : was) bad += wires_with(r, n, WireStatus::Fixed) != w;
+      if (bad) std::fprintf(stderr, "  the fixed wires of %zu nets changed after %s\n", bad, after);
+      const bool use = !r.routed() || usage_consistent(d, r);
+      if (!use) std::fprintf(stderr, "  usage wrong after %s\n", after);
+      return bad == 0 && use && bits_right(d, r) && (!joined || open_nets(d, r, after) == 0);
+    };
+    CHECK(good("fixing") && r.kept_nets(d).open == 0);
+    std::vector<Id> nets;
+    for (const auto& [n, w] : was) nets.push_back(n);
+    const double length = r.stats().wirelength;
+    CHECK(r.reroute(d, {.nets = nets}).nets_rerouted > 0 && good("reroute"));
+    r.route(d);
+    CHECK(good("a full route") && r.kept_nets(d).open == 0 && r.stats().wirelength < 1.3 * length);
+    for (RouteStage st : {RouteStage::Pattern, RouteStage::RipupReroute, RouteStage::LayerAssign, RouteStage::RipupReroute}) {
+      r.run_stage(d, st);
+      CHECK(good(route_stage_name(st)));
+    }
+    r.reroute_region(d, {0, 0, d.die().xhi / 2, d.die().yhi / 2});
+    CHECK(good("a region"));
+
+    // Moves, also in a trial that is taken back.
+    const Id some = static_cast<Id>(std::min<std::size_t>(200, d.num_cells()));
+    std::vector<Point> home;
+    for (Id i = 0; i < some; ++i) home.push_back(d.cell(i).loc);
+    const auto move = [&](bool away) {
+      for (Id i = 0; i < some; ++i) d.move_cell(i, home[static_cast<std::size_t>(away ? (i + some / 2) % some : i)]);
+      d.flush();
+    };
+    const auto held = shape_list(d, r);
+    r.begin_trial();
+    move(true);
+    r.update(d);
+    CHECK(good("moves in a trial"));
+    r.rollback_trial();
+    move(false);
+    r.update(d);
+    CHECK(good("a trial taken back") && shape_list(d, r) == held);
+    move(true);
+    r.update(d);
+    CHECK(good("moves") && r.routes_current(d) && r.kept_nets(d).open == 0);
+
+    // Deleting leaves them; undo brings the others back.
+    const auto full = shape_list(d, r);
+    auto gone = r.remove_routes(d, nets, false);
+    CHECK(gone.nets() > 0 && gone.nets() <= nets.size() && good("deleting the others", false));
+    for (const auto& [n, w] : was) CHECK(real_wires(d, r, n) == w);
+    CHECK(r.kept_nets(d).open > 0);
+    CHECK(r.restore_routes(std::move(gone)) > 0 && good("undo") && shape_list(d, r) == full);
+    gone = r.remove_routes(d, nets, true);
+    CHECK(gone.nets() == nets.size() && !r.has_wires(nets[0]) && !r.has_kept(nets[0]) && bits_right(d, r) && usage_consistent(d, r));
+    CHECK(r.restore_routes(std::move(gone)) == nets.size() && good("undo of all") && shape_list(d, r) == full);
+    gone = r.remove_routes(d, nets, false);
+    r.update(d);
+    CHECK(good("a new route of the rest"));
+    r.clear_routes();
+    CHECK(good("clear_routes", false));
+    r.route(d);
+    CHECK(good("a route from nothing but these"));
+
+    // One of them free, then all.
+    auto one = picks[1];
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    r.net_shapes(d, one.net, w, &v);
+    r.set_wire_status(d, std::span(&one.net, 1), WireStatus::Global);
+    CHECK(!r.has_kept(one.net) && bits_right(d, r));
+    was.erase(one.net);
+    CHECK(good("freeing one", false));
+    r.update(d);
+    CHECK(good("routing it"));
+    r.set_wire_status(d, nets, WireStatus::Global);
+    CHECK(!r.statuses() && bits_right(d, r));
+    r.update(d);
+    CHECK(usage_consistent(d, r) && all_connected(d, r) && open_nets(d, r, "freeing all") == 0);
+  }
+}
+
+// How a pin and wires count as connected: from where they are.
+void test_connected_by_place() {
+  Design d = lef_like_design();
+  GlobalRouter r(opts());
+  d.set_tracking(true);
+  r.attach(d);
+  r.route(d);
+  // A net with two pins on different cells and a wire that leaves room on a pin.
+  Id net = kInvalidId, cell = kInvalidId;
+  Dbu step = 0;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()) && net == kInvalidId; ++n) {
+    if (d.net_pins(n).size() != 2 || r.net_edges(n).empty()) continue;
+    r.set_wire_status(d, std::span(&n, 1), WireStatus::Fixed);
+    for (Id p : d.net_pins(n)) {
+      const Id c = d.pin(p).cell;
+      if (c == kInvalidId || d.pin(p).shape < 0) continue;
+      const Point at = d.cell(c).loc;
+      for (Dbu dx : {10, -10, 20, -20}) {
+        d.move_cell(c, {at.x + dx, at.y});
+        if (pieces(d, r, n) == 1) net = n, cell = c, step = dx;
+        d.move_cell(c, at);
+        if (net != kInvalidId) break;
+      }
+      if (net != kInvalidId) break;
+    }
+    d.flush();
+    if (net == kInvalidId) r.set_wire_status(d, std::span(&n, 1), WireStatus::Global);
+  }
+  CHECK(net != kInvalidId);
+  if (net == kInvalidId) return;
+  r.update(d);
+  const auto was = real_wires(d, r, net);
+  const Point at = d.cell(cell).loc;
+  // A pin that moved but is still on its wire: nothing to do.
+  d.move_cell(cell, {at.x + step, at.y});
+  d.flush();
+  CHECK(r.kept_nets(d).open == 0 && r.open_pins(d, net) == 0);
+  r.update(d);
+  CHECK(real_wires(d, r, net) == was && r.all_kept(net) && r.routes_current(d));
+  // One that moved off it: new wires, the old ones stay.
+  d.move_cell(cell, {at.x > d.die().width() / 2 ? at.x - 6000 : at.x + 6000, at.y});
+  d.flush();
+  CHECK(r.kept_nets(d).open == 1 && r.open_pins(d, net) == 1);
+  r.update(d);
+  CHECK(r.kept_nets(d).open == 0 && pieces(d, r, net) == 1 && wires_with(r, net, WireStatus::Fixed) == was && real_wires(d, r, net).size() > was.size() && !r.all_kept(net));
+  CHECK(usage_consistent(d, r) && bits_right(d, r));
+  // A fixed net in two pieces: the wire between them is gone.
+  std::size_t longest = 0, tried = 0, all_on_wires = 0;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) {
+    if (r.has_kept(n) || r.net_edges(n).size() < 2) continue;
+    std::vector<WireSegment> w;
+    std::vector<ViaShape> v;
+    r.net_shapes(d, n, w, &v);
+    longest = 0;
+    for (std::size_t i = 0; i < w.size(); ++i)
+      if (length_of(w[i]) > length_of(w[longest])) longest = i;
+    GlobalRouter::WirePick p{n, false, {}, {}};
+    for (std::uint32_t i = 0; i < w.size(); ++i)
+      if (i != longest) p.wires.push_back(i);
+    for (std::uint32_t i = 0; i < v.size(); ++i) p.vias.push_back(i);
+    r.set_wire_status(d, std::span(&p, 1), WireStatus::Fixed);
+    const auto fixed = wires_with(r, n, WireStatus::Fixed);
+    const auto gone = r.remove_routes(d, std::span(&n, 1), false);
+    CHECK(gone.nets() == 1 && real_wires(d, r, n) == fixed);
+    if (pieces(d, r, n) < 2) continue;
+    ++tried;
+    // A pin may have been on nothing but the wire that is gone.
+    const auto k = r.kept_nets(d);
+    CHECK(k.open == 1 && k.open_pins == r.open_pins(d, n) && k.open_pins < static_cast<std::size_t>(pieces(d, r, n)));
+    all_on_wires += k.open_pins == 0;
+    r.update(d);
+    CHECK(pieces(d, r, n) == 1 && r.kept_nets(d).open == 0 && wires_with(r, n, WireStatus::Fixed) == fixed);
+  }
+  CHECK(tried > 10 && all_on_wires > 0 && usage_consistent(d, r) && bits_right(d, r));
+}
+
+// Wires longer than one record holds are one wire everywhere.
+void test_long_wires() {
+  const std::int32_t m = PackedWire::kMaxLength;
+  LayerDirections vertical;
+  vertical[1] = true;
+  const std::vector<WireShape> in{{5, 7, 100, 0, false}, {-3, 0, m, 1, true}, {0, 0, m - 1, 0, false}, {1, 2, 5 * m + 17, 1, true}, {0, 9, 3 * m, 0, true}, {4, 4, 0, kMaxRoutingLayers - 1, false}};
+  StoredWires t({0, 0}, vertical);
+  t.begin_net(3, 0);
+  for (std::size_t i = 0; i < in.size(); ++i) t.add(in[i], i % 2 ? WireStatus::Fixed : WireStatus::Detailed);
+  t.begin_net(8, 0);
+  t.add(in[0], WireStatus::Fixed);
+  std::size_t k = 0;
+  bool good = true;
+  t.each(
+      0,
+      [&](const WireShape& w, WireStatus s) {
+        const WireShape& q = in[k];
+        good = good && w.x == q.x && w.y == q.y && w.length == q.length && w.layer == q.layer && w.vertical == q.vertical && s == t.of_wire(3, k) && (s == WireStatus::Fixed) == (k % 2 == 1);
+        ++k;
+      },
+      [](const ViaStack&, WireStatus) {});
+  CHECK(good && k == in.size() && t.of_wire(3, k) == WireStatus::Global && t.count(3)[2] == 3 && t.count(8)[2] == 1);
+  // The same in the copy for the GUI.
+  Design d("long");
+  const Dbu far = 4 * static_cast<Dbu>(m);
+  d.set_die({0, 0, far + 40000, 40000});
+  d.set_row_height(1000);
+  const Id a = d.add_cell("a", 400, 1000), b = d.add_cell("b", 400, 1000), n = d.add_net("n");
+  d.move_cell(a, {1000, 20000});
+  d.move_cell(b, {far + 20000, 20000});
+  d.connect(a, n, "z", {}, PinDir::Output);
+  d.connect(b, n, "a");
+  d.flush();
+  GlobalRouterOptions o = opts();
+  o.grid_x = 200;
+  o.grid_y = 4;
+  GlobalRouter r(o);
+  r.route(d);
+  std::vector<WireSegment> w;
+  std::vector<ViaShape> v;
+  r.net_shapes(d, n, w, &v);
+  Dbu longest = 0;
+  for (const auto& q : w) longest = std::max(longest, length_of(q));
+  const auto s = r.shapes(d);
+  CHECK(longest > m && s->num_wires() == w.size() && s->wires(n).size() == w.size());
+  r.set_wire_status(d, std::span(&n, 1), WireStatus::Fixed);
+  const auto c = r.count_statuses(d, std::span(&n, 1));
+  CHECK(c.wires[2] == w.size() && c.vias[2] == v.size() && pieces(d, r, n) == 1);
 }
 
 // Every wire has a width: the layer's default, or that of the net's rule.
@@ -3169,6 +3526,9 @@ int main(int argc, char** argv) {
       {"cancel_leaves_consistent_state", test_cancel_leaves_consistent_state},
       {"route_usage_matches_stats", test_route_usage_matches_stats},
       {"fixed_wires", test_fixed_wires},
+      {"partly_fixed_nets", test_partly_fixed_nets},
+      {"connected_by_place", test_connected_by_place},
+      {"long_wires", test_long_wires},
       {"wire_widths", test_wire_widths},
       {"shapes_match_routes", test_shapes_match_routes},
       {"nets_inside_one_gcell", test_nets_inside_one_gcell},

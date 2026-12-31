@@ -462,7 +462,7 @@ wire_status global clk
 wire_status
 ```
 
-Every wire and via has its own status: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button to fix or free it.
+Every wire and via has its own status: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button (**Fix this wire**) to fix or free it.
 
 Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. The router makes the rest of the net and joins it to them. If cells move, fixed wires stay where they are, and `global_route` joins the pins to them with new wires. `optimize` puts no buffers in nets with fixed wires and does not change their layers.
 
@@ -707,6 +707,6 @@ Needs CMake 3.20 or newer and a C++20 compiler; on macOS also `brew install glfw
 - A Verilog reader. Netlists come from DEF, Bookshelf or `.hdb`.
 - Routes are not saved in `.hdb`. Run `global_route` after loading.
 - Wide (NDR) wires do not take extra tracks in the global router.
-- Wire status is per net, and is not read from DEF or written to it.
+- Signal wires and their status are not read from DEF or written to it.
 
-Being built now, and not in this version: a status for each wire instead of one per net.
+Being built now, and not in this version: reading and writing signal wires in DEF and `.hdb`.

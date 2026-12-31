@@ -318,6 +318,13 @@ std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
                      r.legal ? "legal" : "NOT legal: " + r.violation, r.seconds);
 }
 
+/// "routes|insts|nets <name>... | region=... | all"
+std::string delete_args() {
+  std::string t;
+  for (const DeleteType& d : delete_types()) t += (t.empty() ? "" : "|") + std::string(d.name);
+  return t + " <name>... | region=x0,y0,x1,y1 | all";
+}
+
 /// Starts place / global_place in a region.
 bool start_region_place(CommandContext& c, const PlacerOptions& p, const Config& cfg, const Rect& region, bool route,
                         std::string* why) {
@@ -1021,7 +1028,44 @@ CommandRegistry::CommandRegistry() {
            return fail(why);
          return ok();
        }});
-  add({"undo", "", "Undo the last edit made in the GUI", true, [](CommandContext& c, const std::vector<std::string>&) {
+  add({"delete", delete_args(),
+       "Delete objects. routes: the wires and vias of nets; cells, power and ground stay, the tracks are free again, timing "
+       "estimates these wires, and the next global_route makes new ones. insts: cells; their nets stay, without these pins. nets: "
+       "nets with their wires; the cells stay. By name, all of them, or by region (microns): the whole route of every net with a "
+       "wire that touches it, the cells wholly inside, the nets with all pins inside. Bring them back with 'undo'",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         const std::string usage = "usage: delete " + delete_args();
+         const DeleteType* type = nullptr;
+         if (a.size() > 1)
+           for (const DeleteType& t : delete_types())
+             if (a[1] == t.name || a[1] == t.one) type = &t;
+         if (!type) return fail(a.size() > 1 ? "cannot delete '" + a[1] + "'; " + usage : usage);
+         if (a.size() < 3) return fail("say which " + std::string(type->name) + " to delete; " + usage);
+         const auto snap = c.session.snapshot();
+         if (!snap) return fail("no design loaded");
+         DeleteTarget t;
+         std::string why;
+         if (a[2] == "all" || a[2].starts_with("region=")) {
+           if (a.size() > 3) return fail("'" + a[2] + "' goes alone; " + usage);
+           if (a[2] == "all") {
+             t.all = true;
+           } else {
+             Rect r;
+             if (!parse_region(a[2].substr(7), dbu_per_um(c.session), r, &why)) return fail(why);
+             t.area = r;
+           }
+         } else {
+           for (std::size_t i = 2; i < a.size(); ++i) {
+             const Id id = type->cells ? snap->find_cell(a[i]) : snap->find_net(a[i]);
+             if (id == kInvalidId) return fail("no " + std::string(type->cells ? "cell" : "net") + " named '" + a[i] + "'; nothing deleted");
+             t.ids.push_back(id);
+           }
+         }
+         if (!c.session.start_delete(type->kind, std::move(t), &why)) return fail(why);
+         return ok("deleting " + std::string(type->name) + " ...");
+       }});
+  add({"undo", "", "Undo the last edit (move, delete). Steps that place cells or optimize end the history", true,
+       [](CommandContext& c, const std::vector<std::string>&) {
          std::string why;
          if (!c.session.undo(&why)) return fail(why);
          return ok();

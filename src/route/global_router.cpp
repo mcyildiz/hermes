@@ -490,6 +490,7 @@ struct GlobalRouter::State {
   std::vector<std::uint8_t> retry_full;  // net failed a local reroute: next time whole
 
   bool layered = false;             // every route has layers
+  std::uint64_t made = 0;           // number of the start_routes() that made the graph, 0: none
   GlobalRouterOptions made_with;    // of the last start_routes()
 
   // Steiner trees by net, made on request (RouteStage::Steiner).
@@ -517,7 +518,7 @@ struct GlobalRouter::State {
   State() { listener.s = this; }
   State(const State& o)
       : g(o.g), tracks(o.tracks), direct(o.direct), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
-        macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), prio(o.prio), crit(o.crit), worst_slack(o.worst_slack), layered(o.layered), made_with(o.made_with), trees(o.trees) {
+        macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), prio(o.prio), crit(o.crit), worst_slack(o.worst_slack), layered(o.layered), made(o.made), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
   ~State() {
@@ -3561,6 +3562,8 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   s.trial_set.clear();
   s.dirty.clear();
   s.dirty_all = s.floorplan_changed = s.macros_changed = false;
+  static std::atomic<std::uint64_t> count{0};
+  s.made = ++count;
   s.routed = true;
   s.layered = false;
   s.made_with = o;
@@ -4850,6 +4853,124 @@ void GlobalRouter::rollback_trial() {
   s.saved.clear();
 }
 bool GlobalRouter::in_trial() const { return st_->trial; }
+
+// ---------------------------------------------------------------------------
+// Taking routes out
+// ---------------------------------------------------------------------------
+
+namespace {
+bool has_route(const GlobalRouter::State& s, std::size_t n) { return !s.edges[n].empty() || s.length[n] > 0; }
+}  // namespace
+
+struct GlobalRouter::RemovedRoutes::Data {
+  std::uint64_t made = 0;         // State::made they belong to
+  std::vector<Saved> saved;
+  std::unique_ptr<State> whole;   // remove_all_routes()
+  std::size_t nets = 0;
+};
+GlobalRouter::RemovedRoutes::RemovedRoutes() = default;
+GlobalRouter::RemovedRoutes::~RemovedRoutes() = default;
+GlobalRouter::RemovedRoutes::RemovedRoutes(RemovedRoutes&&) noexcept = default;
+GlobalRouter::RemovedRoutes& GlobalRouter::RemovedRoutes::operator=(RemovedRoutes&&) noexcept = default;
+std::size_t GlobalRouter::RemovedRoutes::nets() const { return data_ ? data_->nets : 0; }
+
+GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(std::span<const Id> nets) {
+  State& s = *st_;
+  RemovedRoutes out;
+  if (!s.routed) return out;
+  out.data_ = std::make_unique<RemovedRoutes::Data>();
+  out.data_->made = s.made;
+  for (Id n : nets) {
+    const auto i = static_cast<std::size_t>(n);
+    if (n < 0 || i >= s.edges.size() || !has_route(s, i)) continue;
+    s.save(n);
+    const auto st = s.stacks.of(n);
+    Saved v{n, {}, {}, s.key[i], s.box[i], s.vias[i], s.place[i], s.length[i], s.local.empty() ? LocalWires{} : s.local[i], {st.begin(), st.end()}, 0, nullptr};
+    for (std::size_t k = 0; k < s.edges[i].size(); ++k) {
+      s.count(n, s.edges[i][k], -1);
+      if (s.layers[i][k] != kNoLayer) s.count_layer(n, s.layers[i][k], s.edges[i][k], -1);
+    }
+    v.edges = std::exchange(s.edges[i], {});
+    v.layers = std::exchange(s.layers[i], {});
+    s.box[i] = {};
+    s.key[i] = s.place[i] = s.length[i] = 0;
+    s.vias[i] = 0;
+    set_local(s, n, {});
+    set_stacks(s, n, {});
+    s.dirty.mark(n);
+    out.data_->saved.push_back(std::move(v));
+  }
+  out.data_->nets = out.data_->saved.size();
+  return out;
+}
+
+GlobalRouter::RemovedRoutes GlobalRouter::remove_all_routes() {
+  RemovedRoutes out;
+  if (!st_->routed) return out;
+  out.data_ = std::make_unique<RemovedRoutes::Data>();
+  for (std::size_t n = 0; n < st_->edges.size(); ++n) out.data_->nets += has_route(*st_, n);
+  out.data_->whole = std::exchange(st_, std::make_unique<State>());
+  return out;
+}
+
+std::size_t GlobalRouter::restore_routes(RemovedRoutes removed) {
+  if (!removed.data_) return 0;
+  RemovedRoutes::Data& r = *removed.data_;
+  if (r.whole) {
+    if (st_->routed) return 0;
+    st_ = std::move(r.whole);
+    return r.nets;
+  }
+  State& s = *st_;
+  if (!s.routed || s.made != r.made) return 0;
+  std::size_t back = 0;
+  for (Saved& v : r.saved) {
+    // Layers were assigned to all routes since: one without them does not fit in.
+    if (s.layered && std::find(v.layers.begin(), v.layers.end(), kNoLayer) != v.layers.end()) continue;
+    const auto i = static_cast<std::size_t>(v.net);
+    rip(s, v.net);
+    add(s, v.net, v.edges, v.layers.data());
+    s.key[i] = v.key;
+    s.box[i] = v.box;
+    s.vias[i] = v.vias;
+    s.place[i] = v.place;
+    s.length[i] = v.length;
+    set_local(s, v.net, v.local);
+    set_stacks(s, v.net, std::move(v.stacks));
+    s.dirty.mark(v.net);
+    ++back;
+  }
+  return back;
+}
+
+std::vector<Id> GlobalRouter::nets_through(const Design& design, const Rect& area) const {
+  const State& s = *st_;
+  std::vector<Id> out;
+  if (!s.routed) return out;
+  const GBox F = s.gbox(area).intersect(s.full());
+  const std::size_t nn = std::min(s.edges.size(), design.num_nets());
+  // The boxes leave out directly joined pins: those are this close.
+  const int margin = 1 + (s.direct.on() ? 2 + static_cast<int>(s.direct.length() / std::max<Dbu>(1, std::min(s.g.grid().bin_width(), s.g.grid().bin_height()))) : 0);
+  std::vector<std::uint8_t> hit(nn, 0);
+  par::parallel_for(0, nn, 1024, [&](std::size_t lo, std::size_t hi) {
+    for (std::size_t n = lo; n < hi; ++n) {
+      if (!has_route(s, n) || !s.box[n].expanded(margin, s.g.nx(), s.g.ny()).overlaps(F)) continue;
+      const Id rule = design.nets()[n].rule;
+      for (const WireSegment& w : real_route(design, s, static_cast<Id>(n)).wires) {
+        const Dbu h = static_cast<Dbu>(s.g.stack().wire_width(w.layer, rule)) / 2;
+        const bool vertical = w.a.x == w.b.x;
+        const Dbu dx = vertical ? h : 0, dy = vertical ? 0 : h;
+        if (w.a.x - dx <= area.xhi && w.b.x + dx >= area.xlo && w.a.y - dy <= area.yhi && w.b.y + dy >= area.ylo) {
+          hit[n] = 1;
+          break;
+        }
+      }
+    }
+  });
+  for (std::size_t n = 0; n < nn; ++n)
+    if (hit[n]) out.push_back(static_cast<Id>(n));
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Results

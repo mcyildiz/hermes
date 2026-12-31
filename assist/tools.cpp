@@ -646,11 +646,11 @@ void add_builtin_tools(ToolRegistry& R) {
            return ok("moved " + n);
          }});
 
-  R.add({"undo", "Undo", "Undo the last interactive edit (move).", schema({}), Access::Change,
+  R.add({"undo", "Undo", "Undo the last interactive edit (move, delete).", schema({}), Access::Change,
          [](ToolContext& c, const Json&) {
            std::string why;
            if (!c.session.undo(&why)) return fail(why);
-           return ok("undone");
+           return ok(c.session.busy() ? "undoing in the background" : "undone");
          }});
 
   R.add({"save_design", "Save design",

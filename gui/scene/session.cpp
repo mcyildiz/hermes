@@ -92,6 +92,8 @@ Session::~Session() {
   }
   job_ = {};
   log::remove_sink(sink_id_);
+  if (task_out_ && task_out_->undo) undo_.push_back(std::move(task_out_->undo));
+  keep_edits();
   pub_.reset();
   engines_.reset();  // follows the design
   design_.reset();
@@ -136,6 +138,7 @@ bool Session::check_free(std::string* why) {
 }
 
 void Session::install(std::unique_ptr<Loaded> l) {
+  keep_edits();
   // The previous design's snapshots stay valid for whoever holds them.
   pub_.reset();
   engines_.reset();  // follows the design
@@ -160,7 +163,6 @@ void Session::install(std::unique_ptr<Loaded> l) {
   engines_->timing = config_.of<TimingOptions>();
   engines_->attach_timing(*design_);
   engines_->incremental.attach(*design_);
-  undo_.clear();
   ++generation_;
 }
 
@@ -242,13 +244,42 @@ void Session::adopt(Design design, std::string source) {
   install(std::move(l));
 }
 
+void Session::keep_edits() {
+  while (!undo_.empty()) {
+    undo_.back()->keep();
+    undo_.pop_back();
+  }
+}
+
 bool Session::start_task(std::string kind, SessionTask task, bool edits, std::string* why) {
+  return launch(std::move(kind), std::move(task), edits ? Effect::Rebuilds : Effect::ReadOnly, why);
+}
+
+bool Session::start_undoable(std::string kind, SessionTask task, std::string* why) {
+  return launch(std::move(kind), std::move(task), Effect::Undoable, why);
+}
+
+bool Session::start_delete(DeleteKind kind, DeleteTarget target, std::string* why) {
+  return start_undoable(
+      "delete",
+      [kind, target = std::move(target)](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+        ctl.begin_stage("delete", 0.0, 1.0);
+        auto step = std::make_shared<UndoStep>();
+        const DeleteResult r = delete_objects(d, eng, kind, target, step.get(), &ctl);
+        if (r.objects > 0) out.undo = std::move(step);
+        out.summary = delete_text(kind, r);
+      },
+      why);
+}
+
+bool Session::launch(std::string kind, SessionTask task, Effect effect, std::string* why) {
   if (!has_design()) {
     if (why) *why = "no design loaded";
     return false;
   }
   if (!check_free(why)) return false;
-  if (edits) undo_.clear();  // The task moves cells; old undo entries would fight it.
+  const bool edits = effect == Effect::Rebuilds;
+  if (edits) keep_edits();  // The task moves cells; old undo entries would fight it.
   job_kind_ = kind;
   job_edits_ = edits;
   auto out = std::make_shared<TaskOutput>();
@@ -260,11 +291,11 @@ bool Session::start_task(std::string kind, SessionTask task, bool edits, std::st
   FlowEngines* eng = engines_.get();
   job_ = start_job(
       kind,
-      [d, eng, out, edits, task = std::move(task)](RunControl& ctl) {
+      [d, eng, out, edits, effect, task = std::move(task)](RunControl& ctl) {
         // What the GUI draws: the routes the router holds now, whether the
         // task finished or was cancelled halfway.
         auto take_routes = [&] {
-          if (!edits && !out->route && !ctl.cancelled()) return;  // timing, QoR, save
+          if (effect == Effect::ReadOnly && !out->route && !ctl.cancelled()) return;  // timing, QoR, save
           out->routes_changed = true;
           out->routes = eng->router.shapes(*d);
           if (out->routes) out->usage = std::make_shared<RouteUsage3D>(eng->router.route_usage(*d));
@@ -273,6 +304,7 @@ bool Session::start_task(std::string kind, SessionTask task, bool edits, std::st
         try {
           task(*d, *eng, ctl, *out);
         } catch (...) {
+          if (effect == Effect::Undoable && !d->pending().empty()) d->flush();  // what was taken back
           take_routes();
           throw;
         }
@@ -384,6 +416,7 @@ void Session::poll() {
     usage_ = std::move(out->usage);
     routes_version_ = out->routes_version;
   }
+  if (out && out->undo) undo_.push_back(std::move(out->undo));  // also if it was cancelled too late
   if (out && st == JobState::Done) {
     if (out->placement) placement_ = std::make_shared<PlacementResult>(*out->placement);
     if (out->legalize) legalize_ = std::make_shared<LegalizeStepResult>(*out->legalize);
@@ -422,7 +455,10 @@ bool Session::move_cell(Id cell, Point loc, std::string* why) {
     if (why) *why = "cell is fixed";
     return false;
   }
-  undo_.emplace_back(cell, design_->cell(cell).loc);
+  auto step = std::make_shared<UndoStep>();
+  step->begin(*design_, *engines_, "move");
+  step->quick = true;
+  undo_.push_back(std::move(step));
   design_->move_cell(cell, loc);
   design_->set_placed(cell, true);
   design_->flush();  // Publishes a snapshot (one chunk with tracking on).
@@ -450,11 +486,20 @@ bool Session::undo(std::string* why) {
     if (why) *why = "nothing to undo";
     return false;
   }
-  const auto [cell, loc] = undo_.back();
+  const std::shared_ptr<UndoStep> step = std::move(undo_.back());
   undo_.pop_back();
-  design_->move_cell(cell, loc);
-  design_->flush();
-  return true;
+  if (step->quick) {
+    undo_edit(*design_, *engines_, *step);
+    if (routes_) routes_version_ = engines_->routed_version;
+    return true;
+  }
+  return start_undoable(
+      "undo",
+      [step](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+        ctl.begin_stage("undo", 0.0, 1.0);
+        out.summary = undo_text(*step, undo_edit(d, eng, *step));
+      },
+      why);
 }
 
 // --- Options -------------------------------------------------------------------

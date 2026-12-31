@@ -8,9 +8,9 @@
 //  * At most one job uses the Design at a time (load, flow, QoR, save).
 //    While it runs, the UI thread reads only snapshot() (a published
 //    DesignSnapshot) and job_progress(); it never touches the Design.
-//  * Edits from the UI (move_cell, undo) run on the UI thread, and only
-//    when no job is running (can_edit()). They are cheap (one cell, a
-//    tracked flush and a one-chunk publish).
+//  * Moving one cell, and undoing that, runs on the UI thread, and only
+//    when no job is running (can_edit()). It is cheap (a tracked flush and a
+//    one-chunk publish). Deleting and undoing a delete are jobs.
 //  * poll() on the UI thread picks up finished jobs (a loaded design, a flow
 //    report, a QoR report) and queues messages for the console.
 //
@@ -31,6 +31,7 @@
 #include "hermes/db/design.hpp"
 #include "hermes/db/snapshot.hpp"
 #include "hermes/db/synthetic.hpp"
+#include "hermes/flow/delete.hpp"
 #include "hermes/flow/flow.hpp"
 #include "hermes/flow/steps.hpp"
 #include "hermes/io/common.hpp"
@@ -72,6 +73,8 @@ struct TaskOutput {
   std::shared_ptr<const RouteShapes> routes;
   std::shared_ptr<const RouteUsage3D> usage;
   std::uint64_t routes_version = 0;
+  /// How to take back what the task did (start_undoable()).
+  std::shared_ptr<UndoStep> undo;
   /// Logged (channel "cmd") and shown in the console when the task ends.
   std::string summary;
 };
@@ -137,6 +140,12 @@ class Session {
   /// route", ...). `edits`: the task changes the design (undo history is
   /// dropped). False (and *why) without a design or while a job runs.
   bool start_task(std::string kind, SessionTask task, bool edits, std::string* why = nullptr);
+  /// A task that changes the design through one UndoStep, which it leaves in
+  /// TaskOutput::undo. The undo history stays, and so do the routes on screen
+  /// while it runs.
+  bool start_undoable(std::string kind, SessionTask task, std::string* why = nullptr);
+  /// Deletes objects in the background (delete_objects()).
+  bool start_delete(DeleteKind kind, DeleteTarget target, std::string* why = nullptr);
   /// The full flow (place, route, timing, QoR) on the session's engines.
   bool start_flow(const FlowOptions& opts, std::string* why = nullptr);
   /// The QoR report, with the options in config().
@@ -175,6 +184,8 @@ class Session {
   // --- Edits (UI thread, only when !busy()) ----------------------------------
   bool can_edit() const { return has_design() && !busy(); }
   bool move_cell(Id cell, Point loc, std::string* why = nullptr);
+  /// Takes back the last edit: a move at once, a delete as a background job.
+  /// The history ends at a step that changes the whole design (place, ...).
   bool undo(std::string* why = nullptr);
   std::size_t undo_depth() const { return undo_.size(); }
 
@@ -188,6 +199,9 @@ class Session {
   struct Loaded;
   void install(std::unique_ptr<Loaded> l);
   bool check_free(std::string* why);
+  enum class Effect { ReadOnly, Undoable, Rebuilds };
+  bool launch(std::string kind, SessionTask task, Effect effect, std::string* why);
+  void keep_edits();  ///< Empties the undo history; the design stays as it is.
 
   Config config_;
   std::unique_ptr<Design> design_;
@@ -199,7 +213,7 @@ class Session {
 
   JobHandle job_;
   std::string job_kind_;
-  bool job_edits_ = false;
+  bool job_edits_ = false;  ///< Effect::Rebuilds
   JobEnd last_end_;
   /// Engine state for the current design (routes, timing settings). Only
   /// jobs touch it.
@@ -223,7 +237,9 @@ class Session {
   std::shared_ptr<const QorReport> qor_;
   std::uint64_t qor_version_ = 0;
 
-  std::vector<std::pair<Id, Point>> undo_;
+  /// Edits, oldest first. Each holds an open Transaction of design_: they end
+  /// newest first, and before design_ goes.
+  std::vector<std::shared_ptr<UndoStep>> undo_;
 
   mutable std::mutex log_mu_;
   std::deque<LogLine> log_;

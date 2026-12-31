@@ -963,6 +963,137 @@ void test_step_commands() {
   std::filesystem::remove_all(dir);
 }
 
+// Delete by name, region and all; undo; timing and the next route after each.
+void test_delete() {
+  Session s;
+  StubView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  ScriptRunner sr;
+  const auto run = [&](std::vector<std::string> lines) {
+    sr = ScriptRunner{};
+    sr.add(lines);
+    run_script(sr, ctx, reg);
+    CHECK(!sr.failed());
+    if (sr.failed()) std::fprintf(stderr, "  %s: %s\n", lines[0].c_str(), sr.error().c_str());
+  };
+  CHECK(!reg.run(ctx, "delete routes all").ok);  // no design
+  s.adopt(small(3000));
+  const std::size_t cells = s.snapshot()->num_cells(), nets = s.snapshot()->num_nets();
+  const auto live_cells = [&] {
+    std::size_t k = 0;
+    for (Id i = 0; i < static_cast<Id>(s.snapshot()->num_cells()); ++i) k += !s.snapshot()->cell(i).removed;
+    return k;
+  };
+  const auto live_nets = [&] {
+    std::size_t k = 0;
+    for (Id i = 0; i < static_cast<Id>(s.snapshot()->num_nets()); ++i) k += !s.snapshot()->net(i).removed;
+    return k;
+  };
+  const auto wires = [&] {  // of all nets, to compare
+    std::vector<std::vector<int>> w;
+    if (s.routes())
+      for (Id n = 0; n < static_cast<Id>(nets); ++n) {
+        auto& x = w.emplace_back();
+        for (const auto& q : s.routes()->wires(n)) x.insert(x.end(), {q.x, q.y, q.length, q.layer});
+      }
+    return w;
+  };
+  const auto demand = [&] { return s.usage() ? s.usage()->demand : std::vector<std::vector<float>>{}; };
+  const auto capacity = [&] { return s.usage() ? s.usage()->capacity : std::vector<std::vector<float>>{}; };
+
+  // Nothing is deleted without saying what.
+  for (const char* bad : {"delete", "delete all", "delete routes", "delete insts", "delete cows all", "delete routes nosuchnet", "delete insts u7 nosuchcell",
+                          "delete nets region=1,2,3", "delete insts all u7", "delete insts region=0,0,9,9 u7"})
+    CHECK(!reg.run(ctx, bad).ok && !s.busy());
+  CHECK(live_cells() == cells && live_nets() == nets && s.undo_depth() == 0);
+  run({"delete routes all"});  // there are none
+  CHECK(s.undo_depth() == 0);
+
+  run({"global_route", "timing engine=wire"});
+  const auto w0 = wires();
+  const auto d0 = demand(), c0 = capacity();
+  const double wns0 = s.last_timing()->wns_ps;
+  Id net = 0;
+  while (w0[static_cast<std::size_t>(net)].size() < 12) ++net;
+  const std::string name(s.snapshot()->net_name(net));
+
+  // One net's wires.
+  run({"delete routes " + name, "timing"});
+  CHECK(s.routes() && s.routes()->wires(net).empty() && s.undo_depth() == 1);
+  CHECK(live_nets() == nets && demand() != d0);
+  auto w1 = wires();
+  w1[static_cast<std::size_t>(net)] = w0[static_cast<std::size_t>(net)];
+  CHECK(w1 == w0);
+  run({"undo", "timing"});
+  CHECK(wires() == w0 && demand() == d0 && capacity() == c0 && !s.routes_stale() && s.last_timing()->wns_ps == wns0);
+  run({"delete route " + name, "global_route"});  // only that net
+  CHECK(s.last_route()->incremental && s.last_route()->stats.nets_routed == 1 && !s.routes()->wires(net).empty());
+  run({"undo"});  // the old wires, also after the reroute (which may have changed layers of other nets)
+  CHECK(wires()[static_cast<std::size_t>(net)] == w0[static_cast<std::size_t>(net)]);
+  run({"global_route mode=full"});
+  CHECK(wires() == w0 && demand() == d0);  // no trace of all that
+
+  // Those that touch an area, all, and a full route in between.
+  run({"delete routes region=10,10,20,20"});
+  const double u = s.snapshot()->dbu_per_micron();
+  const Point o{s.routes()->grid().region().xlo, s.routes()->grid().region().ylo};
+  std::size_t gone = 0;
+  for (Id n = 0; n < static_cast<Id>(nets); ++n) {
+    gone += s.routes()->wires(n).empty() && !w0[static_cast<std::size_t>(n)].empty();
+    for (const auto& q : s.routes()->wires(n))
+      CHECK(static_cast<double>(q.x1() + o.x) < 10 * u || static_cast<double>(q.x + o.x) > 20 * u || static_cast<double>(q.y1() + o.y) < 10 * u || static_cast<double>(q.y + o.y) > 20 * u);
+  }
+  CHECK(gone > 0 && gone < nets);
+  run({"undo", "delete routes all"});
+  CHECK(!s.routes() && !s.usage() && live_cells() == cells);
+  run({"timing", "qor", "undo"});
+  CHECK(wires() == w0 && demand() == d0 && !s.routes_stale());
+  run({"delete routes all", "global_route"});
+  CHECK(!s.last_route()->incremental && s.routes());
+  const auto w2 = wires();
+  run({"undo"});  // routed anew: nothing to put back
+  CHECK(wires() == w2 && s.undo_depth() == 0);
+
+  // Cells: the nets stay, and get wires without them.
+  const Id cell = s.snapshot()->find_cell("u7");
+  run({"delete insts u7 u8"});
+  CHECK(live_cells() == cells - 2 && live_nets() == nets && s.snapshot()->find_cell("u7") == kInvalidId && s.routes_stale());
+  run({"timing", "incremental_place", "global_route", "timing"});
+  CHECK(s.last_route()->incremental && s.last_route()->stats.nets_routed < 50 && s.undo_depth() == 0);  // placing ends the history
+  run({"delete insts u9", "global_route", "undo"});
+  CHECK(live_cells() == cells - 2 && s.snapshot()->find_cell("u9") != kInvalidId);
+  run({"global_route"});
+  CHECK(!s.routes_stale() && s.snapshot()->cell(cell).removed);
+  const auto w3 = wires();
+  run({"delete insts region=10,10,20,20", "undo", "delete insts all"});
+  CHECK(live_cells() == 0 && live_nets() == nets);
+  run({"timing", "qor", "undo"});
+  CHECK(live_cells() == cells - 2 && wires() == w3 && !s.routes_stale());
+
+  // Nets: the cells stay; the routes of the others still fit.
+  run({"delete nets " + name});
+  CHECK(live_nets() == nets - 1 && live_cells() == cells - 2 && s.routes()->wires(net).empty() && !s.routes_stale());
+  run({"timing", "global_route", "undo"});
+  CHECK(live_nets() == nets && !s.routes()->wires(net).empty());
+  run({"delete nets region=10,10,30,30", "global_route", "delete nets all", "timing", "qor"});
+  CHECK(live_nets() == 0 && !s.routes() && s.undo_depth() == 2);
+  run({"undo", "undo"});
+  CHECK(live_nets() == nets && s.routes());
+
+  // Moves and deletes undo in turn; a new design forgets them.
+  const Id u12 = s.snapshot()->find_cell("u12");
+  const Point at = s.snapshot()->cell(u12).loc;
+  run({"move u12 3 3", "delete insts u12", "undo"});
+  CHECK(s.snapshot()->cell(u12).loc == (Point{static_cast<Dbu>(3 * u), static_cast<Dbu>(3 * u)}));
+  run({"undo"});
+  CHECK(s.snapshot()->cell(u12).loc == at && s.undo_depth() == 0);
+  run({"delete nets " + name, "delete insts u12"});
+  s.adopt(small(300));
+  CHECK(s.undo_depth() == 0 && !reg.run(ctx, "undo").ok);
+  run({"delete insts u1"});  // left open when the session ends
+}
+
 // Routing on its own: a placed design straight from a file routes without a
 // placement step.
 void test_route_standalone() {
@@ -1093,6 +1224,7 @@ int main() {
       {"commands", test_commands},
       {"step_commands", test_step_commands},
       {"region_commands", test_region_commands},
+      {"delete", test_delete},
       {"route_standalone", test_route_standalone},
       {"overflow_view", test_overflow_view},
       {"line_reader", test_line_reader},

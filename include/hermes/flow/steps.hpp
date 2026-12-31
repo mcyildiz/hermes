@@ -76,6 +76,8 @@ struct FlowEngines {
   void attach_timing(Design& design) { followed_ = &design; }
   /// Every step that makes routes calls it.
   void routes_changed() { ++route_serial_; }
+  /// Changes with every routes_changed().
+  std::uint64_t route_serial() const { return route_serial_; }
 
  private:
   class RouteWires;

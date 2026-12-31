@@ -58,8 +58,9 @@ void IdListPool::erase_at(Id l, std::uint32_t pos) {
 
 std::uint32_t IdListPool::find(Id l, Id v) const {
   const auto s = list(l);
-  const auto it = std::find(s.begin(), s.end(), v);
-  return it == s.end() ? npos : static_cast<std::uint32_t>(it - s.begin());
+  // From the end: who empties a list does it last element first.
+  const auto it = std::find(s.rbegin(), s.rend(), v);
+  return it == s.rend() ? npos : static_cast<std::uint32_t>(s.rend() - it - 1);
 }
 
 void IdListPool::assign(std::vector<Id> data, std::span<const std::uint32_t> sizes) {

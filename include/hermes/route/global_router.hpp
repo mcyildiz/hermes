@@ -440,6 +440,34 @@ class GlobalRouter {
   void attach(Design& design);
   void detach();
 
+  // --- Taking routes out --------------------------------------------------------
+  /// Routes that were taken out, to put back. Movable; empty by default.
+  class RemovedRoutes {
+   public:
+    RemovedRoutes();
+    ~RemovedRoutes();
+    RemovedRoutes(RemovedRoutes&&) noexcept;
+    RemovedRoutes& operator=(RemovedRoutes&&) noexcept;
+    std::size_t nets() const;
+
+   private:
+    friend class GlobalRouter;
+    struct Data;
+    std::unique_ptr<Data> data_;
+  };
+  /// Takes the routes of these nets out; their tracks are free again. The next
+  /// update() routes those that are still in the design. Nets without a route
+  /// are left out.
+  RemovedRoutes remove_routes(std::span<const Id> nets);
+  /// Takes out all routes, with the graph: routed() is false afterwards.
+  RemovedRoutes remove_all_routes();
+  /// Puts them back, in place of what the nets have now. Returns how many nets
+  /// got their route: none if there was a full route in between, or after
+  /// remove_all_routes(), any route.
+  std::size_t restore_routes(RemovedRoutes removed);
+  /// Nets with a wire that touches `area`.
+  std::vector<Id> nets_through(const Design& design, const Rect& area) const;
+
   // --- Trials -----------------------------------------------------------------
   /// Records the routes of nets changed from here on, so a trial move
   /// (Transaction + reroute) can be undone: rollback_trial() restores them

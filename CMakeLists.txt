@@ -92,6 +92,7 @@ add_library(hermes_core
   src/track/http_post.cpp
   src/flow/flow.cpp
   src/flow/steps.cpp
+  src/flow/delete.cpp
   src/flow/runtime_report.cpp
   src/region/region.cpp
   src/config/config.cpp

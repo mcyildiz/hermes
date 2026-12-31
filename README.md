@@ -607,6 +607,28 @@ in front (the option file wins):
 
 Malformed input throws `ParseError` with `file:line: message`.
 
+### Wires of nets in files
+
+The wiring of DEF `NETS` is read with its status (`FIXED` and `COVER`: fixed, `ROUTED`:
+detailed) and written again, also to `.hdb`. Kept: wires with their extensions,
+`TAPER` / `TAPERRULE` and rule widths, vias with their type and orientation, `RECT`
+patches, wires of `SUBNET`s. Not kept, with a warning that counts them: diagonal wires,
+`VIRTUAL`, `STYLE`, `MASK`. Reading a file that hermes wrote gives the same wires.
+
+| Option | Default | |
+|---|---|---|
+| `io.user.def.wires`, `io.user.hdb.wires` | true | read and write the wires of nets |
+| `io.user.def.global_wires`, `io.user.hdb.global_wires` | false | write also the wires of the global router (in a DEF they are `ROUTED`, so detailed when read) |
+| `gr.user.keep_detailed` | true | `global_route` leaves nets whose detailed wires connect all pins |
+
+The wires belong to the router, not to `Design`: `DefReadOptions::wires` and
+`LoadOptions::wires` give a `StoredWires`, `GlobalRouter::set_wires` takes it.
+
+10M cells with 33.9M wires and 75.4M vias (Apple M4, 16 GB): the `.hdb` is 1.15 GB and loads
+in 1.5 s, 0.7 s without the wires; the wires take 1.7 GB of memory. The DEF is 6.7 GB,
+written in 13 s and read in 24 s (10 s without the wires), about as fast as the disk
+gives it. A session that also shows and routes this design needs up to 12 GB.
+
 ### The .hdb design file
 
 The native save/restore format (`hermes info x.hdb` shows its sections):
@@ -710,6 +732,7 @@ From Python:
 ```python
 from hermes import io
 d, info = io.load_input("path/to/design_dir")       # or a manifest / .def / .aux / .hdb
+io.write_design(d, "copy.hdb", wires=info["wires"])  # with the wires of the nets (.hdb, .def)
 io.save_design(d, "run.hdb", note="after GP", extra={"state": b"..."})
 d2, extra = io.load_design("run.hdb")
 io.write_design(d, "out.def")                       # or .pl, .aux, .hdb
@@ -1539,7 +1562,7 @@ that of the wire that was clicked with a button to fix or free it.
 | Status | |
 |---|---|
 | `global` | made by the global router, which may change them (every new route) |
-| `detailed` | for wires of a detailed router. There is none yet, so only `wire_status` sets it. The global router may replace them, and new ones are `global` again |
+| `detailed` | read from a routed DEF, or set with `wire_status`. `global_route` leaves them while they connect all pins of their net (`gr.user.keep_detailed`), else it replaces them; `place` drops them. Both say so |
 | `fixed` | stay as they are |
 
 `wire_status fixed clk` fixes all wires of a net, `wire_status fixed clicked` the one that
@@ -1553,12 +1576,13 @@ inside. `wire_status global ...` frees them, and `wire_status` alone counts them
   move, they stay, and `global_route` joins the pins to them with new wires.
 * keep their net as it is in `optimize`: no buffers in it, no other layers.
 
-A pin is connected to a fixed wire if the middle of the wire, or a via, on the layer of one
-of the pin's shapes is half a wire width or more inside it; a pin without shapes is a point
+A pin is connected to a wire that stays if the metal of the wire, or a via, touches one of the
+pin's shapes on its layer; a pin without shapes is a point
 on the lowest metal. Wires are joined where they touch on a layer, and through vias. This is checked only for
-nets with fixed wires whose pins or wires changed. `wire_status` says how many nets are open.
+nets with such wires, after reading them and when pins or wires changed. `wire_status` says how many nets are open.
 
-`undo` does not take back `wire_status`, and no file stores it. Designs with only `global`
+`undo` does not take back `wire_status`. DEF and `.hdb` files store it, see
+[Wires of nets in files](#wires-of-nets-in-files). Designs with only `global`
 wires need no memory for it. Else it is one byte per net, and for each net with other wires
 24 bytes and 13 per wire and via (about 130 per net).
 New statuses: one value in `hermes/route/wire_status.hpp`, one line in `wire_status.cpp`.

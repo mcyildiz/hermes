@@ -131,7 +131,7 @@ The first form reports each layer group and the 20 nets that lose the most delay
 
 ### Save, and continue later with timing {#resume k="checkpoint restore hdb reload save session liberty missing"}
 
-`save ibex.hdb` keeps the whole design: placement, names, layer ranges, power shapes. It does not keep the routes, and it does not name the Liberty and SDC files. So after opening only an `.hdb`, a timing step stops with "no Liberty files, set sta.user.liberty".
+`save ibex.hdb` keeps the whole design: placement, names, layer ranges, power shapes. It keeps detailed and fixed wires, but not those of the global router (see [Wires in files](#wire-files)). It does not name the Liberty and SDC files. So after opening only an `.hdb`, a timing step stops with "no Liberty files, set sta.user.liberty".
 
 Put the `.hdb` in a directory with its own `hermes.inputs`, and open that directory:
 
@@ -196,8 +196,8 @@ The timing files do not turn timing on. That is `sta.user.engine`.
 
 | Command | Writes |
 |---|---|
-| `save x.hdb` | The native format. Fast, small, keeps everything except routes |
-| `save x.def` | DEF with placement and nets. Power shapes, routing blockages and soft placement blockages are not written |
+| `save x.hdb` | The native format. Fast, small, keeps everything except the routes of the global router |
+| `save x.def` | DEF with placement, nets, and their detailed and fixed wires. Power shapes, routing blockages and soft placement blockages are not written |
 | `save x.pl`, `save x.aux` | Bookshelf placement, or the full set |
 | `save_routes x.txt` | Global routes in the ISPD 2007/2008 contest format |
 | `report x.txt`, `report x.json` | The last QoR report |
@@ -205,6 +205,24 @@ The timing files do not turn timing on. That is `sta.user.engine`.
 Outside a session: `hermes convert in.def out.hdb out.pl`. Bookshelf `.gz` files must be unzipped first.
 
 An `.hdb` saved by an old version may lack newer data, such as pin shapes. Load the LEF/DEF again and save it anew.
+
+### Wires in files {#wire-files k="def nets routed fixed cover wires vias read write save global_wires routed def signal"}
+
+Hermes reads the wires and vias of `NETS` in a DEF, with their status: `FIXED` and `COVER` become `fixed`, `ROUTED` becomes `detailed`. `save x.def` and `save x.hdb` write both kinds, and reading the file again gives the same wires. Wires of the global router are left out, since `global_route` makes them again. To keep them, too:
+
+```
+save x.hdb hdb.global_wires=true
+save x.def def.global_wires=true
+```
+
+In a DEF they are `ROUTED`, so they come back as `detailed`. An `.hdb` keeps them `global`.
+
+What later steps do with wires that were read:
+
+- `global_route` leaves a net alone when its detailed wires connect all its pins, and routes other nets around them. It replaces the detailed wires of nets with open pins, or of all nets with `gr.user.keep_detailed = false`, and says how many (FLOW-0002).
+- `place` drops detailed wires and says so (FLOW-0001). Fixed wires stay.
+
+Diagonal wires, `VIRTUAL` connections, `STYLE` and `MASK` numbers are not kept; a warning counts them. `io.user.def.wires = false` and `io.user.hdb.wires = false` skip all wires, which saves time and memory if you only want the placement.
 
 ## Placement {#placement k="place global placement legalization density padding macros"}
 
@@ -462,11 +480,11 @@ wire_status global clk
 wire_status
 ```
 
-Every wire and via has its own status: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button (**Fix this wire**) to fix or free it.
+Every wire and via has its own status: `global` (from the global router), `detailed` (from a routed DEF, or set by you) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button (**Fix this wire**) to fix or free it.
 
 Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. The router makes the rest of the net and joins it to them. If cells move, fixed wires stay where they are, and `global_route` joins the pins to them with new wires. `optimize` puts no buffers in nets with fixed wires and does not change their layers.
 
-`undo` does not take back a status, and it is not saved in a file.
+`undo` does not take back a status. `.def` and `.hdb` files keep detailed and fixed wires, see [Wires in files](#wire-files).
 
 ### Moving and undo {#undo k="undo revert move cell drag ctrl-z history"}
 
@@ -695,6 +713,10 @@ Needs CMake 3.20 or newer and a C++20 compiler; on macOS also `brew install glfw
 | GRT-0031 | Pins on no track that the LEF forbids to reach with a short wire. They are connected anyway |
 | DEF-0013, DEF-0014 | The LEF lacks end-of-line spacing or minimum area for a layer, so defaults are used |
 | DEF-0017 | Blockages of a kind Hermes does not use |
+| DEF-0022 to DEF-0025 | Wires of a DEF that were skipped or changed: unknown layer, via or rule, and forms Hermes does not keep |
+| DEF-0026 | Vias left out of a DEF, for the design has no via type for their layers |
+| FLOW-0001, FLOW-0002 | A step dropped or replaced detailed wires |
+| FLOW-0003 | The file format has no wires |
 | STA-0010 | SDC commands without effect |
 | STA-0020 | Cells without timing in the Liberty files |
 | STA-0022 | Combinational loops that were cut |
@@ -705,8 +727,6 @@ Needs CMake 3.20 or newer and a C++20 compiler; on macOS also `brew install glfw
 - Hold fixing, and sizing with buffering in one step.
 - Propagated clocks, clock gating checks and latch borrowing.
 - A Verilog reader. Netlists come from DEF, Bookshelf or `.hdb`.
-- Routes are not saved in `.hdb`. Run `global_route` after loading.
+- Diagonal wires and mask colors of a routed DEF are not kept.
 - Wide (NDR) wires do not take extra tracks in the global router.
-- Signal wires and their status are not read from DEF or written to it.
-
-Being built now, and not in this version: reading and writing signal wires in DEF and `.hdb`.
+- Power shapes are read from DEF but not written to it. `.hdb` keeps them.

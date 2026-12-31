@@ -112,7 +112,7 @@ the private ones too; an existing file is never overwritten).
 
 A name is `<area>.<level>.<option>`. The area is the tool or topic: `pl`
 placement, `gr` global router, `dr` detailed router (no options yet),
-`db.model` design modeling, `sta`, `flow`, `qor`, `gui`, `log`, `track` run
+`db.model` design modeling, `via` via types, `sta`, `flow`, `qor`, `gui`, `log`, `track` run
 tracking, `io` readers and writers, `run` threads. The level says who it is for:
 
 | Level | |
@@ -171,6 +171,7 @@ include/hermes/
   db/id_list_pool.hpp       Flat pool of per-net/per-cell pin lists
   db/name_table.hpp         Compact id <-> name tables (names kept out of hot structs)
   db/floorplan.hpp          Rows and the Bookshelf .route grid (floorplan data in the Design)
+  db/cut_rules.hpp          Design rules of cut layers, VIARULE GENERATE
   db/via_types.hpp          Cut layers and via types: one table for signal and power/ground vias
   db/design_access.hpp      Bulk-load access for readers (not for algorithms)
   db/synthetic.hpp          Synthetic mixed-size designs (benchmarks, demos, GUI tests)
@@ -648,6 +649,35 @@ metal on the layers below and above, with its name, resistance and source.
 
 `via_types` lists them, `via_types Via3` those of a cut layer, `via_types VIA34` the
 shapes of one.
+
+### Vias from the design rules
+
+`generate_vias` makes via types from the rules of the LEF. It needs no routes and no
+placement. It also runs when a design is loaded; `via.user.generate_at_load = false`
+turns that off. `db/cut_rules.hpp` has the rules, kept with the cut layers and apart
+from the types; `route/via_generator.hpp` makes types (`generate_vias()`) and checks one
+against the rules (`check_via()`). The detailed router is meant to call the same code.
+
+* **Rules used.** Cut layers: `WIDTH`, `SPACING` (also `CENTERTOCENTER`, `SAMENET`,
+  `ADJACENTCUTS`, `AREA`), `ENCLOSURE`, `LEF58_CUTCLASS`, `LEF58_SPACINGTABLE` by cut
+  class, `LEF58_ENCLOSURE`, `LEF58_EOLENCLOSURE`. Routing layers: `MINWIDTH`, `MAXWIDTH`,
+  `LEF58_WIDTHTABLE`, `MINIMUMCUT`, layers that allow only one direction. Also
+  `VIARULE ... GENERATE` and `MANUFACTURINGGRID`. A rule that is read but not applied,
+  such as `ARRAYSPACING`, is named in the report.
+* **What is tried.** Each cut size, in arrays of up to `via.user.max_cuts` cuts (2), with
+  each enclosure and the metal along x or y on both layers. Metal is at least as wide as
+  a default wire. Where the LEF has no enclosure rule (ISPD 2019), the enclosures of its
+  own vias are used, and their cut size if none has the layer's `WIDTH`.
+* **What is kept.** Shapes that keep all rules, unless another one has the same cuts and
+  less metal. A shape that the design already has is not made again.
+* **Report.** Per cut layer: the types made, how many shapes each rule rejected, with an
+  example, and which vias of the input break a rule. `generate_vias Via3` or
+  `generate_vias class=Vx` takes one layer or cut class and lists every shape tried with
+  its reason.
+* **Not made:** vias for wires wider than the default, and large arrays. Distances to
+  other vias and wires are not checked here.
+* **In a design file:** the section `via.rules`. A file without it has no rules, so
+  nothing is made from it; read the LEF/DEF again for that.
 
 ### Speed
 
@@ -1408,6 +1438,8 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 ### Layer rules, tracks and overflow
 
 `via_types [cut layer|type]` lists the via types of the design (see [Via types](#via-types)).
+`generate_vias [cut layer] [class=C] [max_cuts=N]` makes more of them (see
+[Vias from the design rules](#vias-from-the-design-rules)).
 `layer_info [layer]` lists each routing layer's default width, spacing, pitch
 (when it is more than width + spacing), sheet resistance, area and edge
 capacitance, and tracks. They come from the technology LEF (or a Bookshelf
@@ -1586,7 +1618,7 @@ One command registry serves the console, `-c`/`--script`, `hermes shell`,
 Python (`hermes.Console`) and the AI assistant's tools. `help` lists commands: the steps
 (`place global_place legalize global_route timing qor flow`), `open synth
 cancel wait settle report results save write source select selection find clear zoom
-zoomfrac click select_box ndr layer layers layer_info via_types heatmap heatmaps move delete undo info threads screenshot panel
+zoomfrac click select_box ndr layer layers layer_info via_types generate_vias heatmap heatmaps move delete undo info threads screenshot panel
 frames sleep bench_frames bench_report echo quit`. One `ScriptRunner`
 (`gui/scene/commands.hpp`) runs startup commands, command files, queued
 console input and the headless modes the same way: a step waits for the

@@ -321,7 +321,8 @@ std::int32_t Design::add_via_types(std::vector<ViaType> types) {
   auto t = via_types_ ? std::make_shared<ViaTypes>(*via_types_) : std::make_shared<ViaTypes>();
   const auto first = static_cast<std::int32_t>(t->size());
   for (ViaType& v : types) t->add(std::move(v));
-  set_via_types(std::move(t));
+  t->check(routing_layers_.size());
+  via_types_ = std::move(t);  // Nothing that is placed changes, so there is nothing to flush.
   return first;
 }
 

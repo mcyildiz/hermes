@@ -306,6 +306,24 @@ With a timing engine on, critical sinks are connected first and close to the dri
 
 Detailed routing does not exist yet.
 
+### Via types {#vias k="via cut class enclosure viarule generate via types design rules"}
+
+Via types come from the LEF and DEF. When a design is loaded, Hermes adds more from the design rules: for each cut layer the allowed cuts, alone and in pairs, with the metal along either direction. The detailed router will choose among them; the global router does not use them yet.
+
+```
+via_types                  # all types: cuts, enclosures, source
+generate_vias              # what was made per cut layer, and which rule rejected what
+generate_vias Via3         # every shape tried on one cut layer, with its reason
+generate_vias class=Vx     # one cut class
+```
+
+The report also names vias of the input that break a rule.
+
+| Option | Default | |
+|---|---|---|
+| `via.user.generate_at_load` | on | Make via types when a design is loaded |
+| `via.user.max_cuts` | 2 | Most cuts of a generated via |
+
 ## Timing {#timing k="sta slack wns tns setup hold liberty sdc clock engine"}
 
 Timing is off until you choose an engine:

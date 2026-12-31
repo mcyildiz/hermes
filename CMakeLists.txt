@@ -90,6 +90,7 @@ add_library(hermes_core
   src/route/wire_status.cpp
   src/route/pin_access.cpp
   src/route/pin_density.cpp
+  src/route/via_generator.cpp
   src/qor/qor.cpp
   src/track/run_tracker.cpp
   src/track/http_post.cpp
@@ -101,6 +102,7 @@ add_library(hermes_core
   src/config/config.cpp
   src/io/common.cpp
   src/io/lefdef.cpp
+  src/io/lef_cut_rules.cpp
   src/io/bookshelf.cpp
   src/io/ispd_gr.cpp
   src/io/codec.cpp

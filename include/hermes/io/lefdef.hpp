@@ -7,9 +7,9 @@
 //        NONDEFAULTRULE (layer widths and spacings), the cell edge spacing
 //        properties (LEF58_CELLEDGESPACINGTABLE, LEF58_EDGETYPE for left and
 //        right edges), SITE (size), MACRO (class, size, origin, pin direction/use and
-//        pin shapes, OBS), USEMINSPACING OBS, cut LAYERs, VIA (cuts and metal:
-//        Design::via_types()). Other
-//        technology sections (VIARULE, SPACING, ...) are skipped.
+//        pin shapes, OBS), USEMINSPACING OBS, cut LAYERs with their rules (sizes, spacing,
+//        enclosure), VIA (cuts and metal) and VIARULE GENERATE:
+//        Design::via_types(). Other technology sections are skipped.
 //        OBS and power/ground pins become Design::master_shapes().
 //   DEF: DESIGN, UNITS, DIEAREA, ROW, TRACKS, NONDEFAULTRULES (layer widths and
 //        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
@@ -117,6 +117,13 @@ struct LefSite {
   double height = 0.0;
 };
 
+/// One statement of a LAYER, or of a LEF58 property in it, as words without
+/// the ';'. The rules for vias stay like this until the DEF gives the unit.
+struct LefStatement {
+  std::string property;            ///< "LEF58_CUTCLASS"; empty for an ordinary statement.
+  std::vector<std::string> words;
+};
+
 /// A routing layer from a technology LEF (LAYER ... TYPE ROUTING). Microns.
 struct LefLayer {
   std::string name;
@@ -142,6 +149,7 @@ struct LefLayer {
   double res_sq = -1.0;     ///< RESISTANCE RPERSQ, ohm/square (< 0 = not given).
   double cap_area = -1.0;   ///< CAPACITANCE CPERSQDIST, pF/um^2 (< 0 = not given).
   double cap_edge = -1.0;   ///< EDGECAPACITANCE, pF/um (< 0 = not given).
+  std::vector<LefStatement> via_rules;  ///< MINWIDTH, MAXWIDTH, MINIMUMCUT, LEF58_WIDTHTABLE, ...
 };
 
 /// One entry of LEF58_CELLEDGESPACINGTABLE: minimum gap between a cell edge
@@ -167,6 +175,22 @@ struct LefRule {
 struct LefCutLayer {
   std::string name;
   double resistance = -1.0;  ///< RESISTANCE of one cut, ohm (< 0 = not given).
+  std::vector<LefStatement> rules;  ///< WIDTH, SPACING, ENCLOSURE, LEF58_CUTCLASS, ...
+};
+
+/// VIARULE ... GENERATE. Microns.
+struct LefViaRule {
+  struct Layer {
+    std::string name;
+    double enclosure[2] = {-1, -1};   ///< < 0 = not given.
+    double width[2] = {0, 0};         ///< WIDTH a TO b; 0 0 = any.
+    double rect[4] = {0, 0, 0, 0};    ///< Of the cut.
+    double spacing[2] = {0, 0};
+    bool cut = false;                 ///< It has a RECT.
+  };
+  std::string name;
+  bool is_default = false;
+  std::vector<Layer> layers;
 };
 
 /// A via type (LEF VIA, DEF VIAS): its cuts and metal rectangles around the
@@ -214,6 +238,10 @@ class LefLibrary {
   std::vector<LefVia> vias;
   void add_via(LefVia v);
   const LefVia* find_via(std::string_view name) const;
+  /// VIARULE ... GENERATE in LEF order, likewise.
+  std::vector<LefViaRule> via_rules;
+  void add_via_rule(LefViaRule r);
+  double manufacturing_grid = 0.0;  ///< MANUFACTURINGGRID, microns (0 = not given).
   /// Cell edge spacing table (the last one read).
   std::vector<LefEdgeSpacing> edge_spacings;
 

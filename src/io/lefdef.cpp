@@ -1,6 +1,5 @@
 #include "hermes/io/lefdef.hpp"
 
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -16,6 +15,7 @@
 #include "hermes/db/design_access.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/par/parallel.hpp"
+#include "lef_cut_rules.hpp"
 
 namespace hermes::io {
 
@@ -95,6 +95,16 @@ void LefLibrary::add_via(LefVia v) {
 const LefVia* LefLibrary::find_via(std::string_view name) const {
   const auto it = via_index_.find(name);
   return it == via_index_.end() ? nullptr : &vias[it->second];
+}
+
+void LefLibrary::add_via_rule(LefViaRule r) {
+  for (LefViaRule& o : via_rules) {
+    if (o.name == r.name) {
+      o = std::move(r);
+      return;
+    }
+  }
+  via_rules.push_back(std::move(r));
 }
 
 void LefLibrary::add_rule(LefRule r) {
@@ -424,10 +434,10 @@ class LefParser {
       } else if (same_word(t, "VIA")) {
         parse_via();
       } else if (same_word(t, "VIARULE")) {
-        const std::string name(lx_.expect_any("name"));
-        // A VIARULE header line may carry extra words (e.g. DEFAULT,
-        // GENERATE); skip_block scans for `END <name>` regardless.
-        lx_.skip_block(name);
+        parse_via_rule();
+      } else if (t == "MANUFACTURINGGRID") {
+        lib_.manufacturing_grid = lx_.number("grid");
+        lx_.skip_statement();
       } else if (t == "PROPERTYDEFINITIONS") {
         parse_property_definitions();
       } else if (t == "PROPERTY") {
@@ -451,7 +461,7 @@ class LefParser {
           lx_.skip_block(t);
         }
       } else {
-        // VERSION, BUSBITCHARS, DIVIDERCHAR, MANUFACTURINGGRID, CLEARANCEMEASURE,
+        // VERSION, BUSBITCHARS, DIVIDERCHAR, CLEARANCEMEASURE,
         // NAMESCASESENSITIVE, ...: single statements.
         lx_.skip_statement();
       }
@@ -592,6 +602,28 @@ class LefParser {
     }
   }
 
+  /// The statements of a property value, each up to its ';'.
+  static void property_statements(std::string_view name, std::string_view value, std::vector<LefStatement>& out) {
+    LefStatement s{std::string(name), {}};
+    for (const std::string_view w : property_words(value)) {
+      if (w != ";") {
+        s.words.emplace_back(w);
+      } else if (!s.words.empty()) {
+        out.push_back(s);
+        s.words.clear();
+      }
+    }
+    if (!s.words.empty()) out.push_back(std::move(s));
+  }
+
+  /// Keyword `first` with the rest of its statement.
+  LefStatement statement(std::string_view first) {
+    LefStatement s;
+    s.words.emplace_back(first);
+    for (std::string_view w = lx_.expect_any(";"); w != ";"; w = lx_.expect_any(";")) s.words.emplace_back(w);
+    return s;
+  }
+
   // LAYER name ... END name. Keeps TYPE ROUTING layers (direction, pitch,
   // offset, width, spacing, RC); other layer types and statements are skipped.
   void parse_layer() {
@@ -599,6 +631,7 @@ class LefParser {
     l.name = std::string(lx_.expect_any("layer name"));
     std::string type;
     double per_cut = -1.0;                                   // RESISTANCE of a cut layer
+    std::vector<LefStatement> rules;                         // for vias
     double pitch[2] = {0.0, 0.0}, offset[2] = {-1.0, -1.0};  // x, y
     double plain = 0.0, conditional = 0.0;                   // SPACING
     std::vector<std::pair<double, double>> table;            // SPACINGTABLE: wider than, spacing
@@ -620,6 +653,10 @@ class LefParser {
       if (t == "TYPE") {
         type = std::string(lx_.expect_any("layer type"));
         lx_.skip_statement();
+      } else if (type == "CUT" && (t == "WIDTH" || t == "SPACING" || t == "SPACINGTABLE" || t == "ARRAYSPACING" || t == "ENCLOSURE" || t == "PREFERENCLOSURE")) {
+        rules.push_back(statement(t));
+      } else if (type == "ROUTING" && (t == "MINWIDTH" || t == "MAXWIDTH" || t == "MINIMUMCUT")) {
+        rules.push_back(statement(t));
       } else if (t == "DIRECTION") {
         l.horizontal = lx_.expect_any("direction") == "HORIZONTAL";
         lx_.skip_statement();
@@ -649,6 +686,8 @@ class LefParser {
         for (std::string_view name = lx_.expect_any(";"); name != ";"; name = lx_.expect_any(";")) {
           const std::string_view value = lx_.expect_any("property value");
           if (value == ";") break;
+          if (type == "CUT" ? name.starts_with("LEF58_") : name == "LEF58_WIDTHTABLE" || name == "LEF58_MINWIDTH" || name == "LEF58_MINIMUMCUT")
+            property_statements(name, value, rules);
           if (name == "LEF58_SPACING") parse_eol_property(value, eol);
           if (name == "LEF58_TYPE")
             if (const auto w = property_words(value); w.size() > 1 && w[0] == "TYPE") l.special = std::string(w[1]);
@@ -676,8 +715,9 @@ class LefParser {
       }
     }
     if (type == "MASTERSLICE") lib_.add_layer_ref(LefLibrary::LayerRef::Kind::Master, l.name);
-    if (type == "CUT") lib_.add_cut_layer({l.name, per_cut});
+    if (type == "CUT") lib_.add_cut_layer({l.name, per_cut, std::move(rules)});
     if (type != "ROUTING") return;
+    l.via_rules = std::move(rules);
     l.pitch = pitch[l.horizontal ? 1 : 0];
     l.offset = offset[l.horizontal ? 1 : 0];
     double from_table = table.empty() ? 0.0 : table.front().second;
@@ -764,6 +804,52 @@ class LefParser {
       }
     }
     lib_.add_rule(std::move(r));
+  }
+
+  // VIARULE name GENERATE [DEFAULT] LAYER ... END name. Without GENERATE it
+  // only lists vias for crossing wires; that kind is skipped.
+  void parse_via_rule() {
+    LefViaRule r;
+    r.name = std::string(lx_.expect_any("rule name"));
+    bool generate = false;
+    for (;;) {
+      const std::string_view t = lx_.expect_any("END");
+      if (t == "END") {
+        lx_.expect(r.name);
+        break;
+      }
+      const auto read = [&](double* v, int n) {
+        for (int i = 0; i < n; ++i) {
+          if (lx_.peek() == "BY" || lx_.peek() == "TO") lx_.next();
+          v[i] = lx_.number("value");
+        }
+        lx_.skip_statement();
+      };
+      if (same_word(t, "GENERATE")) {
+        generate = true;
+      } else if (same_word(t, "DEFAULT")) {
+        r.is_default = true;
+      } else if (t == "LAYER") {
+        r.layers.emplace_back().name = std::string(lx_.expect_any("layer name"));
+        lx_.skip_statement();
+      } else if (t == "VIA") {
+        lx_.skip_statement();
+      } else if (!generate || r.layers.empty()) {
+        if (t != ";") lx_.skip_statement();
+      } else if (t == "ENCLOSURE") {
+        read(r.layers.back().enclosure, 2);
+      } else if (t == "WIDTH") {
+        read(r.layers.back().width, 2);
+      } else if (t == "RECT") {
+        r.layers.back().cut = true;
+        read(r.layers.back().rect, 4);
+      } else if (t == "SPACING") {
+        read(r.layers.back().spacing, 2);
+      } else if (t != ";") {
+        lx_.skip_statement();
+      }
+    }
+    if (generate) lib_.add_via_rule(std::move(r));
   }
 
   // VIA name [DEFAULT | GENERATED ...] ... END name.
@@ -1829,7 +1915,7 @@ class DefParser {
     std::vector<CutLayer> cuts;
     for (const LefCutLayer& l : lib_.cut_layers) {
       cut.emplace(l.name, static_cast<std::int32_t>(cuts.size()));
-      cuts.push_back({l.name, -1, -1, l.resistance});
+      cuts.push_back({l.name, -1, -1, l.resistance, read_cut_rules(l, dbu_)});
     }
     // The next metal or master layer each way.
     using Kind = LefLibrary::LayerRef::Kind;
@@ -1847,6 +1933,33 @@ class DefParser {
       open.clear();
     }
     out.set_cut_layers(std::move(cuts));
+    out.set_grid(um(lib_.manufacturing_grid));
+    std::vector<ViaRule> rules;
+    for (const LefViaRule& r : lib_.via_rules) {
+      ViaRule v;
+      v.name = r.name;
+      v.is_default = r.is_default;
+      std::vector<ViaRule::Metal> metals;
+      for (const LefViaRule::Layer& l : r.layers) {
+        if (l.cut) {
+          if (const auto c = cut.find(l.name); c != cut.end()) v.cut_layer = c->second;
+          const Dbu x = um(l.rect[0]), y = um(l.rect[1]);
+          v.cut = {x, y, x + um(l.rect[2] - l.rect[0]), y + um(l.rect[3] - l.rect[1])};
+          v.pitch_x = um(l.spacing[0]);
+          v.pitch_y = um(l.spacing[1]);
+        } else if (const auto m = routing.find(l.name); m != routing.end()) {
+          metals.push_back({m->second, l.enclosure[0] < 0 ? -1 : um(l.enclosure[0]), l.enclosure[1] < 0 ? -1 : um(l.enclosure[1]), um(l.width[0]), um(l.width[1])});
+        }
+      }
+      if (v.cut_layer < 0) continue;
+      for (const ViaRule::Metal& m : metals) {
+        const CutLayer& c = out.cut_layers()[static_cast<std::size_t>(v.cut_layer)];
+        if (m.layer == c.below) v.metal[0] = m;
+        if (m.layer == c.above) v.metal[1] = m;
+      }
+      rules.push_back(std::move(v));
+    }
+    out.set_rules(std::move(rules));
     std::size_t mixed = 0, patterns = 0;
     const auto add = [&](const LefVia& v, double scale, ViaSource source) {
       ViaType t;
@@ -2740,6 +2853,7 @@ class DefParser {
                           dbu(l.width), dbu(l.spacing), l.offset < 0 ? Dbu{-1} : dbu(l.offset), l.res_sq,
                           l.cap_area, l.cap_edge, dbu(l.eol_spacing), l.min_area * dbu_ * dbu_,
                           l.special.empty() ? std::string() : "LEF type " + l.special, l.right_way_only});
+        read_metal_rules(l, dbu_, layers.back());
       }
       // One that belongs to a component moves with it: used only while that is fixed.
       for (auto& [layer, q] : wire_blockages_)

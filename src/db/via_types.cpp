@@ -25,6 +25,16 @@ std::int32_t ViaTypes::find(std::string_view name) const {
   return it == by_name_.end() ? -1 : it->second;
 }
 
+std::int32_t ViaTypes::find_shape(const ViaType& t) const {
+  for (std::size_t i = 0; i < types_.size(); ++i) {
+    const ViaType& o = types_[i];
+    if (o.cut_layer == t.cut_layer && o.cuts.size() == t.cuts.size() && o.pads.size() == t.pads.size() &&
+        std::ranges::is_permutation(o.cuts, t.cuts) && std::ranges::is_permutation(o.pads, t.pads))
+      return static_cast<std::int32_t>(i);
+  }
+  return -1;
+}
+
 std::int32_t ViaTypes::add(ViaType t) {
   const auto i = static_cast<std::int32_t>(types_.size());
   if (t.orient == Orient::N) by_name_.try_emplace(t.name, i);
@@ -44,6 +54,20 @@ void ViaTypes::check(std::size_t num_routing_layers) const {
   const auto in = [](std::int32_t i, std::size_t n) { return i >= 0 && static_cast<std::size_t>(i) < n; };
   bool ok = true;
   for (const CutLayer& c : cut_layers_) ok = ok && (c.below == -1 || in(c.below, num_routing_layers)) && (c.above == -1 || in(c.above, num_routing_layers));
+  for (const CutLayer& c : cut_layers_) {
+    const auto known = [&](std::int32_t k) { return k == -1 || in(k, c.rules.classes.size()); };
+    for (const CutEnclosure& e : c.rules.enclosures) ok = ok && known(e.cut_class);
+    for (const CutLineEnd& e : c.rules.line_ends) ok = ok && known(e.cut_class);
+    for (const CutSpacingTable& t : c.rules.tables) {
+      for (const auto& k : t.cols) ok = ok && known(k.cut_class);
+      for (const auto& k : t.rows) ok = ok && known(k.cut_class);
+      ok = ok && t.apart.size() == t.rows.size() * t.cols.size() && t.facing.size() == t.apart.size();
+    }
+  }
+  for (const ViaRule& r : rules_) {
+    ok = ok && in(r.cut_layer, cut_layers_.size());
+    for (const ViaRule::Metal& m : r.metal) ok = ok && (m.layer == -1 || in(m.layer, num_routing_layers));
+  }
   for (const ViaType& t : types_) {
     ok = ok && (t.cut_layer == -1 || in(t.cut_layer, cut_layers_.size()));
     for (const ViaType::Pad& p : t.pads) ok = ok && in(p.layer, num_routing_layers);
@@ -52,7 +76,10 @@ void ViaTypes::check(std::size_t num_routing_layers) const {
 }
 
 std::size_t ViaTypes::memory_bytes() const {
-  std::size_t n = cut_layers_.capacity() * sizeof(CutLayer) + types_.capacity() * sizeof(ViaType);
+  std::size_t n = cut_layers_.capacity() * sizeof(CutLayer) + rules_.capacity() * sizeof(ViaRule) + types_.capacity() * sizeof(ViaType);
+  for (const CutLayer& c : cut_layers_)
+    n += c.rules.classes.capacity() * sizeof(CutClass) + c.rules.spacings.capacity() * sizeof(CutSpacing) + c.rules.tables.capacity() * sizeof(CutSpacingTable) +
+         c.rules.enclosures.capacity() * sizeof(CutEnclosure) + c.rules.line_ends.capacity() * sizeof(CutLineEnd);
   for (const ViaType& t : types_) n += t.cuts.capacity() * sizeof(Rect) + t.pads.capacity() * sizeof(ViaType::Pad);
   return n + by_name_.size() * (sizeof(std::string) + 32);
 }

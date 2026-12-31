@@ -177,7 +177,7 @@ bool Session::open(const std::string& path, const io::Options& given, std::strin
   jo.max_threads = job_threads();
   job_ = start_job(
       "load " + path,
-      [this, path, opts, gr = config_.of<GlobalRouterOptions>()](RunControl& ctl) {
+      [this, path, opts, gr = config_.of<GlobalRouterOptions>(), via = config_.of<ViaOptions>()](RunControl& ctl) {
         const double t0 = now_s();
         try {
           ctl.begin_stage("read", 0.0, 0.8);
@@ -188,6 +188,10 @@ bool Session::open(const std::string& path, const io::Options& given, std::strin
           auto l = std::make_unique<Loaded>();
           l->design = std::make_unique<Design>(std::move(d));
           l->design->set_tracking(true);
+          if (via.generate_at_load) {
+            const ViaGenerateResult r = generate_vias(*l->design, {{}, {}, via.max_cuts});
+            if (r.made) HLOG_INFO(log_gui, "made {} via types from the design rules ('generate_vias' shows how)", r.made);
+          }
           l->tech = make_tech_info(*l->design, gr);
           l->pub = std::make_unique<SnapshotPublisher>(*l->design);
           l->source = path;
@@ -272,6 +276,18 @@ bool Session::start_delete(DeleteKind kind, DeleteTarget target, std::string* wh
         out.summary = delete_text(kind, r);
       },
       why);
+}
+
+bool Session::start_generate_vias(ViaGenerateRequest req, std::string* why) {
+  return start_task(
+      "generate vias",
+      [req = std::move(req)](Design& d, FlowEngines&, RunControl& ctl, TaskOutput& out) {
+        ctl.begin_stage("generate vias", 0.0, 1.0);
+        const ViaGenerateResult r = generate_vias(d, req);
+        out.via_types_changed = r.made > 0;
+        out.summary = via_generate_report(r, d, !req.cut_layer.empty() || !req.cut_class.empty());
+      },
+      false, why);
 }
 
 bool Session::start_wire_status(WireStatusRequest req, std::string* why) {
@@ -455,6 +471,11 @@ void Session::poll() {
   }
   if (out) statuses_ = std::move(out->statuses);
   if (out && out->undo) undo_.push_back(std::move(out->undo));  // also if it was cancelled too late
+  if (out && out->via_types_changed && tech_) {
+    auto t = std::make_shared<TechInfo>(*tech_);
+    t->via_types = design_->via_types();
+    tech_ = std::move(t);
+  }
   if (out && st == JobState::Done) {
     if (out->placement) placement_ = std::make_shared<PlacementResult>(*out->placement);
     if (out->legalize) legalize_ = std::make_shared<LegalizeStepResult>(*out->legalize);

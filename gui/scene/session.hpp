@@ -38,6 +38,7 @@
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/qor/qor.hpp"
+#include "hermes/route/via_generator.hpp"
 #include "hermes/timing/sta.hpp"
 
 namespace hermes::gui {
@@ -77,6 +78,7 @@ struct TaskOutput {
   std::shared_ptr<const StoredWires> statuses;  ///< As routes, after every task. Null: all global.
   /// How to take back what the task did (start_undoable()).
   std::shared_ptr<UndoStep> undo;
+  bool via_types_changed = false;  ///< tech() gets the design's new table.
   /// Logged (channel "cmd") and shown in the console when the task ends.
   std::string summary;
 };
@@ -150,6 +152,8 @@ class Session {
   bool start_delete(DeleteKind kind, DeleteTarget target, std::string* why = nullptr);
   /// Sets or reports the status of wires (wire_status_design()).
   bool start_wire_status(WireStatusRequest req, std::string* why = nullptr);
+  /// Makes via types from the design rules (generate_vias()).
+  bool start_generate_vias(ViaGenerateRequest req, std::string* why = nullptr);
   /// The full flow (place, route, timing, QoR) on the session's engines.
   bool start_flow(const FlowOptions& opts, std::string* why = nullptr);
   /// The QoR report, with the options in config().

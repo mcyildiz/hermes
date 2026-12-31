@@ -1360,6 +1360,60 @@ struct ClickView : StubView {
   std::optional<std::pair<Id, std::uint32_t>> clicked() const override { return wire; }
 };
 
+// Made at load, by command, and not at all.
+void test_generate_vias() {
+  const auto dir = std::filesystem::temp_directory_path() / ("hermes_gui_vias_" + std::to_string(getpid()));
+  std::filesystem::create_directories(dir);
+  const std::string path = (dir / "t.hdb").string();
+  {
+    Design d = small(300);
+    RoutingLayer a, b;
+    a.name = "A", b.name = "B", b.dir = LayerDir::Vertical;
+    a.width = b.width = 100;
+    d.set_routing_layers({a, b});
+    auto types = std::make_shared<ViaTypes>();
+    CutLayer c{"V1", 0, 1, 6.0, {}};
+    c.rules.width = 100;
+    c.rules.spacings.push_back({.spacing = 120});
+    c.rules.enclosures.push_back({.a = 20});
+    types->set_cut_layers({c});
+    d.set_via_types(types);
+    io::save_design(d, path);
+  }
+  Session s;
+  ClickView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  const auto run = [&](std::vector<std::string> lines) {
+    ScriptRunner sr;
+    sr.add(lines);
+    run_script(sr, ctx, reg);
+    return !sr.failed();
+  };
+  log::set_level("", log::Level::Info);
+  const auto count = [&] { return s.tech()->via_types->size(); };
+  Config off = s.config();
+  off.set("via.user.generate_at_load", "false", "test");
+  s.set_config(off);
+  CHECK(s.open(path));
+  s.wait();
+  CHECK(count() == 0);
+  const auto before = s.tech();
+  CHECK(run({"generate_vias V1 max_cuts=1"}) && count() == 4 && before->via_types->size() == 0);
+  CHECK(run({"generate_vias"}) && count() == 12);  // 1x1, 2x1 and 1x2, two ways on both layers
+  bool told = false;
+  for (const LogLine& l : s.log_lines()) told |= l.text.starts_with("8 via types made now, 4 made before");
+  CHECK(told);
+  for (const char* bad : {"generate_vias V2", "generate_vias class=X", "generate_vias max_cuts=0", "generate_vias grid=3"}) CHECK(!run({bad}));
+  CHECK(count() == 12);
+  off.set("via.user.generate_at_load", "true", "test");
+  s.set_config(off);
+  CHECK(s.open(path));
+  s.wait();
+  CHECK(count() == 12);
+  std::filesystem::remove_all(dir);
+}
+
 void test_wire_status() {
   Session s;
   ClickView v;
@@ -1596,6 +1650,7 @@ int main() {
       {"obstruction_layer", test_obstruction_layer},
       {"layer_info", test_layer_info},
       {"via_types_report", test_via_types_report},
+      {"generate_vias", test_generate_vias},
       {"fractional_width", test_fractional_width},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},

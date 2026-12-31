@@ -1094,6 +1094,25 @@ CommandRegistry::CommandRegistry() {
          std::string s = via_type_report(*t, dbu_per_um(c.session), a.size() > 1 ? a[1] : std::string());
          return s.empty() ? fail("no cut layer or via type named '" + a[1] + "' (see 'via_types')") : ok(std::move(s));
        }});
+  add({"generate_vias", "[<cut layer>] [class=<cut class>] [max_cuts=N]",
+       "Make via types from the design rules: cut sizes, spacing, enclosures and metal widths. Shows per cut layer the types made and what each rule "
+       "rejected; with a cut layer or class: only those, and every shape tried. A shape that the design has already is not made again. "
+       "Runs by itself when a design is loaded (via.user.generate_at_load)",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         std::vector<std::string> rest = a;
+         ViaGenerateRequest q;
+         if (rest.size() > 1 && rest[1].find('=') == std::string::npos) {
+           q.cut_layer = rest[1];
+           rest.erase(rest.begin() + 1);
+         }
+         StepArgs st;
+         std::string why;
+         if (!parse_step(c, rest, {"max_cuts"}, {"via"}, {"class"}, st, &why)) return fail(why);
+         q.max_cuts = st.cfg.of<ViaOptions>().max_cuts;
+         if (st.has("class")) q.cut_class = st.own["class"];
+         if (!c.session.start_generate_vias(std::move(q), &why)) return fail(why);
+         return ok();
+       }});
   add({"heatmap", "<name>|off", "Show a heatmap overlay (see 'heatmaps')", false,
        [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() < 2) return fail("usage: heatmap <name>|off");

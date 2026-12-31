@@ -502,6 +502,108 @@ ViaTypes parse_via_types_blob(const std::uint8_t* p, std::size_t n) {
   return out;
 }
 
+// Rules for vias: version, grid, rules per cut layer (in the order of
+// via.types), VIARULEs, then the width rules of the routing layers. Written
+// and read by the same function, so the two cannot differ.
+constexpr std::uint32_t kViaRulesVersion = 1;
+
+struct ViaRuleWriter {
+  BlobWriter w;
+  template <class T>
+  void operator()(const T& v) { w.put(v); }
+  void text(const std::string& s) { w.vec(std::vector<char>(s.begin(), s.end())); }
+  template <class T, class F>
+  void list(const std::vector<T>& v, F&& f) {
+    w.put<std::uint64_t>(v.size());
+    for (const T& x : v) f(x);
+  }
+};
+
+struct ViaRuleReader {
+  BlobReader r;
+  template <class T>
+  void operator()(T& v) {
+    if constexpr (std::is_same_v<T, bool>) v = r.get<std::uint8_t>() != 0;
+    else v = r.get<T>();
+  }
+  void text(std::string& s) {
+    std::vector<char> v;
+    r.vec(v);
+    s.assign(v.begin(), v.end());
+  }
+  template <class T, class F>
+  void list(std::vector<T>& v, F&& f) {
+    const std::uint64_t k = r.get<std::uint64_t>();
+    if (k > r.n) throw ParseError("design file: bad via.rules section");
+    v.resize(k);
+    for (T& x : v) f(x);
+  }
+};
+
+template <class IO, class Rules>
+void cut_rules_io(IO& io, Rules& r) {
+  io(r.width);
+  io.list(r.classes, [&](auto& c) { io.text(c.name), io(c.width), io(c.length), io(c.cuts), io(c.turn); });
+  io.list(r.spacings, [&](auto& s) { io(s.spacing), io(s.centers), io(s.between), io(s.adjacent), io(s.within), io(s.min_area); });
+  io.list(r.tables, [&](auto& t) {
+    const auto key = [&](auto& k) { io(k.cut_class), io(k.edge); };
+    const auto value = [&](auto& v) { io(v); };
+    io(t.between), io(t.centers), io(t.prl);
+    io.list(t.cols, key), io.list(t.rows, key);
+    io.list(t.apart, value), io.list(t.facing, value);
+  });
+  io.list(r.enclosures, [&](auto& e) {
+    io(e.kind), io(e.cut_class), io(e.below), io(e.above), io(e.a), io(e.b), io(e.eol_width), io(e.min_width), io(e.min_length);
+  });
+  io.list(r.line_ends, [&](auto& e) { io(e.cut_class), io(e.below), io(e.above), io(e.width), io(e.reach); });
+  io.list(r.not_applied, [&](auto& n) { io.text(n); });
+}
+
+template <class IO, class Rule>
+void via_rule_io(IO& io, Rule& r) {
+  io.text(r.name), io(r.is_default), io(r.cut_layer), io(r.cut), io(r.pitch_x), io(r.pitch_y);
+  for (auto& m : r.metal) io(m.layer), io(m.a), io(m.b), io(m.min_width), io(m.max_width);
+}
+
+template <class IO, class Layer>
+void metal_rules_io(IO& io, Layer& l) {
+  const auto value = [&](auto& v) { io(v); };
+  io(l.min_width), io(l.max_width);
+  io.list(l.width_table, value), io.list(l.wrong_way_width_table, value);
+  io.list(l.min_cuts, [&](auto& m) { io(m.cuts), io(m.width), io(m.from_below), io(m.from_above); });
+}
+
+std::vector<std::uint8_t> via_rules_blob(const ViaTypes& types, std::span<const RoutingLayer> layers) {
+  ViaRuleWriter io;
+  io(kViaRulesVersion);
+  io(types.grid());
+  io(static_cast<std::uint64_t>(types.cut_layers().size()));
+  for (const CutLayer& c : types.cut_layers()) cut_rules_io(io, c.rules);
+  io.list(std::vector<ViaRule>(types.rules().begin(), types.rules().end()), [&](const ViaRule& r) { via_rule_io(io, r); });
+  io(static_cast<std::uint64_t>(layers.size()));
+  for (const RoutingLayer& l : layers) metal_rules_io(io, l);
+  return std::move(io.w.b);
+}
+
+/// A section of a newer hermes is skipped: the file then has no rules.
+void parse_via_rules_blob(const std::uint8_t* p, std::size_t n, ViaTypes& types, std::vector<RoutingLayer>& layers) {
+  ViaRuleReader io{{p, n}};
+  if (io.r.get<std::uint32_t>() != kViaRulesVersion) return;
+  types.set_grid(io.r.get<Dbu>());
+  std::vector<CutLayer> cuts(types.cut_layers().begin(), types.cut_layers().end());
+  const auto same = [&](std::size_t k) {
+    if (io.r.get<std::uint64_t>() != k) throw ParseError("design file: bad via.rules section");
+  };
+  same(cuts.size());
+  for (CutLayer& c : cuts) cut_rules_io(io, c.rules);
+  types.set_cut_layers(std::move(cuts));
+  std::vector<ViaRule> rules;
+  io.list(rules, [&](ViaRule& r) { via_rule_io(io, r); });
+  types.set_rules(std::move(rules));
+  same(layers.size());
+  for (RoutingLayer& l : layers) metal_rules_io(io, l);
+}
+
 std::vector<std::uint8_t> master_shapes_blob(const MasterShapes& m) {
   BlobWriter w;
   w.put<std::uint64_t>(m.masters.size());
@@ -828,6 +930,7 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
   }
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
   if (d.via_types()) s.push_back(out_blob("via.types", via_types_blob(*d.via_types())));
+  if (d.via_types()) s.push_back(out_blob("via.rules", via_rules_blob(*d.via_types(), d.routing_layers())));
   if (const PgNetwork* pg = d.pg().get()) {
     s.push_back(out_blob("pg.info", pg_blob(*pg, d.via_types().get())));
     const std::span<const PgNetwork::Wire> w = pg->wires;
@@ -1388,7 +1491,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   par::parallel_for_each(0, prepares.size(), [&](std::size_t i) { prepares[i](); });
   for (const auto& [tag, L] : layout) {
     if (!sinks.count(tag) && tag != "meta" && tag != "route.grid" && tag != "route.layers" && tag != "route.rules" &&
-        tag != "pg.info" && tag != "via.types" && tag.rfind("x.", 0) != 0) {
+        tag != "pg.info" && tag != "via.types" && tag != "via.rules" && tag.rfind("x.", 0) != 0) {
       HLOG_VERBOSE(lg_hdb, "{}: skipping unknown section '{}' (written by a newer hermes?)", path, tag);
     }
   }
@@ -1501,7 +1604,14 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     if (layout.count("via.types")) {
       const auto b = read_whole("via.types");
       try {
-        d.set_via_types(std::make_shared<const ViaTypes>(parse_via_types_blob(b.data(), b.size())));
+        auto types = std::make_shared<ViaTypes>(parse_via_types_blob(b.data(), b.size()));
+        if (layout.count("via.rules")) {
+          const auto b2 = read_whole("via.rules");
+          std::vector<RoutingLayer> layers(d.routing_layers().begin(), d.routing_layers().end());
+          parse_via_rules_blob(b2.data(), b2.size(), *types, layers);
+          d.set_routing_layers(std::move(layers));
+        }
+        d.set_via_types(std::move(types));
       } catch (const std::invalid_argument& e) {
         throw ParseError(path + ": " + e.what());
       }

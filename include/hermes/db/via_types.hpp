@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "hermes/core/types.hpp"
+#include "hermes/db/cut_rules.hpp"
 
 namespace hermes {
 
@@ -29,6 +30,7 @@ struct CutLayer {
   /// none, e.g. poly or diffusion below the contacts.
   std::int32_t below = -1, above = -1;
   double resistance = -1.0;  ///< Of one cut, ohm (RESISTANCE); negative = not given.
+  CutRules rules;
   bool operator==(const CutLayer&) const = default;
 };
 
@@ -62,6 +64,7 @@ struct ViaType {
   std::int32_t lower() const { return end_layer(true); }
   std::int32_t upper() const { return end_layer(false); }
   /// Same cuts and metal, whatever the name. The order of the shapes counts.
+  /// See ViaTypes::find_shape() for any order.
   bool same_shape(const ViaType& o) const { return cut_layer == o.cut_layer && cuts == o.cuts && pads == o.pads; }
   bool operator==(const ViaType&) const = default;
 
@@ -79,6 +82,12 @@ class ViaTypes {
   std::span<const CutLayer> cut_layers() const { return cut_layers_; }
   std::int32_t find_cut_layer(std::string_view name) const;
   void set_cut_layers(std::vector<CutLayer> layers) { cut_layers_ = std::move(layers); }
+  /// VIARULE ... GENERATE of the LEF.
+  std::span<const ViaRule> rules() const { return rules_; }
+  void set_rules(std::vector<ViaRule> rules) { rules_ = std::move(rules); }
+  /// Shapes have their corners on multiples of this (MANUFACTURINGGRID), DBU; 0 = not given.
+  Dbu grid() const { return grid_; }
+  void set_grid(Dbu g) { grid_ = g; }
 
   std::size_t size() const { return types_.size(); }
   bool empty() const { return types_.empty() && cut_layers_.empty(); }
@@ -86,6 +95,9 @@ class ViaTypes {
   const ViaType& operator[](std::int32_t i) const { return types_[static_cast<std::size_t>(i)]; }
   /// Number of the type with this name in orientation N; -1: none.
   std::int32_t find(std::string_view name) const;
+  /// Number of the first type with the same cuts and metal in any order,
+  /// whatever its name; -1: none.
+  std::int32_t find_shape(const ViaType& t) const;
   /// Appends a type and returns its number. Of several with one name, find()
   /// gives the first.
   std::int32_t add(ViaType t);
@@ -104,6 +116,8 @@ class ViaTypes {
   };
   std::vector<CutLayer> cut_layers_;
   std::vector<ViaType> types_;
+  std::vector<ViaRule> rules_;
+  Dbu grid_ = 0;
   std::unordered_map<std::string, std::int32_t, Hash, std::equal_to<>> by_name_;
 };
 

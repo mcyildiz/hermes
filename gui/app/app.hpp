@@ -7,8 +7,10 @@
 
 #include <chrono>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -17,20 +19,13 @@
 #include "gui/scene/commands.hpp"
 #include "gui/scene/layers.hpp"
 #include "gui/scene/scene.hpp"
+#include "gui/scene/selection.hpp"
 #include "gui/scene/session.hpp"
 #include "gui/scene/worker.hpp"
 
 struct ImFont;
 
 namespace hermes::gui {
-
-struct Selection {
-  PickResult::Kind kind = PickResult::Kind::None;
-  Id id = kInvalidId;
-  std::int32_t part = -1;   ///< PickResult::part.
-  bool empty() const { return kind == PickResult::Kind::None; }
-  bool operator==(const Selection&) const = default;
-};
 
 struct HeatmapEntry {
   std::string name;   ///< Shown in the UI ("Cell density (live)", "congestion.M3.util", ...).
@@ -81,6 +76,9 @@ class App final : public ViewApi {
   bool select_cell(std::string_view name, bool zoom, std::string* why) override;
   bool select_net(std::string_view name, bool zoom, std::string* why) override;
   void clear_selection() override;
+  std::uint64_t change_selection(SelectionRequest r) override;
+  std::optional<SelectionReply> selection_reply(std::uint64_t ticket) override;
+  std::shared_ptr<const SelectionSet> selected() const override;
   bool set_heatmap(std::string_view name, std::string* why) override;
   std::string heatmap_list() const override;
   bool screenshot(const std::string& path, std::string* why) override;
@@ -116,7 +114,14 @@ class App final : public ViewApi {
   bool show_chat = false;
   std::size_t chat_seen = 0;       ///< Transcript entries mirrored to the console.
   LayerSet layers;
+  /// The selected object, if it is one. Several are in `several`, and then
+  /// `selection` is empty.
   Selection selection, hover;
+  std::shared_ptr<const SelectionSet> several;
+  SelectionTotals several_totals;
+  /// Of the highlight of `several`: nets over its limits.
+  std::size_t nets_without_wires = 0, nets_without_lines = 0;
+  bool selecting() const { return sel_worker_->busy(); }
   /// Show only wires of nets with a non-default routing rule, at any zoom.
   bool ndr_only = false;
   void set_ndr_only(bool on);
@@ -186,12 +191,17 @@ class App final : public ViewApi {
   /// Marks the start of a continuous move for B / Backspace (back).
   void remember_view();
   void select(Selection s, bool zoom = false);
-  /// A click at world point p: picks the object there and selects it.
-  void click(Point p);
+  /// A click at world point p: picks the object there and selects it, or
+  /// (add: a Shift-click) adds it to the selection or takes it out.
+  void click(Point p, bool add = false);
+  /// Adds an object to the selection or takes it out.
+  void toggle(const Selection& s);
+  /// Selects what is shown and can be picked in a box.
+  std::uint64_t select_box(const Rect& r, bool add);
   /// animate: a short ease (mouse/keys); scripts and commands jump.
   void zoom_to_selection(bool animate = false);
   void fit_view(bool animate);
-  /// Rubber band being dragged: 0 = left (Shift, or drawing the region), 1 = right, -1 = none.
+  /// Rubber band being dragged: 0 = left (Shift, Option/Alt, or drawing the region), 1 = right, -1 = none.
   int box_button() const;
   std::string describe(const Selection& s) const;
   /// The rectangle of a selected power/ground shape or obstruction.
@@ -223,6 +233,12 @@ class App final : public ViewApi {
   void upload_scene();
   void upload_detail();
   void update_selection_geometry();
+  void update_several_geometry();
+  /// Changes of the selection that the worker finished.
+  void take_selection_replies();
+  void set_selection(const SelectionWorker::Set& set);
+  /// Drops changes that did not finish: something else was selected.
+  void cancel_selection_changes();
   void request_detail_if_needed();
   /// What clicking on a picked object selects. The one place to change when
   /// a click on a wire should select something other than the whole net.
@@ -234,6 +250,7 @@ class App final : public ViewApi {
 
   std::unique_ptr<Renderer> renderer_;
   std::unique_ptr<SceneWorker> worker_;
+  std::unique_ptr<SelectionWorker> sel_worker_;
   std::function<void()> wakeup_;
   ViewXform view_;
   /// Camera (center + scale) for view history and eased moves.
@@ -278,8 +295,27 @@ class App final : public ViewApi {
   Selection sel_built_;
   std::uint64_t sel_version_ = 0;
   std::shared_ptr<const RouteShapes> sel_routes_;
+  // Selection of several objects: what the highlight was asked for, and what
+  // is known of the one that is drawn.
+  SelectionWorker::Set asked_set_;
+  std::uint64_t asked_version_ = 0;
+  std::shared_ptr<const RouteShapes> asked_routes_;
+  Rect asked_window_;
+  bool cells_in_window_ = false, rects_complete_ = true;
+  Rect rects_window_;
+  std::weak_ptr<const ScalarImage> selected_image_;
+  // Tickets of commands: without an answer yet, and answers not fetched yet.
+  std::set<std::uint64_t> sel_waiting_;
+  std::map<std::uint64_t, SelectionReply> sel_replies_;
+  std::uint64_t box_ticket_ = 0;  ///< Of the last box drawn with the mouse.
+  struct Finishing {
+    std::string line;
+    CommandResult result;
+  };
+  std::deque<Finishing> finishing_;  ///< Commands run at once whose outcome comes later.
   // Interaction.
-  bool left_down_ = false, panning_ = false, box_zoom_ = false, region_box_ = false;
+  bool left_down_ = false, panning_ = false, box_zoom_ = false, region_box_ = false, select_box_ = false;
+  bool shift_down_ = false;       ///< Shift was down when the left button went down.
   bool right_down_ = false, right_box_ = false;
   double rdown_x_ = 0, rdown_y_ = 0;
   double down_x_ = 0, down_y_ = 0, last_x_ = 0, last_y_ = 0;

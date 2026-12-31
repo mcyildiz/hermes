@@ -190,6 +190,7 @@ if(HERMES_BUILD_GUI OR HERMES_BUILD_TESTS OR HERMES_BUILD_APPS OR HERMES_BUILD_P
     gui/scene/layer_info.cpp
     gui/scene/layer_usage.cpp
     gui/scene/scene.cpp
+    gui/scene/selection.cpp
     gui/scene/session.cpp
     gui/scene/worker.cpp
     gui/scene/commands.cpp

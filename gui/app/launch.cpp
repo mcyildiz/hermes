@@ -99,7 +99,7 @@ void handle_input(App& app, float sc) {
   if (!io.WantCaptureMouse) {
     if (ImGui::IsMouseClicked(0)) app.on_mouse_button(0, true, mx, my, mods);
     if (ImGui::IsMouseClicked(1)) app.on_mouse_button(1, true, mx, my, mods);
-    if (ImGui::IsMouseDoubleClicked(0)) app.zoom_to_selection(true);
+    if (ImGui::IsMouseDoubleClicked(0) && !io.KeyShift && !io.KeyAlt) app.zoom_to_selection(true);
     if (io.MouseWheel != 0 || io.MouseWheelH != 0)
       app.on_scroll(io.MouseWheelH, io.MouseWheel, mx, my, mods, platform_last_scroll_precise());
     if (pinch != 0) app.on_pinch(pinch, mx, my);

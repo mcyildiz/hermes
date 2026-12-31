@@ -24,6 +24,7 @@
 #include "gui/scene/layer_usage.hpp"
 #include "gui/scene/line_reader.hpp"
 #include "gui/scene/scene.hpp"
+#include "gui/scene/selection.hpp"
 #include "gui/scene/session.hpp"
 #include "gui/scene/worker.hpp"
 #include "hermes/db/geometry.hpp"
@@ -707,6 +708,175 @@ void test_session_open_hdb() {
   std::filesystem::remove_all(dir);
 }
 
+// Several selected objects: names, wildcards, regions, adding and removing.
+void test_selection_changes() {
+  CHECK(wildcard_match("clk_12", "clk*") && wildcard_match("clk", "clk*") && !wildcard_match("aclk", "clk*"));
+  CHECK(wildcard_match("d[3]", "d[?]") && !wildcard_match("d3", "d[3]") && wildcard_match("a*b", "a*b"));
+  CHECK(wildcard_match("abcabd", "*abd") && !wildcard_match("ab", "ab?"));
+  Design d = small(2000);
+  auto snap = snap_of(d);
+  using Op = SelectionRequest::Op;
+  SelectionSet now;
+  std::string why;
+  const auto change = [&](Op op, bool nets, std::vector<std::string> names, std::optional<Rect> region = {}) {
+    SelectionRequest r;
+    r.op = op;
+    r.nets = nets;
+    r.names = std::move(names);
+    r.region = region;
+    auto s = change_selection(*snap, nullptr, now, r, &why);
+    if (s) now = *s;
+    return s.has_value();
+  };
+  CHECK(change(Op::Replace, false, {"u3", "u1", "u2", "u1"}));
+  CHECK(now.cells == (std::vector<Id>{snap->find_cell("u1"), snap->find_cell("u2"), snap->find_cell("u3")}));
+  CHECK(change(Op::Add, true, {std::string(snap->net_name(5))}) && now.size() == 4);
+  CHECK(now.contains({PickResult::Kind::Net, 5}) && !now.contains({PickResult::Kind::Net, 6}));
+  CHECK(now.at(3) == (Selection{PickResult::Kind::Net, 5}) && now.at(4).empty());
+  // An error changes nothing and names what is missing.
+  const SelectionSet kept = now;
+  CHECK(!change(Op::Replace, false, {"u1", "nope", "zip"}) && why.find("'nope', 'zip'") != std::string::npos);
+  CHECK(!change(Op::Replace, false, {"u1*", "zz*"}) && why.find("'zz*'") != std::string::npos);
+  CHECK(now == kept);
+  CHECK(change(Op::Remove, false, {"u1", "u7"}) && now.cells.size() == 2 && now.nets.size() == 1);
+  // Overlapping patterns, against a plain count.
+  CHECK(change(Op::Replace, false, {"u1*", "u12*", "u5"}));
+  std::size_t n = 0;
+  for (Id i = 0; i < static_cast<Id>(snap->num_cells()); ++i) n += snap->cell_name(i).starts_with("u1") || snap->cell_name(i) == "u5";
+  CHECK(n > 100 && now.cells.size() == n && now.nets.empty());
+  // A region: wholly inside only.
+  const Rect die = snap->die();
+  const Rect half{die.xlo, die.ylo, die.center().x, die.yhi};
+  const auto in = [&](const Rect& r) { return r.xlo >= half.xlo && r.ylo >= half.ylo && r.xhi <= half.xhi && r.yhi <= half.yhi; };
+  CHECK(change(Op::Replace, false, {}, half));
+  n = 0;
+  for (Id i = 0; i < static_cast<Id>(snap->num_cells()); ++i) n += in(snap->cell(i).bbox());
+  CHECK(n > 0 && n < snap->num_cells() && now.cells.size() == n);
+  CHECK(change(Op::Replace, true, {}, half));
+  n = 0;
+  for (Id i = 0; i < static_cast<Id>(snap->num_nets()); ++i) n += !snap->net_pins(i).empty() && in(snap->net_bbox(i));
+  CHECK(n > 0 && now.nets.size() == n && now.cells.empty());
+
+  // A box drawn with the mouse honors what is shown and can be picked.
+  SelectionRequest box;
+  box.region = half;
+  box.box = SelectionRequest::Box{};
+  const auto all = change_selection(*snap, nullptr, {}, box, &why);
+  CHECK(all && !all->cells.empty() && all->nets.empty());
+  box.box->layers[LayerSet::kStdCells].selectable = false;
+  const auto macros = change_selection(*snap, nullptr, {}, box, &why);
+  CHECK(macros && macros->cells.size() < all->cells.size());
+  for (Id i : macros->cells) CHECK(snap->cell(i).is_macro);
+  box.box->layers[LayerSet::kMacros].visible = false;
+  CHECK(change_selection(*snap, nullptr, {}, box, &why)->cells.empty());
+
+  // Toggle twice: as before. Metal shapes, too.
+  SelectionRequest tog;
+  tog.op = Op::Toggle;
+  tog.objects = {{PickResult::Kind::Cell, 1}, {PickResult::Kind::Pg, 4, -1}};
+  const SelectionSet one = make_selection_set({PickResult::Kind::Cell, 1});
+  const auto t1 = change_selection(*snap, nullptr, one, tog, &why);
+  CHECK(t1 && t1->cells.empty() && t1->metal.size() == 1);
+  CHECK(*change_selection(*snap, nullptr, *t1, tog, &why) == one);
+
+  // Totals, and objects that are gone.
+  SelectionSet some;
+  some.cells = {1, 2, 3};
+  some.nets = {4};
+  const SelectionTotals t = selection_totals(*snap, nullptr, some);
+  double area = 0;
+  for (Id i : some.cells) area += static_cast<double>(snap->cell(i).bbox().area());
+  CHECK(t.std_cells + t.macros == 3 && t.std_area + t.macro_area == area && t.nets == 1 && t.net_pins == snap->net_pins(4).size());
+  const auto set = std::make_shared<const SelectionSet>(some);
+  CHECK(drop_removed(*snap, set) == set);
+  Design e = d;
+  e.remove_cell(2);
+  const auto left = drop_removed(*snap_of(e), set);
+  CHECK(left->cells == (std::vector<Id>{1, 3}) && left->nets == some.nets);
+}
+
+// The highlight of many objects stays within its limits and says what is missing.
+void test_selection_highlight() {
+  Design d = small(3000);
+  FlowEngines eng;
+  global_route_design(d, eng, RouteMode::Full, nullptr);
+  const auto routes = eng.router.shapes(d);
+  auto sc = build_scene(snap_of(d), {});
+  SelectionSet set;
+  for (Id i = 0; i < static_cast<Id>(d.num_cells()); ++i) set.cells.push_back(i);
+  for (Id i = 0; i < static_cast<Id>(d.num_nets()); ++i) set.nets.push_back(i);
+  const Rect die = sc->die;
+  auto h = build_highlight(*sc, routes.get(), nullptr, set, die);
+  CHECK(h.rects.size() == set.cells.size() && !h.cells_in_window && !h.image && h.wires.size() == routes->num_wires());
+  CHECK(h.nets_without_wires == 0 && h.nets_without_lines == 0);
+  HighlightLimits lim;
+  lim.cells = 500;
+  lim.wires = 1000;
+  h = build_highlight(*sc, routes.get(), nullptr, set, die, lim);
+  CHECK(h.cells_in_window && !h.rects_complete && h.rects.empty() && h.image);
+  double area = 0, sum = 0;
+  for (Id i : set.cells) area += static_cast<double>(d.cell(i).bbox().overlap_area(die));
+  for (float v : h.image->values) sum += v;
+  sum *= static_cast<double>(die.width()) / h.image->w * static_cast<double>(die.height()) / h.image->h;
+  CHECK(std::abs(sum / area - 1) < 0.01);
+  CHECK(h.wires.size() <= 1000 && h.nets_without_wires > 0);
+  // Close up: the cells there, one by one.
+  const Rect near{die.xlo, die.ylo, die.xlo + die.width() / 6, die.ylo + die.height() / 6};
+  h = build_highlight(*sc, routes.get(), nullptr, set, near, lim, h.image);
+  std::size_t n = 0;
+  for (Id i : set.cells) n += d.cell(i).bbox().overlaps(near);
+  CHECK(h.rects_complete && h.rects.size() == n && n > 0);
+  // Not routed: fly lines, at most as many as allowed.
+  lim.lines = 300;
+  h = build_highlight(*sc, nullptr, nullptr, set, die, lim);
+  CHECK(h.wires.empty() && !h.lines.empty() && h.lines.size() <= 300 && h.nets_without_lines > 0);
+}
+
+// Requests build on each other in order; nothing blocks; cancel drops them.
+void test_selection_worker() {
+  Design d = small(20000);
+  auto snap = snap_of(d);
+  SelectionWorker w;
+  const auto wait = [&](std::size_t n) {
+    std::vector<SelectionWorker::Reply> all;
+    for (int k = 0; k < 5000 && all.size() < n; ++k) {
+      for (auto& r : w.take_replies()) all.push_back(std::move(r));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return all;
+  };
+  using Op = SelectionRequest::Op;
+  const auto req = [](Op op, std::string name) {
+    SelectionRequest r;
+    r.op = op;
+    r.names = {std::move(name)};
+    return r;
+  };
+  const auto a = w.change(req(Op::Replace, "u1*"), nullptr, snap, nullptr);
+  w.change(req(Op::Add, "nope"), nullptr, snap, nullptr);
+  const auto b = w.change(req(Op::Remove, "u10*"), nullptr, snap, nullptr);
+  CHECK(w.busy());
+  const auto r = wait(3);
+  CHECK(r.size() == 3 && r[0].ticket == a && r[2].ticket == b);
+  if (r.size() == 3) {
+    CHECK(r[0].ok && !r[1].ok && !r[1].set && r[2].ok);
+    CHECK(r[2].set->size() < r[0].set->size() && !r[2].set->empty());
+    CHECK(r[2].totals.std_cells + r[2].totals.macros == r[2].set->size());
+  }
+  CHECK(!w.busy());
+  w.change(req(Op::Replace, "u*"), nullptr, snap, nullptr);
+  w.cancel();
+  CHECK(!w.busy());
+  const auto c = w.change(req(Op::Replace, "u2*"), nullptr, snap, nullptr);
+  const auto r2 = wait(1);
+  CHECK(r2.size() == 1 && r2[0].ticket == c && r2[0].ok);
+  auto sc = build_scene(snap, {});
+  if (!r2.empty()) w.request_view(r2[0].set, sc, nullptr, nullptr, sc->die);
+  std::shared_ptr<const SelectionWorker::View> v;
+  for (int k = 0; k < 5000 && !v; ++k, std::this_thread::sleep_for(std::chrono::milliseconds(1))) v = w.take_view();
+  CHECK(v && v->set == r2[0].set && v->alive == v->set && v->highlight.rects.size() == v->set->size());
+}
+
 struct StubView : ViewApi {
   std::map<std::string, int> layers;
   bool quit = false;
@@ -1102,6 +1272,9 @@ int main() {
       {"worker_latest_wins", test_worker_latest_wins},
       {"session_flow_nonblocking", test_session_flow_nonblocking},
       {"session_open_hdb", test_session_open_hdb},
+      {"selection_changes", test_selection_changes},
+      {"selection_highlight", test_selection_highlight},
+      {"selection_worker", test_selection_worker},
       {"commands", test_commands},
       {"step_commands", test_step_commands},
       {"region_commands", test_region_commands},

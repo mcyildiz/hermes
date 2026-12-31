@@ -7,9 +7,12 @@
 #include <format>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <utility>
 
 #include "gui/scene/layer_info.hpp"
+#include "gui/scene/selection.hpp"
 #include "gui/scene/session.hpp"
 #include "hermes/io/ispd_gr.hpp"
 #include "hermes/log/log_options.hpp"
@@ -318,6 +321,36 @@ std::string legalize_text(const LegalizeStepResult& r, double dbu_per_um) {
                      r.legal ? "legal" : "NOT legal: " + r.violation, r.seconds);
 }
 
+/// Names of cells or nets in a step's argument: a,b,c; "selected" stands for
+/// the selected ones.
+bool parse_objects(const CommandContext& c, const std::string& list, bool nets, std::vector<Id>& ids, std::string* why) {
+  const auto snap = c.session.snapshot();
+  if (!snap) {
+    *why = "no design loaded";
+    return false;
+  }
+  const char* kind = nets ? "net" : "cell";
+  std::stringstream ss(list);
+  for (std::string n; std::getline(ss, n, ',');) {
+    if (n == "selected") {
+      const auto set = c.view.selected();
+      if (!set || (nets ? set->nets : set->cells).empty()) {
+        *why = std::format("no {} is selected", kind);
+        return false;
+      }
+      const auto& v = nets ? set->nets : set->cells;
+      ids.insert(ids.end(), v.begin(), v.end());
+      continue;
+    }
+    ids.push_back(nets ? snap->find_net(n) : snap->find_cell(n));
+    if (ids.back() == kInvalidId) {
+      *why = std::format("no {} named '{}'", kind, n);
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Starts place / global_place in a region.
 bool start_region_place(CommandContext& c, const PlacerOptions& p, const Config& cfg, const Rect& region, bool route,
                         std::string* why) {
@@ -337,6 +370,19 @@ bool start_region_place(CommandContext& c, const PlacerOptions& p, const Config&
 }
 
 }  // namespace
+
+CommandResult selection_result(ViewApi& v, std::uint64_t ticket) {
+  auto reply = std::make_shared<std::optional<ViewApi::SelectionReply>>(v.selection_reply(ticket));
+  const auto result = [reply] { return CommandResult{(*reply)->ok, (*reply)->text, {}, {}}; };
+  if (*reply) return result();
+  CommandResult c;
+  c.wait_until = [&v, ticket, reply] {
+    if (!*reply) *reply = v.selection_reply(ticket);
+    return reply->has_value();
+  };
+  c.finish = result;
+  return c;
+}
 
 std::string region_text(const Rect& r, double s) {
   return std::format("{:.10g},{:.10g},{:.10g},{:.10g}", static_cast<double>(r.xlo) / s, static_cast<double>(r.ylo) / s,
@@ -526,8 +572,8 @@ CommandRegistry::CommandRegistry() {
          return ok("legalization started in the background" + keep_options(c, st) + in_region(region, s));
        }});
 
-  add({"incremental_place", "[cells=NAME[,NAME...]] [wirelength=0|1] [region=x0,y0,x1,y1]",
-       "Legal places for the listed cells and for every std cell that is not legal now (moved, resized, new, or under a macro), near where they are. "
+  add({"incremental_place", "[cells=NAME[,NAME...]|selected] [wirelength=0|1] [region=x0,y0,x1,y1]",
+       "Legal places for the listed cells (cells=selected: the selected ones) and for every std cell that is not legal now (moved, resized, new, or under a macro), near where they are. "
        "Only cells near them move, too (wirelength=0: only as far as needed); with region (microns; or 'region set') nothing outside it. Keeps global "
        "routes; the next global_route is incremental",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
@@ -540,15 +586,7 @@ CommandRegistry::CommandRegistry() {
          if (!step_region(c.session, st, region, &why)) return fail(why);
          if (region) o.fence = *region;
          std::vector<Id> cells;
-         if (st.has("cells")) {
-           auto snap = c.session.snapshot();
-           if (!snap) return fail("no design loaded");
-           std::stringstream ss(st.own["cells"]);
-           for (std::string n; std::getline(ss, n, ',');) {
-             cells.push_back(snap->find_cell(n));
-             if (cells.back() == kInvalidId) return fail("no cell named '" + n + "'");
-           }
-         }
+         if (st.has("cells") && !parse_objects(c, st.own["cells"], false, cells, &why)) return fail(why);
          if (!c.session.start_task(
                  "incremental placement",
                  [o, s, cells](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
@@ -680,10 +718,10 @@ CommandRegistry::CommandRegistry() {
          return ok("timing started in the background" + keep_options(c, st));
        }});
 
-  add({"layer_adherence", "[nets=N] [net=NAME] [climb=UM]",
+  add({"layer_adherence", "[nets=N] [net=NAME[,NAME...]|selected] [climb=UM]",
        "How well the global routes keep nets with a range of layers on them: per group of layers, and for the N nets (20) that lose the most delay "
        "(without a timing engine: the most wire). kept = share of the wire on the layers; from driver = share that the signal reaches before the "
-       "first loss. net= shows every sink of one net. Wire closer than climb (two GCells) to a pin is not a loss",
+       "first loss. net= shows every sink of the listed nets (selected: of the selected ones, at most 50). Wire closer than climb (two GCells) to a pin is not a loss",
        false, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
@@ -695,13 +733,19 @@ CommandRegistry::CommandRegistry() {
          } catch (const std::exception&) {
            return fail("nets= and climb= take a number");
          }
-         if (st.has("net")) o.net = st.own["net"];
+         std::vector<Id> nets;
+         if (st.has("net") && !parse_objects(c, st.own["net"], true, nets, &why)) return fail(why);
+         constexpr std::size_t kMaxNets = 50;
+         const std::size_t more = nets.size() > kMaxNets ? nets.size() - kMaxNets : 0;
+         nets.resize(nets.size() - more);
+         o.nets = nets;
          if (!c.session.start_task(
                  "layer adherence",
-                 [cfg = st.cfg, o](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+                 [cfg = st.cfg, o, more](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
                    set_timing(eng, cfg);
                    ctl.begin_stage("layer adherence", 0.0, 1.0);
                    out.summary = layer_adherence_design(d, eng, o, &ctl).text;
+                   if (more) out.summary += std::format("\n... and {} more nets", more);
                  },
                  false, &why))
            return fail(why);
@@ -927,12 +971,40 @@ CommandRegistry::CommandRegistry() {
          r.insert_lines = read_command_file(a[1]);
          return r;
        }});
-  add({"select", "cell|net <name>", "Select a cell or net by name and zoom to it", false,
-       [](CommandContext& c, const std::vector<std::string>& a) {
-         if (a.size() < 3) return fail("usage: select cell|net <name>");
+  add({"select", "[add|remove] cell|net <name> ... [region=x0,y0,x1,y1]",
+       "Select cells or nets by name and zoom to them. Names may have the wildcards * and ?, such as clk*. With region (microns): "
+       "only cells wholly inside, or nets with all pins inside; without names: all of them (select region=... takes cells). add and "
+       "remove change the selection instead of replacing it. Steps take it as cells=selected or net=selected. In the GUI: Shift-click adds or "
+       "removes an object, Option/Alt-drag selects what is shown in a box, with Shift it adds that",
+       false, [](CommandContext& c, const std::vector<std::string>& a) {
+         const auto usage = [] { return fail("usage: select [add|remove] cell|net <name> ... [region=x0,y0,x1,y1]"); };
+         SelectionRequest r;
          std::string why;
-         bool r = a[1] == "net" ? c.view.select_net(a[2], true, &why) : c.view.select_cell(a[2], true, &why);
-         return r ? ok() : fail(why);
+         std::size_t i = 1;
+         if (i < a.size() && (a[i] == "add" || a[i] == "remove"))
+           r.op = a[i++] == "add" ? SelectionRequest::Op::Add : SelectionRequest::Op::Remove;
+         const bool kind = i < a.size() && (a[i] == "cell" || a[i] == "net");
+         if (kind) r.nets = a[i++] == "net";
+         for (; i < a.size(); ++i) {
+           if (!a[i].starts_with("region=")) {
+             r.names.push_back(a[i]);
+             continue;
+           }
+           Rect box;
+           if (r.region) return usage();
+           if (!parse_region(a[i].substr(7), dbu_per_um(c.session), box, &why)) return fail(why);
+           r.region = box;
+         }
+         if ((r.names.empty() && !r.region) || (!kind && !r.names.empty())) return usage();
+         if (r.names.size() == 1 && !r.region && r.op == SelectionRequest::Op::Replace && !has_wildcard(r.names[0]))
+           return (r.nets ? c.view.select_net(r.names[0], true, &why) : c.view.select_cell(r.names[0], true, &why)) ? ok() : fail(why);
+         if (!c.session.snapshot()) return fail("no design loaded");
+         r.zoom = r.op != SelectionRequest::Op::Remove;
+         return selection_result(c.view, c.view.change_selection(std::move(r)));
+       }});
+  add({"selection", "", "Show what is selected", false, [](CommandContext& c, const std::vector<std::string>&) {
+         const std::string t = c.view.selection_text();
+         return ok(t.empty() ? "nothing selected" : t);
        }});
   add({"find", "<name>", "Select a cell, else a net, by name and zoom to it", false,
        [](CommandContext& c, const std::vector<std::string>& a) {
@@ -1061,7 +1133,7 @@ CommandRegistry::CommandRegistry() {
 }
 
 void CommandRegistry::add(Command c) {
-  if (c.name == "help" || c.name == "select" || c.name == "find" || c.name == "clear" || c.name == "zoom" ||
+  if (c.name == "help" || c.name == "select" || c.name == "selection" || c.name == "find" || c.name == "clear" || c.name == "zoom" ||
       c.name == "layer" || c.name == "layers" || c.name == "layer_info" || c.name == "heatmap" || c.name == "heatmaps" || c.name == "info" ||
       c.name == "threads" || c.name == "options" || c.name == "set" || c.name == "reset" ||
       c.name == "read_options" || c.name == "ai" || c.name == "frames" ||
@@ -1124,6 +1196,7 @@ void ScriptRunner::add(const std::vector<std::string>& lines) {
 void ScriptRunner::clear() {
   lines_.clear();
   wait_ = nullptr;
+  finish_ = nullptr;
 }
 
 bool ScriptRunner::check_job(CommandContext& ctx) {
@@ -1145,6 +1218,16 @@ void ScriptRunner::step(CommandContext& ctx, const CommandRegistry& reg, const E
     if (wait_) {
       if (!wait_()) return;
       wait_ = nullptr;
+      if (const auto finish = std::exchange(finish_, nullptr)) {
+        const CommandResult r = finish();
+        if (echo) echo(finish_line_, r);
+        if (!r.ok) {
+          failed_ = true;
+          error_ = r.text;
+          lines_.clear();
+          return;
+        }
+      }
     }
     if (lines_.empty()) {
       check_job(ctx);  // Report a failure of the last job.
@@ -1168,7 +1251,7 @@ void ScriptRunner::step(CommandContext& ctx, const CommandRegistry& reg, const E
     const bool was_busy = ctx.session.busy();
     CommandResult r = reg.run(ctx, line);
     ++run_;
-    if (echo) echo(line, r);
+    if (echo && !r.finish) echo(line, r);
     if (!r.ok) {
       failed_ = true;
       error_ = r.text;
@@ -1177,6 +1260,7 @@ void ScriptRunner::step(CommandContext& ctx, const CommandRegistry& reg, const E
     }
     for (auto it = r.insert_lines.rbegin(); it != r.insert_lines.rend(); ++it) lines_.push_front(*it);
     if (r.wait_until) wait_ = std::move(r.wait_until);
+    if (r.finish) finish_ = std::move(r.finish), finish_line_ = line;
     if (!was_busy && ctx.session.job_pending()) {  // The command started a job (which may have ended already): watch how it ends.
       watch_job_ = true;
       job_serial_ = serial;

@@ -172,16 +172,23 @@ LayerAdherenceStepResult layer_adherence_design(const Design& design, FlowEngine
   }
   if (StaEngine* const sta = eng.sta(design)) sta->update(design);
   const auto meter = eng.adherence(design, opts.climb);
-  if (opts.net.empty()) {
+  std::vector<Id> nets = opts.nets;
+  if (!opts.net.empty()) {
+    nets.push_back(design.find_net(opts.net));
+    if (nets.back() == kInvalidId) throw std::invalid_argument("no net '" + opts.net + "'");
+  }
+  if (nets.empty()) {
     r.report = layer_adherence(design, *meter);
     r.text = layer_adherence_text(design, r.report, opts.count);
   } else {
-    const Id net = design.find_net(opts.net);
-    if (net == kInvalidId) throw std::invalid_argument("no net '" + opts.net + "'");
-    NetAdherence a;
-    if (meter->measure(net, a)) r.report.nets.push_back(a);
     r.report.climb = meter->climb();
-    r.text = layer_adherence_text(design, a);
+    for (const Id net : nets) {
+      NetAdherence a;
+      if (meter->measure(net, a)) r.report.nets.push_back(a);
+      if (!r.text.empty()) r.text += "\n";
+      if (nets.size() > 1 && a.net == kInvalidId) r.text += std::format("net {}: ", design.net_name(net));
+      r.text += layer_adherence_text(design, a);
+    }
   }
   r.seconds = seconds_since(t0);
   return r;

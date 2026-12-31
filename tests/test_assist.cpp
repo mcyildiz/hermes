@@ -201,6 +201,25 @@ void test_tools_read() {
   // View: headless selection is what get_selection reports.
   CHECK(call_tool_blocking(r.tools, r.ctx, "show_in_view", Json::object({{"name", r.cell0()}})).ok);
   CHECK(has(call_tool_blocking(r.tools, r.ctx, "get_selection", Json::object()).text, r.cell0()));
+  // Several objects, by command.
+  gui::CommandContext cc{r.session, r.ctx.view};
+  const auto run = [&](const std::string& l) { return r.ctx.commands.run(cc, l); };
+  const std::string n0(r.session.snapshot()->net_name(0)), n1(r.session.snapshot()->net_name(1));
+  const std::string c1(r.session.snapshot()->cell_name(1));
+  CHECK(has(run("select cell " + r.cell0() + " " + c1).text, "2 cells selected"));
+  CHECK(has(run("select add net " + n0 + " " + n1).text, "2 cells, 2 nets"));
+  CHECK(has(run("selection").text, c1) && has(run("selection").text, n1));
+  CHECK(has(call_tool_blocking(r.tools, r.ctx, "get_selection", Json::object()).text, "2 cells"));
+  CHECK(!run("select cell " + c1 + " nope").ok && r.ctx.view.selected()->size() == 4);
+  CHECK(run("select remove net *").ok && r.ctx.view.selected()->nets.empty());
+  for (const char* bad : {"select", "select add", "select u1", "select cell", "select region=1,2,3", "select cell zz*"}) CHECK(!run(bad).ok);
+  CHECK(run("select region=-10,-10,1e5,1e5").ok && r.ctx.view.selected()->cells.size() == static_cast<std::size_t>(r.n));
+  CHECK(run("select cell " + r.cell0() + " " + c1).ok);
+  CHECK(!run("layer_adherence net=selected").ok);  // Only cells are selected.
+  CHECK(run("incremental_place cells=selected").ok);
+  r.session.wait();
+  CHECK(r.session.last_end() && r.session.last_end()->state == JobState::Done);
+  CHECK(run("clear").ok && !r.ctx.view.selected() && !run("incremental_place cells=selected").ok);
   CHECK(!call_tool_blocking(r.tools, r.ctx, "no_such_tool", Json::object()).ok);
 }
 

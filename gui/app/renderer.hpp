@@ -32,7 +32,7 @@ struct ViewXform {
 };
 
 enum class BufferId : int { Cells, Macros, IoPins, Rows, Pins, Wires, Vias, Grid, Tracks, Pg, Obs, Die, SelRects, SelWires, SelGuides, SelMarkers, Ghost, Region, Count };
-enum class ImageId : int { Density, Heatmap, Count };
+enum class ImageId : int { Density, Heatmap, Selected, Count };
 
 struct DrawStyle {
   std::array<Color, LayerSet::kMaxLayers> palette{};

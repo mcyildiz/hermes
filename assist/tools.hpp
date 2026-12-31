@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "assist/json.hpp"
+#include "gui/scene/selection.hpp"
 #include "gui/scene/commands.hpp"
 
 namespace hermes::gui {
@@ -114,7 +115,7 @@ double steady_seconds();
 std::string clip_text(std::string s, std::size_t max_chars = 16000);
 
 /// A ViewApi without a window (MCP server, `hermes shell`, Python): keeps a
-/// selection by name, refuses rendering requests.
+/// selection, refuses rendering requests.
 class HeadlessView final : public gui::ViewApi {
  public:
   explicit HeadlessView(gui::Session& s) : s_(s) {}
@@ -124,19 +125,25 @@ class HeadlessView final : public gui::ViewApi {
   std::string layer_list() const override { return "(no view: headless)"; }
   bool select_cell(std::string_view name, bool zoom, std::string* why) override;
   bool select_net(std::string_view name, bool zoom, std::string* why) override;
-  void clear_selection() override { sel_.clear(); }
+  void clear_selection() override { set_.reset(); }
+  std::uint64_t change_selection(gui::SelectionRequest r) override;
+  std::optional<SelectionReply> selection_reply(std::uint64_t ticket) override;
+  std::shared_ptr<const gui::SelectionSet> selected() const override;
   bool set_heatmap(std::string_view, std::string* why) override;
   std::string heatmap_list() const override { return "(no view: headless)"; }
   bool screenshot(const std::string&, std::string* why) override;
   void request_quit() override { quit_ = true; }
   bool view_settled() const override { return true; }
   std::string stats() const override;
-  std::string selection_text() const override { return sel_; }
+  std::string selection_text() const override;
   bool quit_requested() const { return quit_; }
 
  private:
   gui::Session& s_;
-  std::string sel_;
+  std::shared_ptr<const gui::SelectionSet> set_;
+  std::uint64_t set_generation_ = 0;  ///< Session::generation() that set_ is for.
+  std::uint64_t tickets_ = 0;
+  SelectionReply reply_;
   bool quit_ = false;
 };
 

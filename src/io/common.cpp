@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
 #define HERMES_HAVE_MMAP 1

@@ -35,16 +35,18 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "hermes/db/design.hpp"
+#include "hermes/route/wire_status.hpp"
 #include "hermes/par/job.hpp"
 
 namespace hermes::io {
 
 inline constexpr std::uint16_t kDesignFileMajor = 1;
-inline constexpr std::uint16_t kDesignFileMinor = 1;  ///< 1.1 added route.layers
+inline constexpr std::uint16_t kDesignFileMinor = 2;  ///< 1.1 added route.layers, 1.2 the wires of nets
 
 struct SaveOptions {
   bool compress = true;
@@ -53,6 +55,8 @@ struct SaveOptions {
   std::map<std::string, std::vector<std::uint8_t>> extra;
   /// Free text stored in the file's metadata (e.g. "after global placement").
   std::string note;
+  /// The wires of nets, all with their status; null: none.
+  const StoredWires* wires = nullptr;
 };
 
 struct SaveReport {
@@ -80,6 +84,8 @@ struct DesignFileInfo {
 
 struct LoadOptions {
   bool verify = true;  ///< Check section checksums.
+  /// Where the wires of nets go; null: they are skipped. Null inside if the file has none.
+  std::shared_ptr<StoredWires>* wires = nullptr;
 };
 
 /// Saves atomically (writes path.tmp, then renames). Throws on I/O errors.

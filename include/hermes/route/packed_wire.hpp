@@ -29,6 +29,7 @@ struct WireShape {
   std::int32_t length = 0;    ///< Upwards if vertical, else to the right.
   std::uint8_t layer = 0;     ///< Index into the LayerStack.
   bool vertical = false;
+  bool own_rule = false;      ///< Not as wide as the net's other wires: see WireForm::rule.
   std::int32_t x1() const { return vertical ? x : x + length; }
   std::int32_t y1() const { return vertical ? y + length : y; }
   bool operator==(const WireShape&) const = default;
@@ -63,9 +64,10 @@ struct PackedWire {
   std::int32_t x, y;
   std::uint32_t length : kLengthBits;  ///< kMaxLength: the next wire goes on from here.
   std::uint32_t special : 1;           ///< Runs across its layer's direction.
-  std::uint32_t layer : kLayerBits;    // what is left of the 32 bits is free
+  std::uint32_t layer : kLayerBits;
+  std::uint32_t own_rule : 1;          ///< WireShape::own_rule.
 };
-static_assert(sizeof(PackedWire) == 12 && sizeof(ViaStack) == 12 && PackedWire::kLengthBits + 1 + kLayerBits <= 32);
+static_assert(sizeof(PackedWire) == 12 && sizeof(ViaStack) == 12 && PackedWire::kLengthBits + 2 + kLayerBits <= 32);
 
 /// Appends a wire, in as many pieces as it takes.
 template <class Out>
@@ -75,7 +77,7 @@ void pack_wire(const WireShape& w, const LayerDirections& vertical, Out&& out) {
   for (;; at += PackedWire::kMaxLength) {
     const std::int32_t left = w.length - at;
     out(PackedWire{w.vertical ? w.x : w.x + at, w.vertical ? w.y + at : w.y,
-                   static_cast<std::uint32_t>(std::min(left, PackedWire::kMaxLength)), special, w.layer});
+                   static_cast<std::uint32_t>(std::min(left, PackedWire::kMaxLength)), special, w.layer, w.own_rule});
     if (left < PackedWire::kMaxLength) return;
   }
 }
@@ -93,7 +95,7 @@ class WireRange {
     iterator() = default;
     iterator(const PackedWire* p, const LayerDirections* v) : p_(p), v_(v) {}
     WireShape operator*() const {
-      WireShape w{p_->x, p_->y, static_cast<std::int32_t>(p_->length), static_cast<std::uint8_t>(p_->layer), (*v_)[p_->layer] != (p_->special != 0)};
+      WireShape w{p_->x, p_->y, static_cast<std::int32_t>(p_->length), static_cast<std::uint8_t>(p_->layer), (*v_)[p_->layer] != (p_->special != 0), p_->own_rule != 0};
       for (const PackedWire* q = p_; q->length == PackedWire::kMaxLength; w.length += static_cast<std::int32_t>(q->length)) ++q;
       return w;
     }

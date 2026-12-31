@@ -33,6 +33,7 @@
 #include "hermes/place/detailed_placement.hpp"
 #include "hermes/place/incremental_placer.hpp"
 #include "hermes/qor/qor.hpp"
+#include "hermes/io/common.hpp"
 #include "hermes/route/global_router.hpp"
 #include "hermes/timing/sta.hpp"
 
@@ -57,7 +58,8 @@ struct FlowEngines {
   /// Design version the routes were last brought up to date with (0 = none).
   std::uint64_t routed_version = 0;
 
-  /// Drops the routes, but for wires that are kept (wire_kept()).
+  /// Drops the routes, but for wires that are kept (wire_kept()). Warns if
+  /// there were detailed ones.
   void clear_routes();
 
   /// The timing engine that `timing` asks for, null if timing is off. Made
@@ -186,6 +188,8 @@ struct RouteStepResult {
   RerouteResult reroute;        ///< Incremental / region steps.
   double seconds = 0.0;
   GlobalRouter::KeptNets kept;  ///< Nets with fixed wires, after the step.
+  std::size_t detailed = 0;     ///< Nets with detailed wires, after the step.
+  std::size_t detailed_lost = 0;  ///< Nets whose detailed wires the step replaced (a warning says so).
   RuntimeReport runtime;        ///< Per net routed (incremental: per net rerouted).
 };
 
@@ -203,6 +207,18 @@ RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng
 /// outside it are untouched. Routes the whole design first if needed.
 RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, const Rect& area,
                                       RunControl* ctl = nullptr);
+
+/// Wires that a file had (io::LoadInfo::wires) become the routes; null: nothing
+/// happens. See GlobalRouter::set_wires(). Returns what to tell the user.
+struct WiresReadResult {
+  GlobalRouter::WiresTaken nets;
+  std::string text;
+};
+WiresReadResult use_wires_design(const Design& design, FlowEngines& eng, std::shared_ptr<StoredWires> wires);
+
+/// io::write_design() with the wires of the nets, as the io options say; what
+/// is not written is in the log.
+void write_design_and_wires(const Design& design, const FlowEngines& eng, const std::string& path, std::string_view format = {}, const io::Options& opts = {});
 
 /// Status of wires (hermes/route/wire_status.hpp): sets it, or asks.
 struct WireStatusRequest {

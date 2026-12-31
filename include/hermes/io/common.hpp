@@ -5,6 +5,7 @@
 // output.
 
 #include <charconv>
+#include <cstdio>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -150,6 +151,21 @@ inline void put_int(std::string& out, long long v) {
 }
 /// Shortest decimal that reads back to exactly `v`.
 void put_double(std::string& out, double v);
+
+/// A file written piece by piece. Throws std::runtime_error on failure.
+class PartFile {
+ public:
+  explicit PartFile(const std::string& path);
+  ~PartFile();
+  PartFile(const PartFile&) = delete;
+  PartFile& operator=(const PartFile&) = delete;
+  void write(std::string_view s);
+  void close();
+
+ private:
+  std::string path_;
+  std::FILE* f_ = nullptr;
+};
 
 /// Writes `parts.size()` strings to `path` in order (parts are usually
 /// formatted in parallel). Throws std::runtime_error on failure.

@@ -2701,7 +2701,11 @@ int pieces(const Design& d, const GlobalRouter& r, Id n) {
     const std::int32_t q = d.pin_shapes() && r.graph()->stack().source == "lef" ? d.pin(pins[k]).shape : -1;
     if (q < 0) touch(at(p), 0);
     else
-      for (const PinShapes::Box& b : d.pin_shapes()->of(q)) touch(pin_contact(tracks, p, b), b.layer);
+      for (const PinShapes::Box& b : d.pin_shapes()->of(q)) {
+        // The router's own wires end well inside the pin; stored ones may have been made for other places, and count if the metal touches.
+        const Dbu h = r.has_kept(n) ? tracks.width[static_cast<std::size_t>(b.layer)] / 2 : -1;
+        touch(h < 0 ? pin_contact(tracks, p, b) : Rect{p.x + b.xlo - h, p.y + b.ylo - h, p.x + b.xhi + h, p.y + b.yhi + h}, b.layer);
+      }
   }
   int count = 0;
   for (std::size_t a = 0; a < up.size(); ++a) count += find(a) == a;
@@ -2846,9 +2850,10 @@ void test_fixed_wires() {
     for (Id n : some) CHECK(r.route_is_current(d, n));
   }
 
-  // Detailed: a mark that lasts until this router changes the wires.
+  // Detailed: replaced where a net's pins moved, and everywhere if keep_detailed is off.
   Design d = make(3000, 1200);
-  GlobalRouter r(opts());
+  GlobalRouterOptions o = opts();
+  GlobalRouter r(o);
   r.route(d);
   const Id c = routed_cell(d, r, 5);
   Id net = kInvalidId;
@@ -2857,13 +2862,50 @@ void test_fixed_wires() {
   std::vector<Id> all(d.num_nets());
   std::iota(all.begin(), all.end(), 0);
   r.set_wire_status(d, all, WireStatus::Detailed);
+  const std::size_t marked = r.detailed_nets();
   d.move_cell(c, {d.die().xhi - d.cell(c).loc.x - 2000, d.cell(c).loc.y});
   d.flush();
   r.update(d);
   const auto n = r.count_statuses(d, all);
   CHECK(wires_with(r, net, WireStatus::Detailed).empty() && n.wires[0] > 0 && n.wires[1] > 10 * n.wires[0] && n.wires[2] == 0 && n.nets_kept == 0 && bits_right(d, r));
+  CHECK(usage_consistent(d, r) && open_nets(d, r, "moving a cell with detailed wires") == 0 && r.detailed_nets() < marked);
+  const auto was = shape_list(d, r);
+  const std::size_t left = r.detailed_nets();
   r.route(d);
-  CHECK(!r.statuses());
+  CHECK(r.detailed_nets() == left && usage_consistent(d, r) && bits_right(d, r) && open_nets(d, r, "a route around detailed wires") == 0);
+  const auto now = shape_list(d, r);
+  std::size_t changed = 0;
+  for (Id k : all) changed += !wires_with(r, k, WireStatus::Detailed).empty() && now[static_cast<std::size_t>(k)] != was[static_cast<std::size_t>(k)];
+  CHECK(changed == 0);
+  // Taken to another router, as from a file.
+  GlobalRouter r2(o);
+  auto file = std::make_shared<StoredWires>(*r.wires(d, true));
+  const StoredWires sent = *file;
+  const auto took = r2.set_wires(d, file);
+  CHECK(took.nets == sent.nets().size() && took.global == took.nets - left && took.open == 0 && took.fixed == 0 && !r2.routed());
+  CHECK(r2.wires(d, true)->same_wires(sent) && r2.shapes(d)->num_wires() == r.shapes(d)->num_wires());
+  r2.route(d);
+  CHECK(r2.detailed_nets() == left && usage_consistent(d, r2) && bits_right(d, r2) && open_nets(d, r2, "a route around wires that were read") == 0);
+  // A pin that these wires miss: only this net is routed anew.
+  file = std::make_shared<StoredWires>(sent);
+  const Id lone = routed_cell(d, r, 40);
+  const Point home = d.cell(lone).loc;
+  d.move_cell(lone, {d.die().xhi - home.x - 2000, home.y});
+  d.flush();
+  const auto moved = r2.set_wires(d, file);
+  CHECK(moved.open > 0 && moved.open <= d.cell_pins(lone).size());
+  r2.route(d);
+  CHECK(r2.detailed_nets() == left - moved.open && usage_consistent(d, r2) && open_nets(d, r2, "a route of what was open") == 0);
+  // The option, in an update and in a full route.
+  o.keep_detailed = false;
+  r2.set_options(o);
+  std::vector<Id> some(all.begin(), all.begin() + 200);
+  CHECK(r2.reroute(d, {.nets = some}).nets_kept == 0 && usage_consistent(d, r2));
+  r2.route(d);
+  CHECK(!r2.statuses() && r2.detailed_nets() == 0 && usage_consistent(d, r2));
+  r.set_wire_status(d, all, WireStatus::Detailed);
+  r.clear_routes();
+  CHECK(!r.statuses() && !r.routed());  // for the placement: only fixed ones stay
 }
 
 // Single fixed wires of a net: the router keeps those and makes the rest.

@@ -12,12 +12,16 @@
 //        Design::via_types(). Other technology sections are skipped.
 //        OBS and power/ground pins become Design::master_shapes().
 //   DEF: DESIGN, UNITS, DIEAREA, ROW, TRACKS, NONDEFAULTRULES (layer widths and
-//        spacings), COMPONENTS, PINS, NETS (with WEIGHT and
-//        NONDEFAULTRULE), VIAS and SPECIALNETS (power/ground wires, vias,
+//        spacings), COMPONENTS, PINS, NETS (with WEIGHT,
+//        NONDEFAULTRULE and, if asked for, their wires), VIAS and SPECIALNETS (power/ground wires, vias,
 //        rectangles and polygons: Design::pg()). BLOCKAGES: soft and
 //        hard placement ones and layers blocked over the whole die; a warning lists the
-//        rest. Other sections (GCELLGRID, REGIONS, GROUPS, ...) are skipped, and so is routed
-//        wiring inside NETS.
+//        rest. Other sections (GCELLGRID, REGIONS, GROUPS, ...) are skipped.
+//        Wires of NETS (DefReadOptions::wires, not part of the Design): all
+//        that DEF 5.8 has, with status, via types, TAPER and TAPERRULE,
+//        extensions, RECT and SUBNET. Not kept: STYLE and MASK numbers,
+//        VIRTUAL connections, which have no metal, and diagonal wires; a
+//        warning counts them.
 //
 // Conventions in the resulting Design:
 //   * All geometry is in DEF database units (DEF `UNITS DISTANCE MICRONS`).
@@ -37,6 +41,7 @@
 //     are stored once per macro pin and orientation in use.
 
 #include <cstddef>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,6 +50,7 @@
 
 #include "hermes/db/design.hpp"
 #include "hermes/io/common.hpp"
+#include "hermes/route/wire_status.hpp"
 
 namespace hermes::io {
 
@@ -284,6 +290,10 @@ struct DefReadReport {
   std::size_t num_pg_wires = 0;      ///< Rails, straps, ... of SPECIALNETS (rectangles).
   std::size_t num_pg_vias = 0;
   std::size_t num_via_types = 0;     ///< Of the LEF and the DEF.
+  std::size_t num_routed_nets = 0;   ///< Nets with wiring of their own (NETS ... + ROUTED, FIXED, COVER).
+  std::size_t num_wires = 0;         ///< Of these nets.
+  std::size_t num_vias = 0;
+  std::size_t num_patches = 0;       ///< RECT.
   Dbu site_width = 0;                ///< Width of the majority row site.
   std::vector<std::string> warnings; ///< Capped at max_warnings.
   std::size_t num_warnings = 0;      ///< Total, including ones not stored.
@@ -294,6 +304,10 @@ struct DefReadOptions {
   /// If true, it becomes a zero-size cell and a warning is recorded.
   bool allow_unknown_macros = false;
   std::size_t max_warnings = 50;
+  /// Where the wires of NETS go; null: they are skipped. Stays null inside if
+  /// the DEF has none. Coordinates count from the die's lower left corner.
+  /// FIXED and COVER wires are Fixed, the others Detailed.
+  std::shared_ptr<StoredWires>* wires = nullptr;
 };
 
 /// Parse DEF text against `lib` and build a Design.
@@ -316,12 +330,19 @@ struct DefWriteOptions {
   std::string missing_master_prefix = "HERMES_";
   /// Write nets (COMPONENTS and PINS only when false: a placement DEF).
   bool nets = true;
+  /// The wires of nets, with status; null: none. Fixed ones are written as
+  /// FIXED, detailed ones as ROUTED. Wires of the global router are left out,
+  /// unless `global_wires`: they overlap, and whoever reads them takes them
+  /// for detailed ones.
+  const StoredWires* wires = nullptr;
+  bool global_wires = false;
 };
 
 /// Writes the design as DEF 5.8: DIEAREA, ROW, COMPONENTS (PLACED / FIXED /
 /// UNPLACED with orientation), PINS (top-level I/O pins, PLACED at their
 /// location), NONDEFAULTRULES (rules that did not come from the LEF), NETS
-/// (connectivity, + WEIGHT for weights != 1, + NONDEFAULTRULE). Removed objects
+/// (connectivity, + WEIGHT for weights != 1, + NONDEFAULTRULE, and the wires if
+/// given), VIAS (the types these use that are not from the LEF). Removed objects
 /// and unconnected pins are skipped. Formatting runs in parallel.
 /// Reading the result back with the same LEF gives the same placement.
 void write_def(const Design& d, const std::string& path, const DefWriteOptions& opts = {});

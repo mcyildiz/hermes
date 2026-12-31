@@ -121,4 +121,8 @@ class ViaTypes {
   std::unordered_map<std::string, std::int32_t, Hash, std::equal_to<>> by_name_;
 };
 
+/// For each type of `there`, the one of `here` with the same name, orientation,
+/// cuts and metal; -2: none.
+std::vector<std::int32_t> match_via_types(const ViaTypes& here, const ViaTypes& there);
+
 }  // namespace hermes

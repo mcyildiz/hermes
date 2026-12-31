@@ -802,6 +802,57 @@ std::vector<std::uint8_t> detail::meta_section(const Design& d, const SaveOption
   return {m.begin(), m.end()};
 }
 
+namespace {
+// The wires of nets. Bit fields are written as numbers whose bits are fixed
+// here, whatever the compiler makes of the struct.
+constexpr int kWireLayerShift = 24;
+constexpr std::uint32_t kWireSpecial = 1u << 23, kWireOwnRule = 1u << 31;
+std::uint32_t wire_bits(const PackedWire& w) {
+  return w.length | (w.special ? kWireSpecial : 0u) | (w.layer << kWireLayerShift) | (w.own_rule ? kWireOwnRule : 0u);
+}
+constexpr std::size_t kOddColumns = 4, kPatchColumns = 6;
+
+void add_wires(std::vector<OutSection>& s, const StoredWires& wires) {
+  const StoredWires::Data& w = wires.data();
+  BlobWriter info;
+  info.vec(std::vector<std::int64_t>{w.from.x, w.from.y});
+  std::vector<std::uint8_t> vertical(w.vertical.size());
+  for (std::size_t l = 0; l < vertical.size(); ++l) vertical[l] = w.vertical[l];
+  info.vec(vertical);
+  s.push_back(out_blob("wires.info", std::move(info.b)));
+  const auto& n = w.nets;
+  s.push_back(out_col<Id>("wires.net", n.size(), kDelta | kShuffle, [&n](std::size_t i) { return n[i].net; }));
+  s.push_back(out_col<std::uint32_t>("wires.net.wire", n.size(), kDelta | kShuffle, [&n](std::size_t i) { return n[i].wire; }));
+  s.push_back(out_col<std::uint32_t>("wires.net.via", n.size(), kDelta | kShuffle, [&n](std::size_t i) { return n[i].via; }));
+  s.push_back(out_col<std::int32_t>("wires.wire.x", w.wires.size(), kDelta | kShuffle, [&w](std::size_t i) { return w.wires[i].x; }));
+  s.push_back(out_col<std::int32_t>("wires.wire.y", w.wires.size(), kDelta | kShuffle, [&w](std::size_t i) { return w.wires[i].y; }));
+  s.push_back(out_col<std::uint32_t>("wires.wire.bits", w.wires.size(), kShuffle, [&w](std::size_t i) { return wire_bits(w.wires[i]); }));
+  s.push_back(out_col<std::uint8_t>("wires.wire.mark", w.wires.size(), kNoFilter, [&w](std::size_t i) {
+    const StoredWires::Mark m = w.wire_marks[i];
+    return static_cast<std::uint8_t>(m.status | (m.lo << 4) | (m.hi << 6));
+  }));
+  s.push_back(out_col<std::int32_t>("wires.via.x", w.vias.size(), kDelta | kShuffle, [&w](std::size_t i) { return w.vias[i].x; }));
+  s.push_back(out_col<std::int32_t>("wires.via.y", w.vias.size(), kDelta | kShuffle, [&w](std::size_t i) { return w.vias[i].y; }));
+  s.push_back(out_col<std::uint32_t>("wires.via.bits", w.vias.size(), kShuffle, [&w](std::size_t i) { return w.vias[i].lo | (w.vias[i].hi << kLayerBits) | (w.vias[i].type_code << (2 * kLayerBits)); }));
+  s.push_back(out_span<WireStatus>("wires.via.status", w.via_status, kNoFilter));
+  // Most designs have none of these.
+  if (!w.patches.empty()) {
+    s.push_back(out_col<std::uint32_t>("wires.net.patch", n.size(), kDelta | kShuffle, [&n](std::size_t i) { return n[i].patch; }));
+    s.push_back(out_col<std::int32_t>("wires.patch.box", kPatchColumns * w.patches.size(), kShuffle, [&w](std::size_t i) {
+      const WirePatch& p = w.patches[i / kPatchColumns];
+      return std::array<std::int32_t, kPatchColumns>{p.x, p.y, p.xlo, p.ylo, p.xhi, p.yhi}[i % kPatchColumns];
+    }));
+    s.push_back(out_col<std::uint8_t>("wires.patch.layer", w.patches.size(), kNoFilter, [&w](std::size_t i) { return w.patches[i].layer; }));
+    s.push_back(out_col<std::uint8_t>("wires.patch.status", w.patches.size(), kNoFilter, [&w](std::size_t i) { return static_cast<std::uint8_t>(w.patches[i].status); }));
+  }
+  if (!w.odd.empty())
+    s.push_back(out_col<std::int32_t>("wires.odd", kOddColumns * w.odd.size(), kShuffle, [&w](std::size_t i) {
+      const StoredWires::Odd& o = w.odd[i / kOddColumns];
+      return std::array<std::int32_t, kOddColumns>{static_cast<std::int32_t>(o.wire), o.form.beyond_lo, o.form.beyond_hi, o.form.rule}[i % kOddColumns];
+    }));
+}
+}  // namespace
+
 std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptions& o) {
   std::vector<OutSection> s;
   s.push_back(out_blob("meta", meta_section(d, o, {d.num_cells(), d.num_nets(), d.num_pins()})));
@@ -951,6 +1002,7 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
     s.push_back(out_blob("route.rules", rules_blob(d.route_rules())));
     s.push_back(out_col<Id>("net.rule", nets.size(), kShuffle, [nets](std::size_t i) { return nets[i].rule; }));
   }
+  if (o.wires && !o.wires->empty()) add_wires(s, *o.wires);
   for (const auto& [tag, bytes] : o.extra) {
     if (tag.size() + 2 >= kTagBytes) throw std::invalid_argument("extra section tag too long: " + tag);
     s.push_back(out_blob("x." + tag, bytes));
@@ -1467,6 +1519,47 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     sinks["pg.via.def"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.def", [](V& u, std::int32_t v) { u.type = v; });
     sinks["pg.via.net"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.net", [](V& u, std::int32_t v) { u.net = v; });
   }
+  StoredWires::Data wires;
+  std::vector<std::int32_t> patch_boxes, odd_columns;
+  const bool want_wires = opts.wires && layout.count("wires.info");
+  if (opts.wires) opts.wires->reset();
+  if (want_wires) {
+    const auto rows_of = [&](const char* tag) { return layout.count(tag) ? static_cast<std::size_t>(layout.at(tag).e->count) : 0; };
+    const std::size_t n = rows_of("wires.net"), nw = rows_of("wires.wire.x"), nv = rows_of("wires.via.x"), nq = rows_of("wires.patch.layer");
+    wires.nets.resize(n);
+    par::parallel_invoke([&] { wires.wires.resize(nw), wires.wire_marks.resize(nw); }, [&] { wires.vias.resize(nv), wires.via_status.resize(nv); });
+    wires.patches.resize(nq);
+    using N = StoredWires::Net;
+    sinks["wires.net"] = field_sink<Id>(wires.nets, n, "wires.net", [](N& x, Id v) { x.net = v; });
+    sinks["wires.net.wire"] = field_sink<std::uint32_t>(wires.nets, n, "wires.net.wire", [](N& x, std::uint32_t v) { x.wire = v; });
+    sinks["wires.net.via"] = field_sink<std::uint32_t>(wires.nets, n, "wires.net.via", [](N& x, std::uint32_t v) { x.via = v; });
+    sinks["wires.net.patch"] = field_sink<std::uint32_t>(wires.nets, n, "wires.net.patch", [](N& x, std::uint32_t v) { x.patch = v; }, false);
+    sinks["wires.wire.x"] = field_sink<std::int32_t>(wires.wires, nw, "wires.wire.x", [](PackedWire& w, std::int32_t v) { w.x = v; });
+    sinks["wires.wire.y"] = field_sink<std::int32_t>(wires.wires, nw, "wires.wire.y", [](PackedWire& w, std::int32_t v) { w.y = v; });
+    sinks["wires.wire.bits"] = field_sink<std::uint32_t>(wires.wires, nw, "wires.wire.bits", [](PackedWire& w, std::uint32_t v) {
+      w.length = v & PackedWire::kMaxLength;
+      w.special = (v & kWireSpecial) != 0;
+      w.layer = (v >> kWireLayerShift) & 127u;
+      w.own_rule = (v & kWireOwnRule) != 0;
+    });
+    sinks["wires.wire.mark"] = field_sink<std::uint8_t>(wires.wire_marks, nw, "wires.wire.mark", [](StoredWires::Mark& m, std::uint8_t v) {
+      m.status = v & 15u;
+      m.lo = (v >> 4) & 3u;
+      m.hi = (v >> 6) & 3u;
+    });
+    sinks["wires.via.x"] = field_sink<std::int32_t>(wires.vias, nv, "wires.via.x", [](ViaStack& u, std::int32_t v) { u.x = v; });
+    sinks["wires.via.y"] = field_sink<std::int32_t>(wires.vias, nv, "wires.via.y", [](ViaStack& u, std::int32_t v) { u.y = v; });
+    sinks["wires.via.bits"] = field_sink<std::uint32_t>(wires.vias, nv, "wires.via.bits", [](ViaStack& u, std::uint32_t v) {
+      u.lo = v & kMaxRoutingLayers;
+      u.hi = (v >> kLayerBits) & kMaxRoutingLayers;
+      u.type_code = v >> (2 * kLayerBits);
+    });
+    sinks["wires.via.status"] = vec_sink(wires.via_status);
+    sinks["wires.patch.layer"] = field_sink<std::uint8_t>(wires.patches, nq, "wires.patch.layer", [](WirePatch& p, std::uint8_t v) { p.layer = v; }, false);
+    sinks["wires.patch.status"] = field_sink<std::uint8_t>(wires.patches, nq, "wires.patch.status", [](WirePatch& p, std::uint8_t v) { p.status = static_cast<WireStatus>(v); }, false);
+    sinks["wires.patch.box"] = vec_sink(patch_boxes, false);
+    sinks["wires.odd"] = vec_sink(odd_columns, false);
+  }
 
   // Match sections to sinks; collect the chunk jobs.
   struct Job {
@@ -1696,6 +1789,38 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
       const Id nrules = static_cast<Id>(d.route_rules().size());
       for (const Net& n : d.nets())
         if (n.rule < kInvalidId || n.rule >= nrules) throw ParseError(path + ": net with an unknown route rule");
+    }
+    if (want_wires) {
+      const auto b = read_whole("wires.info");
+      BlobReader r{b.data(), b.size()};
+      std::vector<std::int64_t> from;
+      std::vector<std::uint8_t> vertical;
+      r.vec(from);
+      r.vec(vertical);
+      if (from.size() != 2 || vertical.size() > wires.vertical.size() || patch_boxes.size() != kPatchColumns * wires.patches.size() || odd_columns.size() % kOddColumns != 0) throw ParseError(path + ": bad wires sections");
+      wires.from = {from[0], from[1]};
+      for (std::size_t l = 0; l < vertical.size(); ++l) wires.vertical[l] = vertical[l] != 0;
+      for (std::size_t i = 0; i < wires.patches.size(); ++i) {
+        const std::int32_t* v = &patch_boxes[kPatchColumns * i];
+        WirePatch& q = wires.patches[i];
+        q.x = v[0], q.y = v[1], q.xlo = v[2], q.ylo = v[3], q.xhi = v[4], q.yhi = v[5];
+      }
+      const auto nrules = static_cast<Id>(d.route_rules().size());
+      for (std::size_t i = 0; i < odd_columns.size(); i += kOddColumns) {
+        const std::int32_t* v = &odd_columns[i];
+        if (v[3] < WireForm::kNetRule || v[3] >= nrules) throw ParseError(path + ": wire with an unknown route rule");
+        wires.odd.push_back({static_cast<std::uint32_t>(v[0]), {v[1], v[2], v[3]}});
+      }
+      const auto ntypes = static_cast<std::int32_t>(d.via_types() ? d.via_types()->size() : 0);
+      for (const ViaStack& v : wires.vias)
+        if (v.type() >= ntypes) throw ParseError(path + ": via of an unknown type");
+      try {
+        // Layers of a design without named ones: whoever uses the wires checks them.
+        const std::size_t nl = d.routing_layers().empty() ? kMaxRoutingLayers : d.routing_layers().size();
+        *opts.wires = std::make_shared<StoredWires>(std::move(wires), nn, nl);
+      } catch (const std::invalid_argument& e) {
+        throw ParseError(path + ": " + e.what());
+      }
     }
   }
   if (extra) {

@@ -282,6 +282,8 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
                               g.max_utilization, g.vias, r.seconds);
   if (r.kept.nets > 0) t += std::format("; fixed wires of {} net{} stayed", r.kept.nets, r.kept.nets == 1 ? "" : "s");
   if (r.kept.open > 0) t += std::format(", {} of these nets are not connected ({} pins without a wire)", r.kept.open, r.kept.open_pins);
+  if (r.detailed > 0) t += std::format("; detailed wires of {} net{} stayed", r.detailed, r.detailed == 1 ? "" : "s");
+  if (r.detailed_lost > 0) t += std::format("; detailed wires of {} net{} were replaced", r.detailed_lost, r.detailed_lost == 1 ? "" : "s");
   return t;
 }
 

@@ -293,11 +293,18 @@ inline Id net_rule(const DesignSnapshot& s, Id net) {
   return static_cast<std::size_t>(net) < s.num_nets() ? s.net(net).rule : kInvalidId;
 }
 
-inline Instance wire_instance(const RouteShapes& r, const Scene& sc, const RouteShapes::Wire& w, Id rule) {
+inline Instance wire_instance(const RouteShapes& r, const Scene& sc, const WireRange::iterator& it, Id rule) {
+  const RouteShapes::Wire w = *it;
   const Point o{r.grid().region().xlo, r.grid().region().ylo};
-  const double width = r.stack().exact_wire_width(w.layer, rule);
+  const double width = w.own_rule ? static_cast<double>(r.own_width(it)) : r.stack().exact_wire_width(w.layer, rule);
   return {sc.fx(o.x + w.x), sc.fy(o.y + w.y), sc.fx(o.x + w.x1()), sc.fy(o.y + w.y1()),
           style::make_wire(metal_display_layer(w.layer), width, width != r.stack().exact_wire_width(w.layer))};
+}
+/// A patch as a wire: the end of a wire's metal is half its width beyond its point.
+inline Instance patch_instance(const RouteShapes& r, const Scene& sc, const RouteShapes::Patch& q) {
+  const Point o{r.grid().region().xlo, r.grid().region().ylo};
+  const float half = 0.5f * static_cast<float>(std::min(q.xhi - q.xlo, q.yhi - q.ylo));
+  return {sc.fx(o.x + q.xlo) + half, sc.fy(o.y + q.ylo) + half, sc.fx(o.x + q.xhi) - half, sc.fy(o.y + q.yhi) - half, style::make_wire(metal_display_layer(q.layer), 2.0 * static_cast<double>(half), true)};
 }
 /// Calls f(shape index, layer, placed box) for each obstruction of a cell.
 template <class F>
@@ -374,14 +381,17 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
         const Id rule = s.net(net).rule;
         if (o.only_ndr && rule == kInvalidId) continue;
         const std::size_t before = p.wires.size() + p.vias.size();
-        if (o.wires)
-          for (const RouteShapes::Wire& r : ws) {
-            if (!o.layer_mask[static_cast<std::size_t>(metal_display_layer(r.layer))]) continue;
-            const Instance q = wire_instance(R, sc, r, rule);
-            if (q.x1 < wx0 || q.x0 > wx1 || q.y1 < wy0 || q.y0 > wy1) continue;
+        if (o.wires) {
+          const auto put = [&](int layer, auto&& instance) {
+            if (!o.layer_mask[static_cast<std::size_t>(metal_display_layer(layer))]) return;
+            const Instance q = instance();
+            if (q.x1 < wx0 || q.x0 > wx1 || q.y1 < wy0 || q.y0 > wy1) return;
             p.wires.push_back(q);
             p.nets.push_back(net);
-          }
+          };
+          for (auto it = ws.begin(); it != ws.end(); ++it) put((*it).layer, [&] { return wire_instance(R, sc, it, rule); });
+          for (const RouteShapes::Patch& q : R.patches(net)) put(q.layer, [&] { return patch_instance(R, sc, q); });
+        }
         if (o.vias)
           for (const RouteShapes::Via& v : R.vias(net)) {
             const float x = sc.fx(org.x + v.x), y = sc.fy(org.y + v.y);
@@ -520,14 +530,17 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
 
 void net_wires(const RouteShapes& R, Id net, const Scene& sc, std::vector<Instance>& wires) {
   const Id rule = net_rule(*sc.snap, net);
-  for (const RouteShapes::Wire& w : R.wires(net)) wires.push_back(wire_instance(R, sc, w, rule));
+  const auto ws = R.wires(net);
+  for (auto it = ws.begin(); it != ws.end(); ++it) wires.push_back(wire_instance(R, sc, it, rule));
+  for (const RouteShapes::Patch& q : R.patches(net)) wires.push_back(patch_instance(R, sc, q));
 }
 
 int wire_index(const RouteShapes& R, Id net, const Scene& sc, const Instance& w) {
   if (net < 0 || static_cast<std::size_t>(net) >= sc.snap->num_nets()) return -1;
   const Id rule = net_rule(*sc.snap, net);
   int k = 0;
-  for (const RouteShapes::Wire& q : R.wires(net)) {
+  const auto ws = R.wires(net);
+  for (auto q = ws.begin(); q != ws.end(); ++q) {
     const Instance i = wire_instance(R, sc, q, rule);
     if (i.x0 == w.x0 && i.y0 == w.y0 && i.x1 == w.x1 && i.y1 == w.y1 && i.style == w.style) return k;
     ++k;

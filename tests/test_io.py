@@ -48,6 +48,29 @@ def test_hdb_roundtrip(tmp_path):
     assert f.num_nets == d.num_nets
 
 
+def test_wires_of_nets(tmp_path):
+    src = lefdef_dir(tmp_path)
+    text = (src / "top.def").read_text()
+    head, nets = text.split("\nNETS", 1)
+    first, rest = nets.split("- ", 1)
+    net, rest = rest.split(";", 1)
+    net += "+ FIXED metal1 ( 0 0 ) ( 500 * ) NEW metal2 ( 0 0 ) ( * 700 ) "
+    (src / "top.def").write_text(head + "\nNETS" + first + "- " + net + ";" + rest)
+    d, info = io.load_input(str(src))
+    w = info["wires"]
+    assert w.num_nets == 2 and w.counts()["fixed"] == {"nets": 1, "wires": 2, "vias": 0, "patches": 0}
+    for name in ("x.hdb", "x.def"):
+        path = str(tmp_path / name)
+        io.write_design(d, path, wires=w)
+        if name == "x.def":
+            shutil.copy(path, src / "top.def")
+            path = str(src)
+        assert io.load_input(path)[1]["wires"].same_wires(w)
+        assert io.load_input(path, {"hdb.wires": False, "def.wires": False})[1]["wires"] is None
+    io.write_design(d, str(tmp_path / "x.hdb"))
+    assert io.load_input(str(tmp_path / "x.hdb"))[1]["wires"] is None
+
+
 def test_writers_and_bookshelf(tmp_path):
     d, _ = io.load_input(str(lefdef_dir(tmp_path)))
     io.write_design(d, str(tmp_path / "out.def"))

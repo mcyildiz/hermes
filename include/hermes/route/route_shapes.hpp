@@ -10,8 +10,10 @@
 // point pin_spot() chooses. Every wire runs in its layer's direction;
 // a pin off the tracks has a short piece on its own layer to the nearest one.
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "hermes/core/types.hpp"
@@ -62,9 +64,25 @@ class RouteShapes {
   WireRange wires(Id net) const { return {slice(wires_, wire_begin_, net), vertical_}; }
   std::span<const Via> vias(Id net) const { return slice(vias_, via_begin_, net); }
 
+  /// Width of a wire with WireShape::own_rule; `it`: from wires().
+  std::int32_t own_width(const WireRange::iterator& it) const {
+    const auto k = static_cast<std::uint32_t>(it.piece() - wires_.data());
+    const auto w = std::lower_bound(widths_.begin(), widths_.end(), k, [](const auto& a, std::uint32_t b) { return a.first < b; });
+    return w != widths_.end() && w->first == k ? w->second : 0;
+  }
+  /// A rectangle of metal of a net besides its wires (WirePatch).
+  struct Patch {
+    Id net;
+    std::int32_t layer, xlo, ylo, xhi, yhi;
+  };
+  std::span<const Patch> patches(Id net) const {
+    const auto [a, b] = std::equal_range(patches_.begin(), patches_.end(), Patch{net, 0, 0, 0, 0, 0}, [](const Patch& x, const Patch& y) { return x.net < y.net; });
+    return {a, b};
+  }
+
   std::size_t memory_bytes() const {
     return wires_.capacity() * sizeof(PackedWire) + vias_.capacity() * sizeof(Via) +
-           (wire_begin_.capacity() + via_begin_.capacity()) * sizeof(std::uint32_t);
+           widths_.capacity() * sizeof(widths_[0]) + patches_.capacity() * sizeof(Patch) + (wire_begin_.capacity() + via_begin_.capacity()) * sizeof(std::uint32_t);
   }
 
  private:
@@ -83,6 +101,8 @@ class RouteShapes {
   std::vector<PackedWire> wires_;
   std::size_t num_wires_ = 0;
   std::vector<Via> vias_;
+  std::vector<std::pair<std::uint32_t, std::int32_t>> widths_;  // ascending: place in wires_, width
+  std::vector<Patch> patches_;  // by net
   std::vector<std::size_t> per_layer_;
 };
 

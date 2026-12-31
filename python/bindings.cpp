@@ -566,6 +566,7 @@ py::dict load_info_dict(const io::LoadInfo& li) {
   py::dict st;
   for (const auto& [k, v] : li.stats) st[py::str(k)] = v;
   r["stats"] = st;
+  r["wires"] = li.wires;
   return r;
 }
 
@@ -575,6 +576,25 @@ void bind_io(py::module_& m) {
   py::register_exception<io::InputError>(io_m, "InputError", PyExc_ValueError);
   io_m.attr("MANIFEST_NAME") = std::string(io::kManifestName);
 
+  py::class_<StoredWires, std::shared_ptr<StoredWires>>(io_m, "Wires", "The wires of nets of a DEF or .hdb file, with their status.")
+      .def_property_readonly("num_nets", [](const StoredWires& w) { return w.nets().size(); })
+      .def_property_readonly("memory_bytes", &StoredWires::memory_bytes)
+      .def("counts", [](const StoredWires& w) {
+        const StoredWires::Totals t = w.totals();
+        py::dict r;
+        for (const WireStatusInfo& i : wire_statuses()) {
+          const auto k = static_cast<std::size_t>(i.status);
+          py::dict c;
+          c["nets"] = t.nets[k];
+          c["wires"] = t.wires[k];
+          c["vias"] = t.vias[k];
+          c["patches"] = t.patches[k];
+          r[py::str(std::string(i.name))] = c;
+        }
+        return r;
+      }, "Nets, wires, vias and patches by status.")
+      .def("same_wires", [](const StoredWires& a, const StoredWires& b) { return a.same_wires(b); }, py::arg("other"),
+           "The same wires in any order; both from designs with the same via types.");
   py::class_<io::InputItem>(io_m, "InputItem")
       .def_readonly("role", &io::InputItem::role)
       .def_readonly("path", &io::InputItem::path)
@@ -608,7 +628,7 @@ void bind_io(py::module_& m) {
         return py::make_tuple(std::move(d), load_info_dict(info));
       },
       py::arg("path"), py::arg("options") = py::none(),
-      "Load a directory, manifest or file. Returns (design, info dict).");
+      "Load a directory, manifest or file. Returns (design, info dict); info['wires']: the wires of the nets, or None.");
   io_m.def(
       "load_plan",
       [](const io::InputPlan& plan, const std::optional<std::map<std::string, py::object>>& opts) {
@@ -625,13 +645,13 @@ void bind_io(py::module_& m) {
   io_m.def(
       "write_design",
       [](const Design& d, const std::string& path, const std::string& format,
-         const std::optional<std::map<std::string, py::object>>& opts) {
+         const std::optional<std::map<std::string, py::object>>& opts, const std::shared_ptr<StoredWires>& wires) {
         const io::Options o = to_options(opts);
         py::gil_scoped_release nogil;
-        io::write_design(d, path, format, o);
+        io::write_design(d, path, format, o, io::Registry::global(), wires.get());
       },
-      py::arg("design"), py::arg("path"), py::arg("format") = "", py::arg("options") = py::none(),
-      "Write with a named writer (hdb, def, pl, bookshelf) or by the path's extension.");
+      py::arg("design"), py::arg("path"), py::arg("format") = "", py::arg("options") = py::none(), py::arg("wires") = nullptr,
+      "Write with a named writer (hdb, def, pl, bookshelf) or by the path's extension. `wires`: info['wires'] of load_input(), for hdb and def.");
   io_m.def("readers", [] {
     std::vector<std::pair<std::string, std::string>> r;
     for (const auto& x : io::Registry::global().readers()) r.emplace_back(x->name(), x->description());
@@ -1318,6 +1338,7 @@ PYBIND11_MODULE(_hermes, m) {
       .def_readwrite("chunk_nets", &GlobalRouterOptions::chunk_nets)
       .def_readwrite("max_chunk_nets", &GlobalRouterOptions::max_chunk_nets)
       .def_readwrite("nets_per_spot", &GlobalRouterOptions::nets_per_spot)
+      .def_readwrite("keep_detailed", &GlobalRouterOptions::keep_detailed)
       .def_readwrite("timing", &GlobalRouterOptions::timing)
       .def_readwrite("pin_timing", &GlobalRouterOptions::pin_timing)
       .def_readwrite("timing_balance", &GlobalRouterOptions::timing_balance)

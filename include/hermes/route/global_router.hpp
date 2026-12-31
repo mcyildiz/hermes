@@ -181,6 +181,9 @@ struct GlobalRouterOptions {
   /// Their slack is that of the routes before, or an estimate.
   bool timing = false;
   double timing_share = 0.15;
+  /// Nets whose wires are all Detailed or Fixed and connect all their pins are
+  /// not routed. false: Detailed wires are replaced like Global ones.
+  bool keep_detailed = true;
   /// Timing per connection, with set_pin_timing(); with or without `timing`.
   /// Every sink gets a criticality from 0 to 1, from its slack and from the ps
   /// that a longer wire costs there. A net with critical sinks connects them
@@ -491,8 +494,29 @@ class GlobalRouter {
   bool has_kept(Id net) const;
   /// Whether all are.
   bool all_kept(Id net) const;
+  /// Whether any net has a wire or via with status Global.
+  bool has_global_wires() const;
   /// All wires that are not Global, for other threads. Null: there are none (no memory needed).
   std::shared_ptr<const StoredWires> statuses() const;
+  /// Takes wires that were made elsewhere (DEF, .hdb) in place of all routes
+  /// there are; null: none. There is no graph then: routed() is false, and the
+  /// next route() leaves alone what is kept, and detailed wires as
+  /// GlobalRouterOptions::keep_detailed says. Global ones are only for looking
+  /// at. `wires` belongs to the router from now on. Throws
+  /// std::invalid_argument if a net or layer is not in the design.
+  struct WiresTaken {
+    std::size_t nets = 0;       ///< With wires.
+    std::size_t fixed = 0;      ///< Of these, with kept ones,
+    std::size_t global = 0;     ///< with nothing but Global ones,
+    std::size_t open = 0;       ///< and of the others, those where wires do not connect all pins.
+  };
+  WiresTaken set_wires(const Design& design, std::shared_ptr<StoredWires> wires);
+  /// The wires to write into a file: all that are not Global (with the Global
+  /// ones of the same net, if they are all as they were when the status was
+  /// set), or all there are. Null: none.
+  std::shared_ptr<const StoredWires> wires(const Design& design, bool with_global) const;
+  /// Nets that have Detailed wires.
+  std::size_t detailed_nets() const;
   /// Wires and vias of nets, by WireStatus.
   struct StatusCount {
     std::vector<std::size_t> wires, vias;

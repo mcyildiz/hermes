@@ -1,5 +1,7 @@
 #include "hermes/db/via_types.hpp"
 
+#include <array>
+#include <map>
 #include <algorithm>
 #include <stdexcept>
 
@@ -82,6 +84,24 @@ std::size_t ViaTypes::memory_bytes() const {
          c.rules.enclosures.capacity() * sizeof(CutEnclosure) + c.rules.line_ends.capacity() * sizeof(CutLineEnd);
   for (const ViaType& t : types_) n += t.cuts.capacity() * sizeof(Rect) + t.pads.capacity() * sizeof(ViaType::Pad);
   return n + by_name_.size() * (sizeof(std::string) + 32);
+}
+
+std::vector<std::int32_t> match_via_types(const ViaTypes& here, const ViaTypes& there) {
+  std::map<std::pair<std::string_view, Orient>, std::int32_t> by_name;
+  for (std::size_t i = 0; i < here.size(); ++i) by_name.try_emplace({here.all()[i].name, here.all()[i].orient}, static_cast<std::int32_t>(i));
+  const auto shape = [](const ViaType& t) {
+    std::vector<std::array<Dbu, 5>> v;
+    for (const ViaType::Pad& p : t.pads) v.push_back({p.layer, p.box.xlo, p.box.ylo, p.box.xhi, p.box.yhi});
+    for (const Rect& r : t.cuts) v.push_back({-1 - t.cut_layer, r.xlo, r.ylo, r.xhi, r.yhi});
+    std::sort(v.begin(), v.end());
+    return v;
+  };
+  std::vector<std::int32_t> out;
+  for (const ViaType& t : there.all()) {
+    const auto it = by_name.find({t.name, t.orient});
+    out.push_back(it != by_name.end() && shape(here[it->second]) == shape(t) ? it->second : -2);
+  }
+  return out;
 }
 
 }  // namespace hermes

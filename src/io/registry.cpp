@@ -153,6 +153,8 @@ class LefDefReader final : public Reader {
     DefReadOptions o;
     o.allow_unknown_macros = opts.get_bool("def.allow_unknown_macros", false);
     o.max_warnings = static_cast<std::size_t>(opts.get_int("def.max_warnings", 50));
+    std::shared_ptr<StoredWires> wires;
+    if (opts.get_bool("def.wires", true)) o.wires = &wires;
     DefReadReport rep;
     Design d = read_def(defs[0], lib, &rep, o);
     info.num_warnings = rep.num_warnings;
@@ -165,6 +167,11 @@ class LefDefReader final : public Reader {
                   {"nets", std::to_string(rep.num_nets)},
                   {"pins", std::to_string(rep.num_pins)},
                   {"rows", std::to_string(rep.num_rows)}};
+    if (wires) {
+      info.stats.push_back({"routed nets", std::to_string(rep.num_routed_nets)});
+      info.stats.push_back({"wires, vias", std::to_string(rep.num_wires) + ", " + std::to_string(rep.num_vias)});
+    }
+    info.wires = std::move(wires);
     return d;
   }
 };
@@ -318,6 +325,8 @@ class HdbReader final : public Reader {
     if (v.size() != 1) throw InputError("hdb: exactly one design file is needed");
     LoadOptions lo;
     lo.verify = opts.get_bool("hdb.verify", true);
+    std::shared_ptr<StoredWires> wires;
+    if (opts.get_bool("hdb.wires", true)) lo.wires = &wires;
     DesignFileInfo fi;
     Design d = load_design(v[0], lo, &fi);
     info.stats = {{"format", std::to_string(fi.major) + "." + std::to_string(fi.minor)},
@@ -325,6 +334,8 @@ class HdbReader final : public Reader {
                   {"nets", std::to_string(d.num_nets())},
                   {"pins", std::to_string(d.num_pins())},
                   {"file MB", std::to_string(static_cast<double>(fi.file_bytes) / 1e6)}};
+    if (wires) info.stats.push_back({"nets with wires", std::to_string(wires->nets().size())});
+    info.wires = std::move(wires);
     if (fi.meta.count("note")) info.stats.push_back({"note", fi.meta.at("note")});
     return d;
   }
@@ -337,12 +348,14 @@ class HdbWriter final : public Writer {
   std::string_view name() const override { return "hdb"; }
   std::string_view description() const override { return "hermes design file (save/restore)"; }
   std::vector<std::string_view> extensions() const override { return {".hdb"}; }
-  void write(const Design& d, const std::string& path, const Options& o) const override {
+  void write(const Design& d, const std::string& path, const Options& o, const StoredWires* wires) const override {
     SaveOptions so;
     so.compress = o.get_bool("hdb.compress", true);
     so.note = o.get("hdb.note");
+    if (o.get_bool("hdb.wires", true)) so.wires = wires;
     save_design(d, path, so);
   }
+  bool takes_wires() const override { return true; }
 };
 
 class DefWriter final : public Writer {
@@ -350,11 +363,14 @@ class DefWriter final : public Writer {
   std::string_view name() const override { return "def"; }
   std::string_view description() const override { return "DEF 5.8"; }
   std::vector<std::string_view> extensions() const override { return {".def"}; }
-  void write(const Design& d, const std::string& path, const Options& o) const override {
+  void write(const Design& d, const std::string& path, const Options& o, const StoredWires* wires) const override {
     DefWriteOptions wo;
     wo.nets = o.get_bool("def.nets", true);
+    if (o.get_bool("def.wires", true)) wo.wires = wires;
+    wo.global_wires = o.get_bool("def.global_wires", false);
     write_def(d, path, wo);
   }
+  bool takes_wires() const override { return true; }
 };
 
 class PlWriter final : public Writer {
@@ -362,7 +378,8 @@ class PlWriter final : public Writer {
   std::string_view name() const override { return "pl"; }
   std::string_view description() const override { return "Bookshelf placement (.pl)"; }
   std::vector<std::string_view> extensions() const override { return {".pl"}; }
-  void write(const Design& d, const std::string& path, const Options& o) const override {
+  void write(const Design& d, const std::string& path, const Options& o, const StoredWires* wires) const override {
+    (void)wires;
     write_bookshelf_pl(d, path, o.get_double("bookshelf.scale", 0.0), true);
   }
 };
@@ -372,7 +389,8 @@ class BookshelfWriter final : public Writer {
   std::string_view name() const override { return "bookshelf"; }
   std::string_view description() const override { return "full Bookshelf set (directory or .aux path)"; }
   std::vector<std::string_view> extensions() const override { return {".aux"}; }
-  void write(const Design& d, const std::string& path, const Options& o) const override {
+  void write(const Design& d, const std::string& path, const Options& o, const StoredWires* wires) const override {
+    (void)wires;
     const fs::path p(path);
     if (lower_ext(p) == ".aux") {
       write_bookshelf(d, p.parent_path().empty() ? "." : p.parent_path().string(), p.stem().string(),
@@ -620,7 +638,7 @@ Design load_input(const std::string& path, const Options& opts, LoadInfo* info, 
 }
 
 void write_design(const Design& d, const std::string& path, std::string_view format, const Options& opts,
-                  const Registry& reg) {
+                  const Registry& reg, const StoredWires* wires) {
   const Writer* w = format.empty() ? reg.writer_for(path) : reg.writer(format);
   if (!w) {
     throw std::invalid_argument(format.empty() ? "no writer for '" + path + "' (use .hdb, .def, .pl or .aux)"
@@ -629,7 +647,7 @@ void write_design(const Design& d, const std::string& path, std::string_view for
   if (const fs::path parent = fs::path(path).parent_path(); !parent.empty() && w->name() != "bookshelf") {
     fs::create_directories(parent);
   }
-  w->write(d, path, opts);
+  w->write(d, path, opts, wires);
 }
 
 // --- Options -------------------------------------------------------------------
@@ -670,12 +688,16 @@ const OptionArea<Options> kIoOptions("io", "Reading and writing designs", 100, [
   io_option(o, "def.allow_unknown_macros", Kind::Bool, "false", "Warn, not fail, on a component without a LEF macro");
   io_option(o, "def.max_warnings", Kind::Int, "50", "Most warnings kept per DEF", at_least(0));
   io_option(o, "def.nets", Kind::Bool, "true", "Write nets into DEF; false = placement only");
+ io_option(o, "def.wires", Kind::Bool, "true", "Read the wires of nets from DEF, and write them");
+  io_option(o, "def.global_wires", Kind::Bool, "false", "Write wires of the global router into DEF, too, as ROUTED");
   io_option(o, "bookshelf.scale", Kind::Number, "1", "Bookshelf units to database units; writing divides by it", above(0));
   io_option(o, "bookshelf.pl_placed", Kind::Bool, "false",
             "Take .pl locations of movable cells as placed (default: only from a .pl hermes wrote)");
   io_option(o, "gr.max_net_pins", Kind::Int, "1000", "ISPD .gr: nets with more pins are not routed; 0 = no limit", at_least(0));
   io_option(o, "hdb.verify", Kind::Bool, "true", "Check .hdb checksums when loading");
   io_option(o, "hdb.compress", Kind::Bool, "true", "Compress .hdb files");
+  io_option(o, "hdb.wires", Kind::Bool, "true", "Save the wires of nets in .hdb files, and load them");
+  io_option(o, "hdb.global_wires", Kind::Bool, "false", "Save wires of the global router, too, to look at after loading; the next global_route makes them new");
   io_option(o, "hdb.note", Kind::Text, "", "Text stored in saved .hdb files");
 });
 

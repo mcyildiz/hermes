@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "hermes/db/geometry.hpp"
+#include "hermes/io/registry.hpp"
 #include "hermes/log/log.hpp"
 #include "hermes/timing/timing_model.hpp"
 
@@ -132,6 +133,8 @@ FlowEngines::FlowEngines(GlobalRouterOptions router_opts) : router(router_opts),
 FlowEngines::~FlowEngines() = default;
 
 void FlowEngines::clear_routes() {
+  if (const std::size_t n = router.detailed_nets(); n > 0)
+    HLOG_WARN_ID(log_step, "FLOW-0001", "the detailed wires of {} nets are dropped, for the placement changes (fixed ones stay)", n);
   router.clear_routes();
   routed_version = 0;
   routes_changed();
@@ -380,12 +383,67 @@ GlobalRouter::KeptNets report_kept(const Design& design, const GlobalRouter& rou
     HLOG_WARN(log_step, "{} of {} nets with fixed wires are not connected ({} pins without a wire): their pins moved or changed, or their other wires are gone", k.open, k.nets, k.open_pins);
   return k;
 }
+
+/// Says how many nets lose detailed wires in a routing step.
+class DetailedNets {
+ public:
+  explicit DetailedNets(const GlobalRouter& router) : router_(router), before_(router.detailed_nets()) {}
+  void report(RouteStepResult& r) const {
+    r.detailed = before_ > 0 ? router_.detailed_nets() : 0;
+    r.detailed_lost = lost(r.detailed);
+  }
+  void report() const { lost(before_ > 0 ? router_.detailed_nets() : 0); }
+
+ private:
+  std::size_t lost(std::size_t now) const {
+    const std::size_t n = before_ - std::min(before_, now);
+    if (n > 0)
+      HLOG_WARN_ID(log_step, "FLOW-0002", "the detailed wires of {} of {} nets were replaced by global routes: {}", n, before_,
+                   router_.options().keep_detailed ? "they did not connect all pins, or pins moved" : "gr.user.keep_detailed is off");
+    return n;
+  }
+  const GlobalRouter& router_;
+  std::size_t before_;
+};
 }  // namespace
+
+WiresReadResult use_wires_design(const Design& design, FlowEngines& eng, std::shared_ptr<StoredWires> wires) {
+  WiresReadResult r;
+  if (!wires || wires->empty()) return r;
+  const StoredWires::Totals t = wires->totals();
+  r.nets = eng.router.set_wires(design, std::move(wires));
+  eng.routed_version = 0;
+  eng.routes_changed();
+  const auto at = [](const std::vector<std::size_t>& v, WireStatus s) { return v[static_cast<std::size_t>(s)]; };
+  r.text = std::format("wires of {} nets", r.nets.nets);
+  const char* sep = ": ";
+  for (const WireStatusInfo& i : wire_statuses())
+    if (at(t.nets, i.status) > 0) r.text += std::format("{}{} wires and {} vias {}", std::exchange(sep, ", "), at(t.wires, i.status), at(t.vias, i.status), i.name);
+  if (r.nets.open > 0) r.text += std::format("; those of {} nets do not connect all pins", r.nets.open);
+  HLOG_INFO(log_step, "{}", r.text);
+  return r;
+}
+
+void write_design_and_wires(const Design& design, const FlowEngines& eng, const std::string& path, std::string_view format, const io::Options& opts) {
+  const io::Registry& reg = io::Registry::global();
+  const io::Writer* const w = format.empty() ? reg.writer_for(path) : reg.writer(format);
+  std::shared_ptr<const StoredWires> wires;
+  if (w && w->takes_wires() && opts.get_bool(std::string(w->name()) + ".wires", true)) {
+    const bool global = opts.get_bool(std::string(w->name()) + ".global_wires", false);
+    wires = eng.router.wires(design, global);
+    if (!global && eng.router.has_global_wires())
+      HLOG_INFO(log_step, "{}: wires of the global router are left out, detailed and fixed ones are written (io.user.{}.global_wires=true writes all)", path, w->name());
+  } else if (w && !w->takes_wires() && (eng.router.detailed_nets() > 0 || eng.router.kept_nets(design).nets > 0)) {
+    HLOG_WARN_ID(log_step, "FLOW-0003", "{}: this format has no wires; .def and .hdb keep the detailed and fixed ones", path);
+  }
+  io::write_design(design, path, format, opts, reg, wires.get());
+}
 
 RouteStepResult global_route_design(const Design& design, FlowEngines& eng, RouteMode mode, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
   const RouterTiming timing(design, eng);
+  const DetailedNets detailed(eng.router);
   const bool have = eng.router.complete();
   if (mode == RouteMode::Full || !have) {
     r.stats = eng.router.route(design, ctl);
@@ -404,6 +462,7 @@ RouteStepResult global_route_design(const Design& design, FlowEngines& eng, Rout
   r.seconds = seconds_since(t0);
   log_runtime(r.runtime);
   r.kept = report_kept(design, eng.router);
+  detailed.report(r);
   return r;
 }
 
@@ -411,6 +470,7 @@ RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
   const RouterTiming timing(design, eng);
+  const DetailedNets detailed(eng.router);
   r.stage = stage;
   r.stats = eng.router.run_stage(design, stage, ctl);
   eng.routes_changed();
@@ -420,12 +480,14 @@ RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng
   r.seconds = seconds_since(t0);
   log_runtime(r.runtime);
   r.kept = report_kept(design, eng.router);
+  detailed.report(r);
   return r;
 }
 
 RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, const Rect& area, RunControl* ctl) {
   const auto t0 = std::chrono::steady_clock::now();
   RouteStepResult r;
+  const DetailedNets detailed(eng.router);
   if (!eng.router.complete()) {
     HLOG_INFO(log_step, "no routes yet: routing the whole design first");
     eng.router.route(design, ctl);
@@ -448,6 +510,7 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
   r.runtime = route_runtime("region global route", r.stats.nets_routed, clock.finish(), r.stats.cancelled);
   log_runtime(r.runtime);
   r.kept = report_kept(design, eng.router);
+  detailed.report(r);
   return r;
 }
 
@@ -531,9 +594,12 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
     const TimingModel* const model = sta ? sta->model() : nullptr;
     return std::make_shared<RouteUsage3D>(eng.router.route_usage(design, [model](Id net) { return model && model->on_clock(net); }));
   };
+  const DetailedNets detailed(eng.router);
   h.fixed_wires = [&](Id net) { return eng.router.has_kept(net); };
   h.adherence = [&]() -> std::shared_ptr<const LayerAdherence> { return eng.router.complete() ? eng.adherence(design) : nullptr; };
-  return optimize(design, opts, h, ctl);
+  OptResult r = optimize(design, opts, h, ctl);
+  detailed.report();
+  return r;
 }
 
 std::string optimization_text(const OptResult& r) {

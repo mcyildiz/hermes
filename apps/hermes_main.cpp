@@ -205,7 +205,7 @@ int cmd_convert(const Config& cfg, int argc, char** argv, int i) {
   const Design d = load(a, &info);
   for (const std::string& o : pos) {
     const double t0 = now_s();
-    io::write_design(d, o, {}, a.opts);
+    io::write_design(d, o, {}, a.opts, io::Registry::global(), info.wires.get());
     std::printf("wrote %s in %.3f s\n", o.c_str(), now_s() - t0);
   }
   return 0;

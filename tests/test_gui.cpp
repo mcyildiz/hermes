@@ -1527,6 +1527,27 @@ void test_wire_status() {
   for (Id n = 0; n < static_cast<Id>(s.snapshot()->num_nets()); ++n)
     if (const auto c = s.wire_status(n); !c.empty()) part += c.wires[2] > 0 && c.wires[0] > 0;
   CHECK(part > 0);  // only the wires there, not their nets
+
+  // Saved and loaded again: fixed and detailed wires are there, and stay in the next route.
+  run({"wire_status global all", "global_route", "wire_status detailed all", "wire_status fixed " + A});
+  const auto kept = wires(a), detailed = wires(b);
+  const std::string file = (std::filesystem::temp_directory_path() / "hermes_test_status.hdb").string();
+  run({"save " + file, "open " + file});
+  CHECK(wires(a) == kept && wires(b) == detailed && is(a, WireStatus::Fixed) && is(b, WireStatus::Detailed) && !s.usage());
+  run({"global_route"});
+  CHECK(wires(a) == kept && wires(b) == detailed && is(b, WireStatus::Detailed) && s.last_route()->detailed_lost == 0 && s.last_route()->detailed > 1000);
+  run({"wire_status global " + B, "global_route"});  // replaced on request
+  CHECK(is(b, WireStatus::Global) && wires(a) == kept);
+  run({"set gr.user.keep_detailed false", "global_route"});
+  CHECK(wires(a) == kept && s.last_route()->detailed == 0 && s.last_route()->detailed_lost > 1000);
+  run({"wire_status global all", "set gr.user.keep_detailed true", "global_route", "save " + file, "open " + file});
+  CHECK(!s.routes());  // global wires are not saved, unless asked for
+  run({"global_route", "wire_status fixed " + A, "save " + file + " hdb.global_wires=true", "open " + file});
+  CHECK(!wires(b).empty() && is(b, WireStatus::Global) && is(a, WireStatus::Fixed));
+  const auto fixed = wires(a);
+  run({"place", "global_route"});
+  CHECK(std::equal(fixed.begin(), fixed.end(), wires(a).begin()) && s.last_route()->kept.open == 0);
+  std::filesystem::remove(file);
   log::set_level("", log::Level::Warn);
 }
 

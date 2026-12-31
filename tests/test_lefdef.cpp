@@ -591,6 +591,138 @@ void test_via_types() {
   CHECK(back.via_types() && std::ranges::equal(back.via_types()->all(), d.via_types()->all()) && std::ranges::equal(back.via_types()->cut_layers(), cl));
 }
 
+// Wires of NETS: every form that DEF has, and the same again after writing.
+void test_signal_wires() {
+  LefLibrary lib = sample_lib();
+  read_lef_string("LAYER via1 TYPE CUT ; END via1\n"
+      "VIA flat DEFAULT LAYER metal1 ; RECT -0.1 -0.05 0.1 0.05 ; LAYER via1 ; RECT -0.02 -0.02 0.02 0.02 ; LAYER metal2 ; RECT -0.1 -0.05 0.1 0.05 ; END flat\n"
+      "NONDEFAULTRULE wide LAYER metal1 WIDTH 0.3 ; SPACING 0.3 ; END metal1 LAYER metal2 WIDTH 0.4 ; SPACING 0.3 ; END metal2 END wide\n", lib, "more.lef");
+  const std::string head = "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( -500 -700 ) ( 100000 100000 ) ;\n"
+      "VIAS 2 ;\n- own + RECT metal1 ( -70 -80 ) ( 70 80 ) + RECT via1 ( -50 -60 ) ( 50 60 ) + RECT metal2 ( -90 -90 ) ( 90 90 ) ;\n"
+      "- unused + RECT metal1 ( -7 -8 ) ( 7 8 ) + RECT via1 ( -5 -6 ) ( 5 6 ) + RECT metal2 ( -9 -9 ) ( 9 9 ) ;\nEND VIAS\n";
+  const std::string text = head + "NETS 6 ;\n"
+      "- plain + USE SIGNAL + ROUTED metal1 ( 1000 2000 ) ( 5000 * ) flat ( * 9000 ) own W ( 3000 * 0 )\n  NEW metal2 ( 7000 8000 40 ) ( * 6000 0 ) + WEIGHT 3 ;\n"
+      "- MUSTJOIN ( a b ) + ROUTED metal1 ( 0 0 ) ( 9 * ) ;\n"
+      "- none ;\n"
+      "- kept + NONDEFAULTRULE wide + FIXED metal1 TAPER ( 0 0 ) ( 100 * ) NEW metal1 ( 100 0 ) ( 300 * ) + COVER metal2 TAPERRULE wide STYLE 1 ( 5 5 ) MASK 2 ( * 905 ) MASK 12 flat\n"
+      "  + NOSHIELD metal2 ( 50 60 ) RECT ( -10 -20 30 40 ) + PROPERTY p \"+ ROUTED\" ;\n"
+      "- parts + SUBNET s1 ( x y ) ( PIN z ) NONDEFAULTRULE wide ROUTED metal1 ( 10 10 ) ( 20 * )\n  + ROUTED metal1 ( 0 0 ) VIRTUAL ( 70 80 ) ( 170 * ) ( 170 * ) ;\n"
+      "- odd + ROUTED metal1 ( 0 0 ) ( 10 10 ) NEW nolayer ( 0 0 ) ( 50 * ) NEW metal1 ( 0 0 ) novia NEW metal1 TAPERRULE norule ( 0 0 ) ( 60 * ) ;\n"
+      "END NETS\nEND DESIGN\n";
+  std::shared_ptr<StoredWires> w;
+  DefReadOptions o;
+  o.wires = &w;
+  DefReadReport rep;
+  const Design d = read_def_string(text, lib, &rep, o);
+  CHECK(w && d.num_nets() == 5);
+  if (!w || d.num_nets() != 5) return;
+  // unknown layer, via and rule; what is not kept; MUSTJOIN
+  CHECK(rep.num_warnings == 5 && rep.num_routed_nets == 4 && rep.num_wires == 11 && rep.num_vias == 3 && rep.num_patches == 1);
+  CHECK(w->from() == (Point{-500, -700}) && d.net(d.find_net("plain")).weight == 3.0);
+  struct Row {
+    std::string net;
+    int layer;
+    Dbu x0, y0, x1, y1;
+    WireForm form;
+    WireStatus status;
+    bool operator==(const Row&) const = default;
+  };
+  const auto rows = [](const Design& x, const StoredWires& s) {
+    std::vector<Row> v;
+    const Point f = s.from();
+    for (std::size_t i = 0; i < s.nets().size(); ++i)
+      s.each(i, [&](const WireShape& q, WireStatus st, const WireForm& form) { v.push_back({std::string(x.net_name(s.nets()[i].net)), q.layer, f.x + q.x, f.y + q.y, f.x + q.x1(), f.y + q.y1(), form, st}); },
+             [](const ViaStack&, WireStatus) {});
+    return v;
+  };
+  constexpr auto D = WireStatus::Detailed, F = WireStatus::Fixed;
+  constexpr std::int32_t H = WireForm::kHalfWidth;
+  constexpr Id N = WireForm::kNetRule;
+  const Id wide = 0;
+  CHECK(d.route_rules().size() == 1 && d.route_rules()[0].name == "wide");
+  const std::vector<Row> want = {
+      {"plain", 0, 1000, 2000, 5000, 2000, {}, D}, {"plain", 1, 5000, 2000, 5000, 9000, {}, D}, {"plain", 0, 3000, 9000, 5000, 9000, {0, H, N}, D}, {"plain", 1, 7000, 6000, 7000, 8000, {0, 40, N}, D},
+      {"kept", 0, 0, 0, 100, 0, {H, H, kInvalidId}, F}, {"kept", 0, 100, 0, 300, 0, {}, F}, {"kept", 1, 5, 5, 5, 905, {H, H, wide}, F},
+      {"parts", 0, 10, 10, 20, 10, {H, H, wide}, D}, {"parts", 0, 70, 80, 170, 80, {}, D}, {"parts", 0, 170, 80, 170, 80, {}, D},
+      {"odd", 0, 0, 0, 60, 0, {H, H, kInvalidId}, D}};
+  CHECK(rows(d, *w) == want);
+  const auto vias = [](const Design& x, const StoredWires& s, const char* net) {
+    std::vector<std::pair<std::string, Point>> v;
+    s.each(s.find(x.find_net(net)), [](const WireShape&, WireStatus) {},
+           [&](const ViaStack& q, WireStatus) { v.push_back({(*x.via_types())[q.type()].name + " " + std::string(orient_name((*x.via_types())[q.type()].orient)), {s.from().x + q.x, s.from().y + q.y}}); });
+    return v;
+  };
+  using Vias = std::vector<std::pair<std::string, Point>>;
+  CHECK(vias(d, *w, "plain") == (Vias{{"flat N", {5000, 2000}}, {"own W", {5000, 9000}}}) && vias(d, *w, "kept") == (Vias{{"flat N", {5, 905}}}));
+  const auto patch = w->patches(w->find(d.find_net("kept")));
+  CHECK(patch.size() == 1 && patch[0] == (WirePatch{550, 760, -10, -20, 30, 40, 1, D}));
+
+  // Written and read again: DEF, then .hdb.
+  const std::string base = (std::filesystem::temp_directory_path() / "hermes_test_wires").string();
+  DefWriteOptions wo;
+  wo.wires = w.get();
+  write_def(d, base + ".def", wo);
+  std::shared_ptr<StoredWires> w2;
+  o.wires = &w2;
+  const Design e = read_def(base + ".def", lib, &rep, o);
+  CHECK(rep.num_warnings == 0 && w2 && e.via_types()->find("unused") < 0);
+  if (w2) CHECK(w->same_wires(*w2, match_via_types(*d.via_types(), *e.via_types())) && vias(e, *w2, "plain") == vias(d, *w, "plain"));
+  SaveOptions so;
+  so.wires = w.get();
+  save_design(d, base + ".hdb", so);
+  std::shared_ptr<StoredWires> w3;
+  LoadOptions lo;
+  lo.wires = &w3;
+  const Design h = load_design(base + ".hdb", lo);
+  CHECK(w3 && w->same_wires(*w3) && rows(h, *w3) == want && w3->patches(w3->find(d.find_net("kept"))).size() == 1);
+  // Who does not ask gets none, and files without wires load.
+  CHECK(load_design(base + ".hdb").num_nets() == 5);
+  save_design(d, base + ".hdb");
+  load_design(base + ".hdb", lo);
+  CHECK(!w3);
+  const Design off = read_def_string(text, lib, &rep);
+  CHECK(rep.num_warnings == 1 && rep.num_routed_nets == 0 && off.num_nets() == 5);
+
+  // A wire that is no more like the plain one it was compared with.
+  StoredWires other(w->from(), w->vertical());
+  for (std::size_t i = 0; i < w->nets().size(); ++i) other.add_net(*w, i, false);
+  CHECK(other.same_wires(*w) && other.memory_bytes() > 0);
+  other.add(WirePatch{1, 2, 3, 4, 5, 6, 0, D});
+  CHECK(!other.same_wires(*w) && !w->same_wires(other));
+
+  // Columns that do not fit together.
+  const auto bad = [&](auto&& change) {
+    StoredWires::Data x = w->data();
+    change(x);
+    try {
+      StoredWires s(std::move(x), 5, 2);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  CHECK(!bad([](auto&) {}));
+  CHECK(bad([](auto& x) { x.nets[1].net = x.nets[0].net; }) && bad([](auto& x) { x.nets.back().net = 5; }) && bad([](auto& x) { x.nets[1].wire = 100; }));
+  CHECK(bad([](auto& x) { x.wires[3].layer = 2; }) && bad([](auto& x) { x.vias[0].hi = 0; }) && bad([](auto& x) { x.patches[0].layer = 9; }) && bad([](auto& x) { x.wire_marks.pop_back(); }));
+
+  // The wires of a net from many threads' parts, a wire longer than one record holds.
+  std::string big = "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 60000000 60000000 ) ;\nNETS 20000 ;\n";
+  for (int i = 0; i < 20000; ++i) {
+    const std::string y = std::to_string(100 + i);
+    big += "- n" + std::to_string(i) + (i % 3 ? " + ROUTED" : " + FIXED") + " metal1 ( 0 " + y + (i % 7 ? " )" : " 5 )") + " ( 40000000 * ) flat" + (i % 5 ? "" : " S") + " ( * 7 ) ;\n";
+  }
+  o.wires = &w;
+  const Design many = read_def_string(big + "END NETS\nEND DESIGN\n", lib, &rep, o);
+  CHECK(w && rep.num_wires == 40000 && rep.num_vias == 20000 && w->nets().size() == 20000 && w->totals().nets[2] == 6667 && rep.num_warnings == 0);
+  wo.wires = w.get();
+  write_def(many, base + ".def", wo);
+  o.wires = &w2;
+  const Design again = read_def(base + ".def", lib, &rep, o);
+  CHECK(w && w2 && w->same_wires(*w2, match_via_types(*many.via_types(), *again.via_types())));
+  std::filesystem::remove(base + ".def");
+  std::filesystem::remove(base + ".hdb");
+}
+
 // Rules of cut layers, vias made from them and vias checked against them.
 void test_via_rules() {
   LefLibrary lib;
@@ -994,6 +1126,7 @@ int main() {
       {"via_default", test_via_default},
       {"via_types", test_via_types},
       {"via_rules", test_via_rules},
+      {"signal_wires", test_signal_wires},
       {"pg_network", test_pg_network},
       {"obstructions", test_obstructions},
       {"flow_on_sample", test_flow_on_sample},

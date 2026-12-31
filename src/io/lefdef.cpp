@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <array>
 #include <unordered_map>
 #include <sstream>
@@ -1722,6 +1723,7 @@ class DefParser {
   /// The design's rules: the LEF's, then the DEF's (a DEF rule replaces a
   /// LEF rule of the same name). Fills rule_ids_ for the nets.
   void build_rules() {
+    rule_ids_.clear();
     std::vector<RouteRule> rules;
     auto layer_index = [&](const std::string& name) {
       for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i)
@@ -1997,6 +1999,23 @@ class DefParser {
     return out;
   }
 
+  /// A via type placed in another orientation is one of its own.
+  std::int32_t turned_type(std::int32_t type, Orient o) {
+    const auto [it, fresh] = turned_types_.try_emplace({type, o}, static_cast<std::int32_t>(via_types_->size()));
+    if (fresh) {
+      ViaType t = (*via_types_)[type];
+      t.orient = o;
+      const auto turn = [&](Rect& r) {
+        const Point a = orient_about_origin({r.xlo, r.ylo}, o), b = orient_about_origin({r.xhi, r.yhi}, o);
+        r = {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
+      };
+      for (ViaType::Pad& p : t.pads) turn(p.box);
+      for (Rect& r : t.cuts) turn(r);
+      via_types_->add(std::move(t));
+    }
+    return it->second;
+  }
+
   /// "[+ MASK n] ( x y ) ( x y ) ..." up to the next word that is no point.
   static std::vector<Point> shape_points(Lexer& lx) {
     if (lx.peek() == "+") {
@@ -2061,25 +2080,8 @@ class DefParser {
       for (std::size_t k = 0; k < chunks[i].nets.size(); ++k)
         pg.nets.push_back({std::string(chunks[i].nets[k]), chunks[i].uses[k]});
     }
-    // Rotated vias get types of their own.
-    std::map<std::pair<std::int32_t, Orient>, std::int32_t> turned;
     for (PgChunk& c : chunks)
-      for (const auto& [k, o] : c.turned) {
-        PgNetwork::Via& v = c.vias[k];
-        const auto [it, fresh] = turned.try_emplace({v.type, o}, static_cast<std::int32_t>(types.size()));
-        if (fresh) {
-          ViaType t = types[v.type];
-          t.orient = o;
-          const auto turn = [&](Rect& r) {
-            const Point a = orient_about_origin({r.xlo, r.ylo}, o), b = orient_about_origin({r.xhi, r.yhi}, o);
-            r = {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
-          };
-          for (ViaType::Pad& p : t.pads) turn(p.box);
-          for (Rect& r : t.cuts) turn(r);
-          via_types_->add(std::move(t));
-        }
-        v.type = it->second;
-      }
+      for (const auto& [k, o] : c.turned) c.vias[k].type = turned_type(c.vias[k].type, o);
     par::parallel_for_each(0, chunks.size(), [&](std::size_t i) {
       for (auto& w : chunks[i].wires) w.net = w.net < 0 ? carry[i] : base[i] + w.net;
       for (auto& v : chunks[i].vias) v.net = v.net < 0 ? carry[i] : base[i] + v.net;
@@ -2278,9 +2280,19 @@ class DefParser {
     }
   }
 
+  /// What the wires of NETS look up.
+  struct WireNames {
+    std::unordered_map<std::string_view, std::int32_t> layers, vias;
+    const StringMap<Id>* rules = nullptr;
+    const ViaTypes* types = nullptr;
+  };
   struct NetChunk {
     std::vector<NetRec> nets;
     std::vector<ConnRec> conns;
+    std::optional<StoredWires> wires;  // net = index in `nets`
+    std::vector<std::pair<std::uint32_t, Orient>> turned;  // vias not in orientation N
+    std::vector<std::string_view> bad_layers, bad_vias, bad_rules;
+    std::size_t diagonal = 0, virtuals = 0, styles = 0, masks = 0, outside = 0;
   };
   std::vector<std::vector<ConnRec>> conn_chunks_;
   std::uint32_t total_conns_ = 0;
@@ -2288,33 +2300,204 @@ class DefParser {
   void parse_nets() {
     section_count();
     PhaseTimer pt(lg_def, std::string(lx_.source()) + " NETS");
-    auto chunks = parse_section<NetChunk>("NETS", [](Lexer& lx, NetChunk& c) {
-      c.conns.reserve(lx.text().size() / 12);
-      c.nets.reserve(lx.text().size() / 64);
+    WireNames names;
+    const bool want = opts_.wires && !lib_.routing_layers.empty();
+    const Point from = have_die_ ? Point{die_.xlo, die_.ylo} : Point{};
+    LayerDirections vertical;
+    if (want) {
+      for (std::size_t i = 0; i < lib_.routing_layers.size(); ++i) {
+        names.layers.emplace(lib_.routing_layers[i].name, static_cast<std::int32_t>(i));
+        vertical[i] = !lib_.routing_layers[i].horizontal;
+      }
+      require_units();
+      build_rules();
+      names.rules = &rule_ids_;
+      names.types = &via_types();
+      for (std::size_t i = 0; i < names.types->size(); ++i)
+        if (const ViaType& v = names.types->all()[i]; v.orient == Orient::N) names.vias.emplace(v.name, static_cast<std::int32_t>(i));
+    }
+    auto chunks = parse_section<NetChunk>("NETS", [&](Lexer& lx, NetChunk& c) {
+      if (want) c.wires.emplace(from, vertical);
+      c.conns.reserve(lx.text().size() / (want ? 48 : 12));
+      c.nets.reserve(lx.text().size() / (want ? 256 : 64));
       for (std::string_view t = lx.next(); !t.empty(); t = lx.next()) {
         if (t != "-") lx.fail("expected '-' to start a net, got '" + std::string(t) + "'");
-        parse_net(lx, c);
+        parse_net(lx, c, names);
       }
     });
     pt.lap("parse");
     // Rebase connection indices to one global numbering; connection records
     // stay in their chunk (NetRec::conns points at them).
     std::uint32_t base = total_conns_;
+    std::vector<Id> first_net;
+    Id net = static_cast<Id>(nets_.size());
     for (auto& c : chunks) {
       for (NetRec& n : c.nets) {
         n.conns = c.conns.data() + n.first;
         n.first += base;
       }
       base += static_cast<std::uint32_t>(c.conns.size());
+      first_net.push_back(net);
+      net += static_cast<Id>(c.nets.size());
     }
     total_conns_ = base;
     append_parts(nets_, chunks.size(), [&](std::size_t i) -> std::vector<NetRec>& { return chunks[i].nets; });
     for (auto& c : chunks) conn_chunks_.push_back(std::move(c.conns));
     pt.lap("concat");
+    if (!want) return;
+    std::vector<StoredWires> parts;
+    if (wires_) {  // a second NETS section
+      parts.push_back(std::move(*wires_));
+      first_net.insert(first_net.begin(), 0);
+    }
+    for (NetChunk& c : chunks) {
+      for (const auto& [k, o] : c.turned) c.wires->set_via_type(k, turned_type(c.wires->data().vias[k].type(), o));
+      parts.push_back(std::move(*c.wires));
+    }
+    wires_ = StoredWires::join(parts, first_net);
+    wire_warnings(chunks);
+    pt.lap("wires");
   }
 
-  template <class Chunk>
-  static void parse_net(Lexer& lx, Chunk& c) {
+  void wire_warnings(const std::vector<NetChunk>& chunks) {
+    std::map<std::string_view, std::size_t> bad_layers, bad_vias, bad_rules;
+    NetChunk n;
+    for (const NetChunk& c : chunks) {
+      for (auto s : c.bad_layers) ++bad_layers[s];
+      for (auto s : c.bad_vias) ++bad_vias[s];
+      for (auto s : c.bad_rules) ++bad_rules[s];
+      n.diagonal += c.diagonal, n.virtuals += c.virtuals, n.styles += c.styles, n.masks += c.masks, n.outside += c.outside;
+    }
+    for (const auto& [s, k] : bad_layers) HERMES_DEF_WARN("DEF-0022", "NETS: " + std::to_string(k) + " wires on '" + std::string(s) + "', which is no routing layer of the LEF, are skipped");
+    for (const auto& [s, k] : bad_vias) HERMES_DEF_WARN("DEF-0023", "NETS: " + std::to_string(k) + " vias of type '" + std::string(s) + "' are skipped: the type is unknown, or has no metal on two layers");
+    for (const auto& [s, k] : bad_rules) HERMES_DEF_WARN("DEF-0024", "NETS: " + std::to_string(k) + " wires with unknown rule '" + std::string(s) + "' get the default width");
+    std::string lost;
+    const auto add = [&](std::size_t k, const char* what) {
+      if (k > 0) lost += (lost.empty() ? "" : ", ") + std::to_string(k) + ' ' + what;
+    };
+    add(n.diagonal, "diagonal wires");
+    add(n.virtuals, "VIRTUAL connections (no metal)");
+    add(n.styles, "STYLE numbers");
+    add(n.masks, "MASK numbers");
+    add(n.outside, "shapes too far from the die");
+    if (!lost.empty()) HERMES_DEF_WARN("DEF-0025", "NETS: not kept of the wires: " + lost);
+  }
+
+  static std::optional<WireStatus> wire_status(std::string_view t) {
+    if (t == "ROUTED" || t == "NOSHIELD") return WireStatus::Detailed;
+    if (t == "FIXED" || t == "COVER") return WireStatus::Fixed;
+    return std::nullopt;
+  }
+
+  /// The wiring after ROUTED, FIXED, COVER or NOSHIELD, up to the next '+' or ';'.
+  /// `rule`: that of a subnet, else WireForm::kNetRule.
+  static void parse_wiring(Lexer& lx, NetChunk& c, const WireNames& names, WireStatus status, Id subnet_rule) {
+    StoredWires& out = *c.wires;
+    const Point o = out.from();
+    const auto fits = [&](Point p) {
+      constexpr Dbu kFar = std::numeric_limits<std::int32_t>::max() / 2;
+      if (std::abs(p.x - o.x) < kFar && std::abs(p.y - o.y) < kFar) return true;
+      ++c.outside;
+      return false;
+    };
+    const auto local = [](Dbu v) { return static_cast<std::int32_t>(std::clamp<Dbu>(v, std::numeric_limits<std::int32_t>::min() / 2, std::numeric_limits<std::int32_t>::max() / 2)); };
+    do {
+      const std::string_view layer_name = lx.expect_any("layer name");
+      const auto found = names.layers.find(layer_name);
+      std::int32_t layer = found != names.layers.end() ? found->second : -1;
+      bool bad = layer < 0;
+      WireForm form;
+      form.rule = subnet_rule;
+      Point at;
+      std::int32_t beyond = WireForm::kHalfWidth;
+      bool have = false, jump = false;  // jump: no wire to the next point
+      for (;;) {
+        const std::string_view t = lx.peek();
+        if (t == "NEW" || t == "+" || t == ";" || t == "-" || t.empty()) break;
+        lx.next();
+        if (t == "(") {
+          Point p = at;
+          if (lx.peek() == "*") lx.next(); else p.x = to_dbu(lx.number("x"));
+          if (lx.peek() == "*") lx.next(); else p.y = to_dbu(lx.number("y"));
+          std::int32_t e = WireForm::kHalfWidth;
+          while (lx.peek() != ")") e = std::max(0, local(to_dbu(lx.number("wire extension"))));
+          lx.next();
+          if (have && !jump && layer >= 0 && fits(at) && fits(p)) {
+            if (p.x != at.x && p.y != at.y) {
+              ++c.diagonal;
+            } else {
+              // The extension belongs to its own point's end of the wire.
+              const bool back = p.x < at.x || p.y < at.y;
+              const Point a = back ? p : at, b = back ? at : p;
+              form.beyond_lo = back ? e : beyond;
+              form.beyond_hi = back ? beyond : e;
+              WireShape w;
+              w.x = local(a.x - o.x);
+              w.y = local(a.y - o.y);
+              w.vertical = a == b ? out.vertical()[static_cast<std::size_t>(layer)] : a.x == b.x;
+              w.length = local(w.vertical ? b.y - a.y : b.x - a.x);
+              w.layer = static_cast<std::uint8_t>(layer);
+              out.add(w, status, form);
+            }
+          }
+          if (bad && have) c.bad_layers.push_back(layer_name), bad = false;
+          at = p;
+          beyond = e;
+          have = true;
+          jump = false;
+        } else if (t == "TAPER") {
+          form.rule = kInvalidId;
+        } else if (t == "TAPERRULE") {
+          const std::string_view name = lx.expect_any("rule name");
+          const auto r = names.rules->find(name);
+          if (r == names.rules->end()) c.bad_rules.push_back(name);
+          form.rule = r == names.rules->end() ? kInvalidId : r->second;
+        } else if (t == "STYLE") {
+          lx.expect_any("style number");
+          ++c.styles;
+        } else if (t == "MASK") {
+          lx.expect_any("mask number");
+          ++c.masks;
+        } else if (t == "VIRTUAL") {
+          ++c.virtuals;
+          jump = true;
+        } else if (t == "RECT") {
+          lx.expect("(");
+          WirePatch p;
+          for (std::int32_t* v : {&p.xlo, &p.ylo, &p.xhi, &p.yhi}) *v = local(to_dbu(lx.number("RECT distance")));
+          lx.expect(")");
+          if (p.xlo > p.xhi) std::swap(p.xlo, p.xhi);
+          if (p.ylo > p.yhi) std::swap(p.ylo, p.yhi);
+          if (bad) c.bad_layers.push_back(layer_name), bad = false;
+          if (layer < 0 || !have || !fits(at)) continue;
+          p.x = local(at.x - o.x);
+          p.y = local(at.y - o.y);
+          p.layer = static_cast<std::uint8_t>(layer);
+          p.status = status;
+          out.add(p);
+        } else {
+          const auto v = names.vias.find(t);
+          Orient turn = Orient::N;
+          if (parse_orient(lx.peek(), turn)) lx.next();
+          const ViaType* const type = v != names.vias.end() ? &(*names.types)[v->second] : nullptr;
+          const std::int32_t lo = type ? type->lower() : -1, hi = type ? type->upper() : -1;
+          if (lo < 0 || lo == hi || v->second >= ViaStack::kMaxTypes) {
+            c.bad_vias.push_back(t);
+            continue;
+          }
+          if (have && fits(at)) {
+            if (turn != Orient::N) c.turned.emplace_back(static_cast<std::uint32_t>(out.data().vias.size()), turn);
+            out.add(ViaStack(local(at.x - o.x), local(at.y - o.y), lo, hi, v->second), status);
+          }
+          // The path goes on on the via's other layer.
+          layer = layer == lo ? hi : layer == hi ? lo : layer;
+          bad = false;
+        }
+      }
+    } while (lx.peek() == "NEW" && !lx.next().empty());
+  }
+
+  static void parse_net(Lexer& lx, NetChunk& c, const WireNames& names) {
     NetRec n;
     n.name = lx.expect_any("net name");
     n.line = lx.line();
@@ -2325,26 +2508,9 @@ class DefParser {
       c.nets.push_back(n);
       return;
     }
-    for (;;) {
-      const std::string_view t = lx.expect_any(";");
-      if (t == ";") break;
-      if (t == "+") {
-        // Net options and routed wiring: + WEIGHT and + NONDEFAULTRULE are kept.
-        auto option = [&] {
-          const std::string_view o = lx.peek();
-          if (o == "WEIGHT") {
-            lx.next();
-            n.weight = lx.number("net weight");
-          } else if (o == "NONDEFAULTRULE") {
-            lx.next();
-            n.rule = lx.expect_any("rule name");
-          }
-        };
-        option();
-        for (std::string_view w = lx.expect_any(";"); w != ";"; w = lx.expect_any(";"))
-          if (w == "+") option();
-        break;
-      }
+    if (c.wires) c.wires->begin_net(static_cast<Id>(c.nets.size()), 0);
+    std::string_view t = lx.expect_any(";");
+    for (; t != ";" && t != "+"; t = lx.expect_any(";")) {
       if (t != "(") lx.fail("expected '(' in net '" + std::string(n.name) + "', got '" + std::string(t) + "'");
       ConnRec cr;
       cr.comp = lx.expect_any("component name");
@@ -2353,6 +2519,41 @@ class DefParser {
       for (std::string_view w = lx.expect_any(")"); w != ")"; w = lx.expect_any(")")) {}
       c.conns.push_back(cr);
     }
+    // Net options and wires.
+    Id subnet_rule = WireForm::kNetRule;
+    while (t == "+") {
+      const std::string_view o = lx.peek();
+      if (o == "WEIGHT") {
+        lx.next();
+        n.weight = lx.number("net weight");
+      } else if (o == "NONDEFAULTRULE") {
+        lx.next();
+        n.rule = lx.expect_any("rule name");
+      } else if (o == "SUBNET" && c.wires) {
+        lx.next();
+        lx.expect_any("subnet name");
+        while (lx.peek() == "(")
+          while (lx.expect_any(")") != ")") {}
+        subnet_rule = WireForm::kNetRule;
+        if (lx.peek() == "NONDEFAULTRULE") {
+          lx.next();
+          const auto r = names.rules->find(lx.expect_any("rule name"));
+          subnet_rule = r == names.rules->end() ? kInvalidId : r->second;
+        }
+        // Its wires follow with a '+' or, as some tools write it, without.
+        if (const auto s = wire_status(lx.peek())) {
+          lx.next();
+          parse_wiring(lx, c, names, *s, subnet_rule);
+          subnet_rule = WireForm::kNetRule;
+        }
+      } else if (const auto s = c.wires ? wire_status(o) : std::nullopt) {
+        lx.next();
+        parse_wiring(lx, c, names, *s, subnet_rule);
+      }
+      // The rest of the option, word by word.
+      for (t = lx.expect_any(";"); t != ";" && t != "+"; t = lx.expect_any(";")) {}
+    }
+    if (c.wires && c.wires->net_empty()) c.wires->drop_net();
     n.count = static_cast<std::uint32_t>(c.conns.size()) - n.first;
     c.nets.push_back(n);
   }
@@ -2484,6 +2685,9 @@ class DefParser {
       kept.push_back(static_cast<std::uint32_t>(i));
     }
     const std::size_t nn = kept.size();
+    if (wires_ && nn < nets_.size())  // numbers without the nets left out, which have no wires
+      for (std::size_t i = 0; i < wires_->nets().size(); ++i)
+        wires_->set_net(i, static_cast<Id>(std::lower_bound(kept.begin(), kept.end(), static_cast<std::uint32_t>(wires_->nets()[i].net)) - kept.begin()));
     {
       std::vector<std::string_view> names(nn);
       par::parallel_for(0, nn, 16384, [&](std::size_t lo, std::size_t hi) {
@@ -2904,6 +3108,13 @@ class DefParser {
         if (!no_area.empty())
           HERMES_DEF_WARN("DEF-0014", "the LEF has no minimum area for" + no_area + ": the shortest wire there is taken to be as long as wide");
       }
+      if (wires_ && !wires_->empty()) {
+        rep_.num_routed_nets = wires_->nets().size();
+        for (const PackedWire& w : wires_->data().wires) rep_.num_wires += w.length != PackedWire::kMaxLength;
+        rep_.num_vias = wires_->data().vias.size();
+        rep_.num_patches = wires_->data().patches.size();
+        *opts_.wires = std::make_shared<StoredWires>(std::move(*wires_));
+      }
       via_types();
       rep_.num_via_types = via_types_->size();
       design_.set_via_types(std::move(via_types_));
@@ -2950,6 +3161,8 @@ class DefParser {
   std::vector<LefVia> def_vias_;  // DBU
   StringMap<std::size_t> def_via_index_;
   std::shared_ptr<ViaTypes> via_types_;
+  std::map<std::pair<std::int32_t, Orient>, std::int32_t> turned_types_;
+  std::optional<StoredWires> wires_;  // net = place in nets_, until build_netlist()
   PgNetwork pg_;
   struct DefTracks {
     TrackGrid grid;  // layer not set yet
@@ -2979,11 +3192,15 @@ Design read_def_string(std::string_view text, const LefLibrary& lib, DefReadRepo
   DefReadReport local;
   DefReadReport& rep = report ? *report : local;
   rep = {};
+  if (opts.wires) opts.wires->reset();
   Design d = DefParser(text, source, lib, rep, opts).parse();
   HLOG_INFO(lg_def, "read DEF {}: {} components ({} macros, {} fixed, {} unplaced), {} I/O pins, "
             "{} nets, {} pins, {} rows, {} PG wires, {} PG vias, {} warnings",
             source, rep.num_components, rep.num_macros, rep.num_fixed, rep.num_unplaced,
             rep.num_io_pins, rep.num_nets, rep.num_pins, rep.num_rows, rep.num_pg_wires, rep.num_pg_vias, rep.num_warnings);
+  if (rep.num_routed_nets > 0)
+    HLOG_INFO(lg_def, "read the wires of {} nets: {} wires, {} vias, {} patches, {:.1f} MB", rep.num_routed_nets, rep.num_wires, rep.num_vias, rep.num_patches,
+              static_cast<double>((*opts.wires)->memory_bytes()) / 1e6);
   return d;
 }
 
@@ -3012,18 +3229,22 @@ namespace hermes::io {
 
 namespace {
 
+/// f(text, i) for each of n items, in order: formatted in parallel, a few
+/// blocks at a time, so that the file is never in memory as a whole.
 template <class F>
-std::vector<std::string> def_blocks(std::size_t n, std::size_t per_item, F&& f) {
-  const std::size_t nb = std::max<std::size_t>(1, std::min<std::size_t>(par::block_count(n, 16384), 256));
-  const std::size_t bs = (n + nb - 1) / nb;
-  std::vector<std::string> parts(nb);
-  par::parallel_for_each(0, nb, [&](std::size_t b) {
-    const std::size_t lo = b * bs, hi = std::min(n, lo + bs);
-    if (lo >= hi) return;
-    parts[b].reserve((hi - lo) * per_item);
-    for (std::size_t i = lo; i < hi; ++i) f(parts[b], i);
-  });
-  return parts;
+void write_items(PartFile& file, std::size_t n, F&& f) {
+  constexpr std::size_t kItems = 4096;
+  const std::size_t blocks = (n + kItems - 1) / kItems;
+  std::vector<std::string> text(std::min<std::size_t>(blocks, 8 * static_cast<std::size_t>(par::num_threads())));
+  for (std::size_t first = 0; first < blocks; first += text.size()) {
+    const std::size_t k = std::min(text.size(), blocks - first);
+    par::parallel_for_each(0, k, [&](std::size_t b) {
+      text[b].clear();
+      const std::size_t lo = (first + b) * kItems, hi = std::min(n, lo + kItems);
+      for (std::size_t i = lo; i < hi; ++i) f(text[b], i);
+    });
+    for (std::size_t b = 0; b < k; ++b) file.write(text[b]);
+  }
 }
 
 void put_pt(std::string& out, Point p) {
@@ -3034,10 +3255,168 @@ void put_pt(std::string& out, Point p) {
   out += " )";
 }
 
+/// Names and choices for the wires of a DEF.
+class WireWriter {
+ public:
+  WireWriter(const Design& d, const StoredWires& w, bool global) : d_(d), w_(w), global_(global), used_(d.via_types() ? d.via_types()->size() : 0) {
+    // Vias of the global router have no type yet: the default one of each cut
+    // layer, or the first there is.
+    plain_.assign(d.routing_layers().size(), -1);
+    for (std::size_t i = 0; i < used_.size(); ++i) {
+      const ViaType& t = types()[static_cast<std::int32_t>(i)];
+      const std::int32_t lo = t.lower();
+      if (t.orient != Orient::N || lo < 0 || t.upper() != lo + 1) continue;
+      std::int32_t& p = plain_[static_cast<std::size_t>(lo)];
+      if (p < 0 || (t.is_default && !types()[p].is_default)) p = static_cast<std::int32_t>(i);
+    }
+    par::parallel_for(0, w.data().vias.size(), 1 << 16, [&](std::size_t lo, std::size_t hi) {
+      for (std::size_t k = lo; k < hi; ++k) {
+        if (!wanted(w.data().via_status[k])) continue;
+        const ViaStack& v = w.data().vias[k];
+        if (v.type() >= 0 && static_cast<std::size_t>(v.type()) < used_.size()) used_[static_cast<std::size_t>(v.type())].store(1, std::memory_order_relaxed);
+        else
+          for (std::size_t l = v.lo; l < v.hi; ++l)
+            if (plain_[l] >= 0) used_[static_cast<std::size_t>(plain_[l])].store(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  /// The VIAS section: the types in use that the LEF does not have.
+  std::string vias() const {
+    std::string s;
+    std::vector<std::uint8_t> done(used_.size(), 0);
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < used_.size(); ++i) {
+      if (used_[i].load() == 0) continue;
+      // Turned ones are the type with this name, turned.
+      const std::int32_t k = types().find(types()[static_cast<std::int32_t>(i)].name);
+      if (k < 0 || done[static_cast<std::size_t>(k)] || types()[k].source == ViaSource::Lef) continue;
+      done[static_cast<std::size_t>(k)] = 1;
+      const ViaType& t = types()[k];
+      ++n;
+      s += "- " + t.name;
+      const auto rect = [&](const std::string& layer, const Rect& r) {
+        s += "\n  + RECT " + layer + ' ';
+        put_pt(s, {r.xlo, r.ylo});
+        s += ' ';
+        put_pt(s, {r.xhi, r.yhi});
+      };
+      for (const ViaType::Pad& p : t.pads) rect(layer(static_cast<std::size_t>(p.layer)), p.box);
+      if (t.cut_layer >= 0)
+        for (const Rect& r : t.cuts) rect(types().cut_layers()[static_cast<std::size_t>(t.cut_layer)].name, r);
+      s += " ;\n";
+    }
+    return n == 0 ? std::string() : "\nVIAS " + std::to_string(n) + " ;\n" + s + "END VIAS\n";
+  }
+
+  void net(std::string& out, Id n) const {
+    const std::size_t i = w_.find(n);
+    if (i == StoredWires::kNone) return;
+    group(out, i, false);
+    group(out, i, true);
+  }
+
+  std::size_t left_out() const { return left_out_; }
+  std::size_t untyped() const { return untyped_; }
+
+ private:
+  const ViaTypes& types() const { return *d_.via_types(); }
+  const std::string& layer(std::size_t l) const { return d_.routing_layers()[l].name; }
+  bool wanted(WireStatus s) const { return s != WireStatus::Global || global_; }
+
+  /// The kept or the other wires of a net.
+  void group(std::string& out, std::size_t i, bool kept) const {
+    bool first = true;
+    const Point o = w_.from();
+    const auto start = [&](std::size_t l) {
+      out += first ? kept ? "\n  + FIXED " : "\n  + ROUTED " : "\n    NEW ";
+      out += layer(l);
+      out += ' ';
+      first = false;
+    };
+    const auto point = [&](Point p, const Point* prev, std::int32_t beyond) {
+      out += "( ";
+      if (prev && prev->x == p.x) out += '*';
+      else put_int(out, p.x);
+      out += ' ';
+      if (prev && prev->y == p.y && prev->x != p.x) out += '*';
+      else put_int(out, p.y);
+      if (beyond != WireForm::kHalfWidth) {
+        out += ' ';
+        put_int(out, beyond);
+      }
+      out += " )";
+    };
+    std::size_t skipped = 0;
+    w_.each(
+        i,
+        [&](const WireShape& w, WireStatus s, const WireForm& f) {
+          if (!wanted(s)) return void(++skipped);
+          if (wire_kept(s) != kept) return;
+          start(w.layer);
+          if (f.rule == kInvalidId) {
+            out += "TAPER ";
+          } else if (f.rule >= 0) {
+            out += "TAPERRULE ";
+            out += d_.route_rules()[static_cast<std::size_t>(f.rule)].name;
+            out += ' ';
+          }
+          const Point a{o.x + w.x, o.y + w.y}, b{o.x + w.x1(), o.y + w.y1()};
+          point(a, nullptr, f.beyond_lo);
+          out += ' ';
+          point(b, &a, f.beyond_hi);
+        },
+        [&](const ViaStack& v, WireStatus s) {
+          if (!wanted(s)) return void(++skipped);
+          if (wire_kept(s) != kept) return;
+          const auto put = [&](std::size_t l, std::int32_t type) {
+            const ViaType& t = types()[type];
+            start(l);
+            put_pt(out, {o.x + v.x, o.y + v.y});
+            out += ' ';
+            out += t.name;
+            if (t.orient != Orient::N) {
+              out += ' ';
+              out += orient_name(t.orient);
+            }
+          };
+          if (v.type() >= 0 && static_cast<std::size_t>(v.type()) < used_.size()) return put(v.lo, v.type());
+          for (std::size_t l = v.lo; l < v.hi; ++l) {
+            if (plain_[l] >= 0) put(l, plain_[l]);
+            else untyped_.fetch_add(1, std::memory_order_relaxed);
+          }
+        });
+    for (const WirePatch& p : w_.patches(i)) {
+      if (!wanted(p.status) || wire_kept(p.status) != kept) continue;
+      start(p.layer);
+      put_pt(out, {o.x + p.x, o.y + p.y});
+      out += " RECT (";
+      for (const std::int32_t v : {p.xlo, p.ylo, p.xhi, p.yhi}) {
+        out += ' ';
+        put_int(out, v);
+      }
+      out += " )";
+    }
+    if (!kept) left_out_.fetch_add(skipped, std::memory_order_relaxed);
+  }
+
+  const Design& d_;
+  const StoredWires& w_;
+  bool global_;
+  std::vector<std::atomic<std::uint8_t>> used_;  // [via type]
+  std::vector<std::int32_t> plain_;              // [lower layer]
+  mutable std::atomic<std::size_t> left_out_{0}, untyped_{0};
+};
+
 }  // namespace
 
 void write_def(const Design& d, const std::string& path, const DefWriteOptions& opts) {
-  std::vector<std::string> parts;
+  PartFile file(path);
+  std::optional<WireWriter> wires;
+  if (opts.wires && opts.nets) {
+    if (d.routing_layers().empty()) HLOG_WARN(lg_def, "write_def: no wires written, for the design has no named layers");
+    else wires.emplace(d, *opts.wires, opts.global_wires);
+  }
   std::string head;
   head += "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN ";
   head += d.name();
@@ -3105,15 +3484,16 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     }
     head += "END NONDEFAULTRULES\n";
   }
+  if (wires) head += wires->vias();
   std::size_t live = 0;
   for (const Cell& c : d.cells()) live += !c.removed;
   head += "\nCOMPONENTS ";
   put_int(head, static_cast<long long>(live));
   head += " ;\n";
-  parts.push_back(std::move(head));
+  file.write(head);
 
   std::atomic<std::size_t> no_master{0};
-  auto comps = def_blocks(d.num_cells(), 64, [&](std::string& out, std::size_t i) {
+  write_items(file, d.num_cells(), [&](std::string& out, std::size_t i) {
     const Cell& c = d.cells()[i];
     if (c.removed) return;
     out += "- ";
@@ -3143,7 +3523,6 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     out += orient_name(c.orient);
     out += " ;\n";
   });
-  for (auto& s : comps) parts.push_back(std::move(s));
 
   std::string mid = "END COMPONENTS\n\n";
   std::size_t nio = 0;
@@ -3178,7 +3557,7 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     mid += " N ;\n";
   }
   mid += "END PINS\n\n";
-  parts.push_back(std::move(mid));
+  file.write(mid);
 
   if (opts.nets) {
     std::size_t live_nets = 0;
@@ -3186,8 +3565,8 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
     std::string nh = "NETS ";
     put_int(nh, static_cast<long long>(live_nets));
     nh += " ;\n";
-    parts.push_back(std::move(nh));
-    auto nets = def_blocks(d.num_nets(), 96, [&](std::string& out, std::size_t n) {
+    file.write(nh);
+    write_items(file, d.num_nets(), [&](std::string& out, std::size_t n) {
       const Net& net = d.nets()[n];
       if (net.removed) return;
       out += "- ";
@@ -3213,17 +3592,20 @@ void write_def(const Design& d, const std::string& path, const DefWriteOptions& 
         out += " + NONDEFAULTRULE ";
         out += d.route_rules()[static_cast<std::size_t>(net.rule)].name;
       }
+      if (wires) wires->net(out, static_cast<Id>(n));
       out += " ;\n";
     });
-    for (auto& s : nets) parts.push_back(std::move(s));
-    parts.push_back("END NETS\n\n");
+    file.write("END NETS\n\n");
   }
-  parts.push_back("END DESIGN\n");
-  write_parts(path, parts);
+  file.write("END DESIGN\n");
+  file.close();
   if (no_master) {
     HLOG_INFO(lg_def, "write_def: {} cells had no master; wrote {}<w>x<h> names", no_master.load(),
               opts.missing_master_prefix);
   }
+  if (wires && wires->left_out() > 0)
+    HLOG_INFO(lg_def, "write_def: {} wires and vias of the global router are not in the DEF: only detailed and fixed ones are (io.user.def.global_wires writes them, too)", wires->left_out());
+  if (wires && wires->untyped() > 0) HLOG_WARN_ID(lg_def, "DEF-0026", "write_def: {} vias left out: the design has no via type for their layers", wires->untyped());
   HLOG_INFO(lg_def, "wrote DEF {} ({} components, {} nets)", path, live, d.num_nets());
 }
 

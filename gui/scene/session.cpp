@@ -34,6 +34,9 @@ struct Session::Loaded {
   std::string source;
   double seconds = 0.0;
   std::vector<io::InputItem> timing_files;  ///< From the manifest.
+  std::unique_ptr<FlowEngines> engines;     ///< With the wires of the file; null: it has none.
+  std::shared_ptr<const RouteShapes> routes;
+  std::shared_ptr<const StoredWires> statuses;
 };
 
 namespace {
@@ -161,7 +164,14 @@ void Session::install(std::unique_ptr<Loaded> l) {
   statuses_.reset();
   routes_version_ = 0;
   use_timing_files(config_, l->timing_files);
-  engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
+  if (l->engines) {
+    engines_ = std::move(l->engines);
+    engines_->router.set_options(config_.of<GlobalRouterOptions>());  // they may have changed since
+    routes_ = std::move(l->routes);
+    statuses_ = std::move(l->statuses);
+  } else {
+    engines_ = std::make_unique<FlowEngines>(config_.of<GlobalRouterOptions>());
+  }
   engines_->timing = config_.of<TimingOptions>();
   engines_->attach_timing(*design_);
   engines_->incremental.attach(*design_);
@@ -196,6 +206,13 @@ bool Session::open(const std::string& path, const io::Options& given, std::strin
           l->pub = std::make_unique<SnapshotPublisher>(*l->design);
           l->source = path;
           l->timing_files = std::move(info.plan.timing);
+          if (info.wires) {
+            ctl.stage_progress(0.5, "wires");
+            l->engines = std::make_unique<FlowEngines>(gr);
+            use_wires_design(*l->design, *l->engines, std::move(info.wires));
+            l->routes = l->engines->router.shapes(*l->design);
+            l->statuses = l->engines->router.statuses();
+          }
           l->seconds = now_s() - t0;
           HLOG_INFO(log_gui, "loaded {} ({} cells, {} nets) in {:.3f} s", path, l->design->num_cells(),
                     l->design->num_nets(), l->seconds);
@@ -413,19 +430,13 @@ bool Session::save(const std::string& path, std::string* why, const io::Options&
   opts.merge_defaults(config_.of<io::Options>());
   return start_task(
       "save",
-      [path, opts](Design& d, FlowEngines&, RunControl&, TaskOutput& out) {
-        if (std::filesystem::path(path).extension() == ".hdb") {
-          io::SaveOptions so;
-          so.compress = opts.get_bool("hdb.compress", true);
-          so.note = opts.get("hdb.note");
-          const auto r = io::save_design(d, path, so);
-          out.summary = std::format("saved {} ({:.1f} MB) in {:.3f} s", path, static_cast<double>(r.file_bytes) / 1e6,
-                                    r.seconds);
-        } else {
-          const double t0 = now_s();
-          io::write_design(d, path, {}, opts);
-          out.summary = std::format("wrote {} in {:.3f} s", path, now_s() - t0);
-        }
+      [path, opts](Design& d, FlowEngines& eng, RunControl&, TaskOutput& out) {
+        const double t0 = now_s();
+        write_design_and_wires(d, eng, path, {}, opts);
+        std::error_code ec;
+        const auto bytes = std::filesystem::path(path).extension() == ".hdb" ? std::filesystem::file_size(path, ec) : 0;
+        out.summary = bytes > 0 && !ec ? std::format("saved {} ({:.1f} MB) in {:.3f} s", path, static_cast<double>(bytes) / 1e6, now_s() - t0)
+                                       : std::format("wrote {} in {:.3f} s", path, now_s() - t0);
       },
       false, why);
 }

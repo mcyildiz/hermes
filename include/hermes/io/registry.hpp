@@ -47,6 +47,7 @@
 
 #include "hermes/db/design.hpp"
 #include "hermes/io/common.hpp"
+#include "hermes/route/wire_status.hpp"
 
 namespace hermes::io {
 
@@ -79,6 +80,9 @@ struct LoadInfo {
   double seconds = 0.0;
   std::vector<std::pair<std::string, std::string>> stats;  ///< Reader-specific summary.
   std::size_t num_warnings = 0;
+  /// The wires of nets in the input (io.user.def.wires, io.user.hdb.wires);
+  /// null if it has none. For GlobalRouter::set_wires().
+  std::shared_ptr<StoredWires> wires;
 };
 
 class Reader {
@@ -105,7 +109,9 @@ class Writer {
   virtual std::string_view description() const = 0;
   /// File extensions that select this writer (".def"); may be empty.
   virtual std::vector<std::string_view> extensions() const = 0;
-  virtual void write(const Design& d, const std::string& path, const Options& opts) const = 0;
+  /// `wires`: those of the nets, or null. Formats without wires ignore them.
+  virtual void write(const Design& d, const std::string& path, const Options& opts, const StoredWires* wires) const = 0;
+  virtual bool takes_wires() const { return false; }
 };
 
 class Registry {
@@ -144,8 +150,8 @@ Design load_input(const std::string& path, const Options& opts = {}, LoadInfo* i
                   const Registry& reg = Registry::global());
 
 /// Writes with the named writer, or the one picked by the path's extension
-/// when `format` is empty. Throws std::invalid_argument for an unknown one.
+/// when `format` is empty. `wires`: GlobalRouter::wires(). Throws std::invalid_argument for an unknown one.
 void write_design(const Design& d, const std::string& path, std::string_view format = {},
-                  const Options& opts = {}, const Registry& reg = Registry::global());
+                  const Options& opts = {}, const Registry& reg = Registry::global(), const StoredWires* wires = nullptr);
 
 }  // namespace hermes::io

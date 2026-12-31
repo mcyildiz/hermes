@@ -203,18 +203,26 @@ void put_double(std::string& out, double v) {
   out.append(buf, r.ptr);
 }
 
+PartFile::PartFile(const std::string& path) : path_(path), f_(std::fopen(path.c_str(), "wb")) {
+  if (!f_) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
+}
+
+PartFile::~PartFile() {
+  if (f_) std::fclose(f_);
+}
+
+void PartFile::write(std::string_view s) {
+  if (!s.empty() && std::fwrite(s.data(), 1, s.size(), f_) != s.size()) throw std::runtime_error("error writing " + path_);
+}
+
+void PartFile::close() {
+  if (std::fclose(std::exchange(f_, nullptr)) != 0) throw std::runtime_error("error writing " + path_);
+}
+
 void write_parts(const std::string& path, const std::vector<std::string>& parts) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
-  bool ok = true;
-  for (const std::string& s : parts) {
-    if (!s.empty() && std::fwrite(s.data(), 1, s.size(), f) != s.size()) {
-      ok = false;
-      break;
-    }
-  }
-  if (std::fclose(f) != 0) ok = false;
-  if (!ok) throw std::runtime_error("error writing " + path);
+  PartFile f(path);
+  for (const std::string& s : parts) f.write(s);
+  f.close();
 }
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 #include "local_route.hpp"
 #include "short_wires.hpp"
+#include "wire_parts.hpp"
 #include "hermes/route/pin_access.hpp"
 #include "net_tree.hpp"
 
@@ -36,8 +37,6 @@ HERMES_LOG_CHANNEL(log_la, "route.global.layer");
 using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
-constexpr std::uint8_t kNoLayer = 0xff;
-constexpr std::uint8_t kCounted = 0x80;  // choose_layers(): counted on this layer, but not bound to it
 /// How far (GCells) a Steiner point may move off a blocked or full GCell.
 constexpr int kSteinerRadius = 6;
 
@@ -135,6 +134,49 @@ class MinHeap {
   std::vector<std::uint64_t> v_;
 };
 
+/// Sets of layers. Where there are many of them they are stored in as many
+/// words as the design's layers need (one up to 32 layers).
+constexpr std::size_t mask_words(std::size_t layers) { return (layers + 31) / 32; }
+inline void set_layer(std::uint32_t* words, int layer) { words[layer / 32] |= std::uint32_t{1} << (layer % 32); }
+class LayerBits {
+ public:
+  LayerBits() = default;
+  LayerBits(const std::uint32_t* words, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) w_[i / 2] |= std::uint64_t{words[i]} << (32 * (i % 2));
+  }
+  static LayerBits lowest_only() {
+    LayerBits b;
+    b.w_[0] = 1;
+    return b;
+  }
+  void set(std::size_t l) { w_[l / 64] |= std::uint64_t{1} << (l % 64); }
+  bool has(std::size_t l) const { return (w_[l / 64] >> (l % 64) & 1) != 0; }
+  bool any() const {
+    std::uint64_t a = 0;
+    for (std::uint64_t w : w_) a |= w;
+    return a != 0;
+  }
+  // These two only if there is any.
+  std::size_t lowest() const {
+    std::size_t i = 0;
+    while (w_[i] == 0) ++i;
+    return 64 * i + static_cast<std::size_t>(std::countr_zero(w_[i]));
+  }
+  std::size_t highest() const {
+    std::size_t i = kWords - 1;
+    while (w_[i] == 0) --i;
+    return 64 * i + 63 - static_cast<std::size_t>(std::countl_zero(w_[i]));
+  }
+  LayerBits& operator|=(const LayerBits& o) {
+    for (std::size_t i = 0; i < kWords; ++i) w_[i] |= o.w_[i];
+    return *this;
+  }
+
+ private:
+  static constexpr std::size_t kWords = (kMaxRoutingLayers + 63) / 64;
+  std::array<std::uint64_t, kWords> w_{};
+};
+
 /// Per-thread search scratch, sized to the largest grid seen. Stamps avoid
 /// clearing arrays between searches.
 struct Scratch {
@@ -147,7 +189,7 @@ struct Scratch {
   std::vector<int> local;
   std::vector<float> depth;           // way from the driver, GCells: of the nodes of a tree with NetCrit
   std::vector<std::int8_t> lmin, lmax;  // via computation
-  std::vector<std::uint32_t> lmask;     // a net's layers per GCell
+  std::vector<LayerBits> lmask;         // a net's layers per GCell
   std::uint32_t ns = 0, es = 0xffffffffu, ms = 0;
   MinHeap heap;
   std::vector<int> uf;
@@ -162,7 +204,7 @@ struct Scratch {
       depth.assign(nodes, 0.0f);
       lmin.assign(nodes, 0);
       lmax.assign(nodes, 0);
-      lmask.assign(nodes, 0);
+      lmask.assign(nodes, {});
       ns = ms = 0;
     }
     if (estamp.size() < edges) {
@@ -230,13 +272,14 @@ std::uint64_t pin_key(std::span<const int> nodes) {
 
 /// The layers a net has to stay on (Net::min_layer, max_layer).
 struct LayerRange {
-  int lo = 0, hi = 255;
-  bool open() const { return lo == 0 && hi == 255; }
+  static constexpr int kTop = kMaxRoutingLayers - 1;  // no limit
+  int lo = 0, hi = kTop;
+  bool open() const { return lo == 0 && hi == kTop; }
   bool has(int l) const { return l >= lo && l <= hi; }
 };
 LayerRange layer_range(const Design& d, Id net) {
   const Net& n = d.nets()[static_cast<std::size_t>(net)];
-  return {std::max<int>(n.min_layer, 0), n.max_layer < 0 ? 255 : n.max_layer};
+  return {std::max<int>(n.min_layer, 0), n.max_layer < 0 ? LayerRange::kTop : int{n.max_layer}};
 }
 
 /// Key of a net's exact pin positions; its low 16 bits are the layers it has to stay on.
@@ -362,12 +405,20 @@ struct LocalWires {
   std::uint32_t h = 0, v = 0;
   bool operator==(const LocalWires&) const = default;
 };
-/// The real wires of a net with a status that is kept (wire_kept()), as they
-/// were when it got it.
-struct KeptWires {
-  std::uint64_t place = 0;               // place_key() of the pins they were made for
-  std::vector<RouteShapes::Wire> wires;  // from State::kept_from
-  std::vector<RouteShapes::Via> vias;
+/// The kept wires (wire_kept()) of a net that needs other wires, too, on the graph.
+struct Held {
+  std::vector<std::uint32_t> edges;  // sorted: their tracks. The net's route always has them.
+  std::vector<std::uint8_t> layers;  // of `edges`
+  std::vector<std::pair<int, int>> links;  // GCells they join where the graph has no edge: below the routing layers
+  std::vector<std::pair<int, int>> nodes;  // GCell and layer, sorted: at least one of each connected piece, and all of `links`
+  bool has(std::uint32_t e) const { return std::binary_search(edges.begin(), edges.end(), e); }
+};
+/// State::hold of a net. 0: all its wires are Global.
+enum Hold : std::uint8_t {
+  kStored = 1,  // State::stored has wires of it
+  kFixed = 2,   // some of them are kept
+  kWhole = 4,   // and they are all its wires. Else the net was routed since: what is stored and not kept is outdated
+  kAll = 8,     // all are kept: nothing to route while its pins stay
 };
 struct Saved {
   Id net;
@@ -381,8 +432,7 @@ struct Saved {
   std::vector<std::uint32_t> stacks;
   std::uint8_t group;
   std::shared_ptr<const NetCrit> crit;
-  WireStatus status = WireStatus::Global;
-  std::shared_ptr<const KeptWires> kept = nullptr;  // only in RemovedRoutes
+  std::uint8_t hold = 0;
 };
 
 /// Per net, the places where its vias pass through a layer without a wire of
@@ -456,7 +506,7 @@ struct GlobalRouter::State {
     struct Block {
       std::array<std::uint32_t, kBlock + 1> begin{};
       std::vector<int> nodes;
-      std::vector<std::uint32_t> masks;  // as nodes, or empty: all 1
+      std::vector<std::uint32_t> masks;  // mask_words() per node, or empty: the lowest layer for all
     };
     std::vector<Block> blocks;
   } pins;
@@ -498,34 +548,55 @@ struct GlobalRouter::State {
   std::vector<float> base;          // scratch: edge overflow before an incremental reroute
   std::vector<std::uint8_t> retry_full;  // net failed a local reroute: next time whole
 
-  // Per net; empty: all Global.
-  std::vector<WireStatus> status;
-  /// Of the nets whose status is kept, and of no others. Outlives the graph.
-  std::unordered_map<Id, std::shared_ptr<const KeptWires>> kept;
-  Point kept_from;
+  /// The wires of nets that are not all Global. Null: there are none. Outlives the graph.
+  std::shared_ptr<const StoredWires> stored;
+  std::vector<std::uint8_t> hold;      // per net: Hold; empty without `stored`
+  std::unordered_map<Id, Held> held;   // of the nets with kFixed and not kWhole
+  bool loosened = false;               // `stored` has wires that are outdated
   LayerStack kept_stack;  // these two only without a graph
   BinGrid kept_grid;
-  bool is_kept(Id net) const { return !kept.empty() && wire_kept(status[static_cast<std::size_t>(net)]); }
-  const KeptWires* kept_wires(Id net) const {
-    if (kept.empty()) return nullptr;
-    const auto it = kept.find(net);
-    return it == kept.end() ? nullptr : it->second.get();
+  std::uint8_t hold_of(Id net) const { return hold.empty() ? std::uint8_t{0} : hold[static_cast<std::size_t>(net)]; }
+  /// Nothing to route: all wires are kept, and were made for the pins as they
+  /// are, or as they were before the update() to come.
+  bool is_kept(Id net) const { return (hold_of(net) & kAll) != 0; }
+  const Held* held_of(Id net) const {
+    if (held.empty() || (hold_of(net) & (kFixed | kWhole)) != kFixed) return nullptr;
+    const auto it = held.find(net);
+    return it == held.end() ? nullptr : &it->second;
   }
   const LayerStack& stack() const { return routed ? g.stack() : kept_stack; }
   const BinGrid& grid() const { return routed ? g.grid() : kept_grid; }
-  void set_status(Id net, WireStatus to) {
-    if (status.empty()) {
-      if (to == WireStatus::Global) return;
-      status.assign(edges.size(), WireStatus::Global);
+  void set_hold(Id net, std::uint8_t to) {
+    if (hold.empty()) {
+      if (to == 0) return;
+      hold.assign(edges.size(), 0);
     }
-    status[static_cast<std::size_t>(net)] = to;
+    hold[static_cast<std::size_t>(net)] = to;
   }
-  /// This router changes the route of the net.
+  /// This router changes the route of the net: only what is kept stays as it is stored.
   void touch(Id net) {
-    if (!status.empty() && !is_kept(net)) status[static_cast<std::size_t>(net)] = WireStatus::Global;
+    if (const std::uint8_t h = hold_of(net); (h & kWhole) != 0) {
+      hold[static_cast<std::size_t>(net)] = (h & kFixed) != 0 ? kStored | kFixed : 0;
+      loosened = true;
+    }
   }
-  void forget_kept(Id net) {
-    if (kept.erase(net) > 0) status[static_cast<std::size_t>(net)] = WireStatus::Global;
+  /// Forgets the stored wires of a net.
+  void forget(Id net) {
+    if (hold_of(net) == 0) return;
+    hold[static_cast<std::size_t>(net)] = 0;
+    held.erase(net);
+    loosened = true;
+  }
+  /// The stored wires without those that are outdated.
+  std::shared_ptr<const StoredWires> tidied() const {
+    if (!loosened) return stored;
+    return StoredWires::merge(stored.get(), [&](Id n) { const std::uint8_t h = hold_of(n); return h == 0 ? 0 : (h & kWhole) != 0 ? 2 : 1; }, {});
+  }
+  void tidy() {
+    if (!loosened || trial || undo_on) return;
+    stored = tidied();
+    loosened = false;
+    if (!stored) hold.clear();
   }
 
   bool layered = false;             // every route has layers
@@ -558,7 +629,7 @@ struct GlobalRouter::State {
   State(const State& o)
       : g(o.g), tracks(o.tracks), direct(o.direct), shape_layer(o.shape_layer), routed(o.routed), edges(o.edges), layers(o.layers), key(o.key), box(o.box), vias(o.vias), place(o.place), length(o.length), local(o.local), local_h(o.local_h), local_v(o.local_v), stacks(o.stacks),
         macro_key(o.macro_key), obs_key(o.obs_key), penalty(o.penalty), prio(o.prio), crit(o.crit), worst_slack(o.worst_slack),
-        status(o.status), kept(o.kept), kept_from(o.kept_from), kept_stack(o.kept_stack), kept_grid(o.kept_grid), layered(o.layered), made(o.made), made_with(o.made_with), trees(o.trees) {
+        stored(o.stored), hold(o.hold), held(o.held), loosened(o.loosened), kept_stack(o.kept_stack), kept_grid(o.kept_grid), layered(o.layered), made(o.made), made_with(o.made_with), trees(o.trees) {
     listener.s = this;
   }
   ~State() {
@@ -607,7 +678,7 @@ struct GlobalRouter::State {
     if (!local_h.empty()) local.resize(n);
     if (!prio.of.empty()) prio.of.resize(n, 0);
     if (!crit.empty()) crit.resize(n);
-    if (!status.empty()) status.resize(n, WireStatus::Global);
+    if (!hold.empty()) hold.resize(n, 0);
   }
   void recompute_box(Id net, std::span<const int> pins) {
     GBox b;
@@ -624,12 +695,12 @@ struct GlobalRouter::State {
     if (trial && !trial_set.test(net)) {
       trial_set.mark(net);
       saved.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i], local.empty() ? LocalWires{} : local[i],
-                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1), crit.empty() ? nullptr : crit[i], status.empty() ? WireStatus::Global : status[i]});
+                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1), crit.empty() ? nullptr : crit[i], hold_of(net)});
     }
     if (undo_on && !undo_set.test(net)) {
       undo_set.mark(net);
       undo.push_back({net, edges[i], layers[i], key[i], box[i], vias[i], place[i], length[i], local.empty() ? LocalWires{} : local[i],
-                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1), crit.empty() ? nullptr : crit[i], status.empty() ? WireStatus::Global : status[i]});
+                       {stacks.of(net).begin(), stacks.of(net).end()}, static_cast<std::uint8_t>(prio.group(net) + 1), crit.empty() ? nullptr : crit[i], hold_of(net)});
     }
   }
 };
@@ -654,6 +725,7 @@ struct Ctx {
   float aside = 0.0f;              ///< and how much it cares about the other nets, 0 to 1 (as much as they do).
   const NetCrit* crit = nullptr;   ///< Timing of the net, if any sink is critical.
   float mix = 1.0f;                ///< Share of the congestion that the connection sees (NetCrit::mix()).
+  const Held* held = nullptr;      ///< Wires of the net that stay.
 };
 
 /// How full an edge would be, 0 to 1, with `over` tracks more than it has
@@ -943,6 +1015,11 @@ bool connect_net(const Ctx& c, std::span<const int> pins, std::span<const std::u
     const int ra = sc.find(la), rb = sc.find(lb);
     if (ra != rb) sc.uf[static_cast<std::size_t>(std::max(ra, rb))] = std::min(ra, rb);
   }
+  if (c.held)
+    for (const auto& [a, b] : c.held->links) {
+      const int ra = sc.find(local(a)), rb = sc.find(local(b));
+      if (ra != rb) sc.uf[static_cast<std::size_t>(std::max(ra, rb))] = std::min(ra, rb);
+    }
   // Terminals inside F; every component needs one.
   std::vector<int> term;  // local ids
   std::size_t ncomp = 0;
@@ -1176,6 +1253,11 @@ bool connect_parts(const Ctx& c, std::span<const int> pins, std::span<const std:
     const int la = local(a), lb = local(b);
     join(la, lb);
   }
+  if (c.held)
+    for (const auto& [a, b] : c.held->links) {
+      const int la = local(a), lb = local(b);
+      join(la, lb);
+    }
   const GBox w = F.b;
   const int W = w.x1 - w.x0 + 1, H = w.y1 - w.y0 + 1, nx = g.nx();
   constexpr int kFar = 1 << 28;
@@ -1472,8 +1554,10 @@ NetTree timing_tree(const RouteGraph& g, std::span<const int> nodes, const NetCr
   return t;
 }
 
-/// The layers (as bits) of the pins in a net's pin GCell i (pin_masks()).
-inline std::uint32_t mask_of(std::span<const std::uint32_t> masks, std::size_t i) { return masks.empty() ? 1u : masks[i]; }
+/// The layers of the pins in a net's pin GCell i (pin_masks()), of `layers`.
+inline LayerBits mask_of(std::span<const std::uint32_t> masks, std::size_t i, std::size_t layers) {
+  return masks.empty() ? LayerBits::lowest_only() : LayerBits(masks.data() + i * mask_words(layers), mask_words(layers));
+}
 
 /// Layers for the edges of one net, chosen together: dynamic programming over
 /// the net's tree, from the leaves to a root pin. At each GCell a net needs
@@ -1484,14 +1568,14 @@ inline std::uint32_t mask_of(std::span<const std::uint32_t> masks, std::size_t i
 ///               + kOutside outside the layers the net has to stay on
 ///   via cost  = 1 per layer, plus kOver * overflow it causes on a layer it
 ///               passes through (stacked_via_demand())
-/// `now`: the layers the edges have and are counted on (kNoLayer: none). With
-/// `keep`, edges that have a layer keep it, but for those with kCounted. Only reads the graph; the result
-/// goes to `out`. `stacks`: the net's own as the graph has them (Stacks).
+/// `now`: the layers the edges have and are counted on (kNoLayer: none).
+/// `bound`: per edge, whether it has to stay there; empty: none has to. Only
+/// reads the graph; the result goes to `out`. `stacks`: the net's own as the graph has them (Stacks).
 /// `first`: for a net that comes first on its layers, the use it looks at there
 /// (State::first()); the nets it leaves out have to go elsewhere.
 void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& o, LayerRange range, std::span<const int> pins,
                    std::span<const std::uint32_t> masks,
-                   std::span<const std::uint32_t> edges, std::span<const std::uint8_t> now, bool keep,
+                   std::span<const std::uint32_t> edges, std::span<const std::uint8_t> now, std::span<const std::uint8_t> bound,
                    std::span<const std::uint32_t> stacks, const std::vector<std::vector<std::int32_t>>* first, std::vector<std::uint8_t>& out) {
   constexpr float kFar = 1e18f;
   constexpr float kOver = 100.0f;
@@ -1501,12 +1585,13 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
   const std::size_t L = static_cast<std::size_t>(g.num_layers());
   auto at = [](int i) { return static_cast<std::size_t>(i); };
   out.assign(E, kNoLayer);
-  const auto on_layer = [&](std::size_t i) { return now[i] == kNoLayer ? -1 : now[i] & ~kCounted; };  // counted there
+  const auto on_layer = [&](std::size_t i) { return now[i] == kNoLayer ? -1 : int{now[i]}; };  // counted there
+  const auto stays = [&](std::size_t i) { return !bound.empty() && bound[i] != 0; };
   if (E == 0) return;
   if (g.h_layers().empty() || g.v_layers().empty()) {
     // Nothing to choose between; no layer at all for one direction.
     for (std::size_t i = 0; i < E; ++i)
-      out[i] = keep && now[i] < kCounted       ? now[i]
+      out[i] = stays(i)                        ? now[i]
                : g.layers_of(edges[i]).empty() ? kNoLayer
                                                : static_cast<std::uint8_t>(g.layers_of(edges[i]).front());
     return;
@@ -1517,7 +1602,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
   thread_local std::vector<std::pair<int, int>> ends;
   thread_local std::vector<int> deg, order, up, run, run_len, where;
   thread_local std::vector<std::uint8_t> tree;
-  thread_local std::vector<std::uint32_t> pin;  // layers of the pins there
+  thread_local std::vector<LayerBits> pin;  // layers of the pins there
   sc.next_marks();
   where.clear();
   adj.clear();
@@ -1541,9 +1626,9 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
     for (int n : {la, lb}) adj[at(n)][at(deg[at(n)]++)] = static_cast<int>(i);
   }
   const std::size_t N = deg.size();
-  pin.assign(N, 0);
+  pin.assign(N, {});
   for (std::size_t i = 0; i < pins.size(); ++i)
-    if (sc.mstamp[at(pins[i])] == sc.ms) pin[at(sc.local[at(pins[i])])] = mask_of(masks, i);
+    if (sc.mstamp[at(pins[i])] == sc.ms) pin[at(sc.local[at(pins[i])])] = mask_of(masks, i, L);
 
   // Breadth first from a pin: `up` is the edge to the parent (-1: a root).
   // An edge that closes a loop is not in the tree and gets its layer last.
@@ -1581,14 +1666,14 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
     }
   };
   for (std::size_t v = 0; v < N; ++v)
-    if (pin[v] && up[v] == -2) grow(static_cast<int>(v));
+    if (pin[v].any() && up[v] == -2) grow(static_cast<int>(v));
   for (std::size_t v = 0; v < N; ++v)
     if (up[v] == -2) grow(static_cast<int>(v));
 
   const float fill = static_cast<float>(o.layer_fill), by_length = static_cast<float>(o.layer_length);
   auto cost = [&](std::size_t i, std::size_t rank, int l, int len) {
     const std::uint32_t e = edges[i];
-    if (keep && now[i] < kCounted) return now[i] == l ? 0.0f : kFar;
+    if (stays(i)) return now[i] == l ? 0.0f : kFar;
     const float cap = g.layer_cap(l, e), u = static_cast<float>((first && range.has(l) ? (*first)[at(l)][e] : g.layer_use(l, e)) + (on_layer(i) == l ? 0 : 1));
     float c = 0.0f;
     if (u > cap + 1e-4f) c = kOver * (u - cap) + fill;
@@ -1606,16 +1691,15 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
 
   // pass[l]: overflow that a via through layer l at node v would cause, where
   // the net has no wire on l. False if there is none on any layer.
-  std::array<float, 32> pass{}, upto{};  // upto[l]: sum of pass below l
-  const std::size_t P = std::min<std::size_t>(L, pass.size());
+  std::array<float, kMaxRoutingLayers> pass, upto;  // set below L by passes(). upto[l]: sum of pass below l
   auto passes = [&](int v) {
     const int n = where[at(v)];
     float sum = 0.0f;
-    for (std::size_t l = 0; l < P; ++l) {
+    for (std::size_t l = 0; l < L; ++l) {
       upto[l] = sum;
       pass[l] = 0.0f;
       const int layer = static_cast<int>(l);
-      if (g.stack_tracks(layer) <= 0.0f || (pin[at(v)] >> l & 1)) continue;  // a pin's metal is there anyway
+      if (g.stack_tracks(layer) <= 0.0f || pin[at(v)].has(l)) continue;  // a pin's metal is there anyway
       const int own = std::binary_search(stacks.begin(), stacks.end(), static_cast<std::uint32_t>(n) * static_cast<std::uint32_t>(L) + static_cast<std::uint32_t>(l));
       g.for_each_edge_at(layer, n, [&](std::uint32_t e) {
         std::int32_t use = g.layer_use(layer, e);
@@ -1659,7 +1743,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
     if (own)
       for (int l : *own) mine[l] = std::numeric_limits<float>::max();
     const bool passing = passes(v);
-    if (own && kids == 1 && !pin[at(v)]) {
+    if (own && kids == 1 && !pin[at(v)].any()) {
       // A wire passing through or turning: the child's cheapest layer, plus
       // the vias from there. Sweeps up, then down.
       const float* const m = kid[0];
@@ -1674,7 +1758,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
         float c = kFar;
         std::uint8_t f = 0;
         for (std::size_t q = 0, l = first; q < L; ++q, l = static_cast<std::size_t>(static_cast<int>(l) + dir)) {
-          const float here = m[l], through = c + (l < P ? pass[l] : 0.0f);
+          const float here = m[l], through = c + pass[l];
           if (c < best[l]) best[l] = c, from[l] = f;
           if (here <= through) c = here + 1.0f, f = static_cast<std::uint8_t>(l);
           else c = through + 1.0f;
@@ -1692,8 +1776,8 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
       continue;
     }
     // Down to the lowest pin and up to the highest.
-    const std::size_t first_max = pin[at(v)] ? static_cast<std::size_t>(std::countr_zero(pin[at(v)])) + 1 : L;
-    const std::size_t top = pin[at(v)] ? static_cast<std::size_t>(31 - std::countl_zero(pin[at(v)])) : 0;
+    const std::size_t first_max = pin[at(v)].any() ? pin[at(v)].lowest() + 1 : L;
+    const std::size_t top = pin[at(v)].any() ? pin[at(v)].highest() : 0;
     for (std::size_t lo = 0; lo < first_max; ++lo) {
       std::array<float, 4> m{kFar, kFar, kFar, kFar};
       std::array<std::size_t, 4> on{L, L, L, L};  // the layer of m
@@ -1705,20 +1789,21 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
         }
         if (hi < top) continue;
         // The layers in between that no wire is on.
-        std::uint32_t wired = 0;
-        const auto inner = [&](std::size_t l) { return l > lo && l < hi && l < P; };
-        if (passing && hi > lo + 1 && hi < P) {
+        const auto inner = [&](std::size_t l) { return l > lo && l < hi; };
+        const auto wired = [&](std::size_t l, std::size_t n) {  // by one of the first n
+          for (std::size_t k = 0; k < n; ++k)
+            if (on[k] == l) return true;
+          return false;
+        };
+        if (passing && hi > lo + 1) {
           sum += upto[hi] - upto[lo + 1];
           for (std::size_t k = 0; k < kids; ++k)
-            if (inner(on[k]) && !(wired >> on[k] & 1)) {
-              wired |= std::uint32_t{1} << on[k];
-              sum -= pass[on[k]];
-            }
+            if (inner(on[k]) && !wired(on[k], k)) sum -= pass[on[k]];
         }
         if (own) {
           for (int l : *own) {
             if (static_cast<std::size_t>(l) < lo || static_cast<std::size_t>(l) > hi) continue;
-            const float c = passing && inner(at(l)) && !(wired >> l & 1) ? sum - pass[at(l)] : sum;
+            const float c = passing && inner(at(l)) && !wired(at(l), kids) ? sum - pass[at(l)] : sum;
             if (c < mine[l]) {
               mine[l] = c;
               ml[l] = static_cast<std::uint8_t>(lo);
@@ -1768,7 +1853,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
   for (std::size_t i = 0; i < E; ++i) {
     if (tree[i]) continue;
     const auto& ls = g.layers_of(edges[i]);
-    if (keep && now[i] < kCounted) {
+    if (stays(i)) {
       out[i] = now[i];
       continue;
     }
@@ -1779,13 +1864,38 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
   }
 }
 
+/// Per edge of a net, whether it is that of a kept wire. Empty: none is.
+/// Valid until the thread's next call.
+std::span<const std::uint8_t> bound_edges(const GlobalRouter::State& s, Id net, std::span<const std::uint32_t> edges) {
+  const Held* const h = s.held_of(net);
+  if (!h) return {};
+  thread_local std::vector<std::uint8_t> b;
+  b.clear();
+  for (std::uint32_t e : edges) b.push_back(h->has(e));
+  return b;
+}
+/// Takes the layers off a net's edges, but for kept wires. Not counted.
+void unlayer(GlobalRouter::State& s, Id net) {
+  auto& L = s.layers[static_cast<std::size_t>(net)];
+  const Held* const h = s.held_of(net);
+  if (!h) return std::fill(L.begin(), L.end(), kNoLayer), void();
+  const auto& E = s.edges[static_cast<std::size_t>(net)];
+  for (std::size_t k = 0, q = 0; k < E.size(); ++k) {
+    while (q < h->edges.size() && h->edges[q] < E[k]) ++q;
+    L[k] = q < h->edges.size() && h->edges[q] == E[k] ? h->layers[q] : kNoLayer;
+  }
+}
+
 /// Puts a net's edges without a layer on layers.
 void assign_layers(GlobalRouter::State& s, Id net, const GlobalRouterOptions& o, LayerRange range, std::span<const int> pins, std::span<const std::uint32_t> masks, std::span<const std::uint32_t> edges,
                    std::span<std::uint8_t> layers, std::span<const std::uint32_t> stacks) {
   if (std::find(layers.begin(), layers.end(), kNoLayer) == layers.end()) return;
   thread_local std::vector<std::uint8_t> out;
   const RouteGraph& g = s.g;
-  choose_layers(g, scratch(g), o, range, pins, masks, edges, layers, true, stacks, s.first(net), out);
+  thread_local std::vector<std::uint8_t> bound;
+  bound.clear();
+  for (std::uint8_t l : layers) bound.push_back(l != kNoLayer);
+  choose_layers(g, scratch(g), o, range, pins, masks, edges, layers, bound, stacks, s.first(net), out);
   for (std::size_t i = 0; i < edges.size(); ++i)
     if (layers[i] == kNoLayer && out[i] != kNoLayer) {
       layers[i] = out[i];
@@ -1793,35 +1903,65 @@ void assign_layers(GlobalRouter::State& s, Id net, const GlobalRouterOptions& o,
     }
 }
 
+/// The layer a pin is joined on (pin_spot()).
+int pin_layer(const GlobalRouter::State& s, const Design& d, Id p) {
+  const std::int32_t q = d.pin(p).shape;
+  return q >= 0 && static_cast<std::size_t>(q) < s.shape_layer.size() ? static_cast<int>(s.shape_layer[static_cast<std::size_t>(q)]) : 0;
+}
+/// pin_masks() of a net with kept wires: those count like pins, on their layer.
+std::span<const std::uint32_t> held_masks(const GlobalRouter::State& s, const Design& d, Id net, const Held& h, std::span<const int> pins) {
+  thread_local std::vector<std::uint32_t> mask;
+  const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+  mask.assign(pins.size() * words, 0);
+  const auto set = [&](int node, int layer) {
+    const auto it = std::lower_bound(pins.begin(), pins.end(), node);
+    if (it != pins.end() && *it == node) set_layer(mask.data() + static_cast<std::size_t>(it - pins.begin()) * words, layer);
+  };
+  for (Id p : d.net_pins(net)) {
+    const auto [x, y] = s.g.grid().bin_of(pin_location(d, p));
+    set(s.g.node(x, y), pin_layer(s, d, p));
+  }
+  for (const auto& [n, l] : h.nodes) set(n, l);
+  return mask;
+}
+
 /// The layers (as bits) of a net's pins in each of its pin GCells `pins`.
 /// Empty: all on layer 0. Valid until the thread's next call.
 std::span<const std::uint32_t> pin_masks(const GlobalRouter::State& s, const Design& d, Id net, std::span<const int> pins) {
+  if (const Held* const h = s.held_of(net)) return held_masks(s, d, net, *h, pins);
   if (s.shape_layer.empty()) return {};
   constexpr std::size_t kB = GlobalRouter::State::PinCache::kBlock;
   if (const std::size_t n = static_cast<std::size_t>(net); n / kB < s.pins.blocks.size()) {
     const auto& b = s.pins.blocks[n / kB];
     if (b.masks.empty()) return {};
-    return {b.masks.data() + b.begin[n % kB], b.masks.data() + b.begin[n % kB + 1]};
+    const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+    return {b.masks.data() + b.begin[n % kB] * words, b.masks.data() + b.begin[n % kB + 1] * words};
   }
-  const auto layer = [&](Id p) {
-    const std::int32_t q = d.pin(p).shape;
-    return q >= 0 && static_cast<std::size_t>(q) < s.shape_layer.size() ? static_cast<int>(s.shape_layer[static_cast<std::size_t>(q)]) : 0;
-  };
+  const auto layer = [&](Id p) { return pin_layer(s, d, p); };
   bool high = false;
   for (Id p : d.net_pins(net)) high = high || layer(p) > 0;
   if (!high) return {};
   thread_local std::vector<std::uint32_t> mask;
-  mask.assign(pins.size(), 0);
+  const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+  mask.assign(pins.size() * words, 0);
   for (Id p : d.net_pins(net)) {
     const auto [x, y] = s.g.grid().bin_of(pin_location(d, p));
     const auto it = std::lower_bound(pins.begin(), pins.end(), s.g.node(x, y));
-    if (it != pins.end() && *it == s.g.node(x, y)) mask[static_cast<std::size_t>(it - pins.begin())] |= std::uint32_t{1} << std::min(layer(p), 31);
+    if (it != pins.end() && *it == s.g.node(x, y)) set_layer(mask.data() + static_cast<std::size_t>(it - pins.begin()) * words, layer(p));
   }
   return mask;
 }
 
-/// pin_nodes(), from the cache if there is one.
+/// pin_nodes(), from the cache if there is one. With the GCells where kept
+/// wires have to be joined.
 void pin_nodes(const GlobalRouter::State& s, const Design& d, Id net, std::vector<int>& out) {
+  if (const Held* const h = s.held_of(net)) {
+    pin_nodes(d, s.g, net, out);
+    for (const auto& [n, l] : h->nodes) out.push_back(n);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return;
+  }
   constexpr std::size_t kB = GlobalRouter::State::PinCache::kBlock;
   const std::size_t n = static_cast<std::size_t>(net);
   if (n / kB >= s.pins.blocks.size()) {
@@ -1848,20 +1988,23 @@ void cache_pins(GlobalRouter::State& s, const Design& d, std::size_t nn) {
   par::parallel_for_each(0, blocks.size(), [&](std::size_t k) {
     Cache::Block& b = blocks[k];
     std::vector<int> pins;
+    const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+    const auto fill = [&] {  // those without any so far: the lowest layer
+      for (std::size_t k = b.masks.size(); k < b.nodes.size() * words; ++k) b.masks.push_back(k % words == 0);
+    };
     bool high = false;
     for (std::size_t i = 0; i < Cache::kBlock; ++i) {
       const std::size_t n = k * Cache::kBlock + i;
       if (n < nn && !d.net(static_cast<Id>(n)).removed) {
-        pin_nodes(d, s.g, static_cast<Id>(n), pins);
-        s.direct.drop(d, s.g.grid(), static_cast<Id>(n), pins);
+        pin_nodes(s, d, static_cast<Id>(n), pins);
         const auto m = pin_masks(s, d, static_cast<Id>(n), pins);
         if (!m.empty() && !high) {
           high = true;
-          b.masks.assign(b.nodes.size(), 1);
+          fill();
         }
         b.nodes.insert(b.nodes.end(), pins.begin(), pins.end());
         if (high) {
-          if (m.empty()) b.masks.resize(b.nodes.size(), 1);
+          if (m.empty()) fill();
           else b.masks.insert(b.masks.end(), m.begin(), m.end());
         }
       }
@@ -1904,9 +2047,9 @@ std::uint32_t net_vias(const RouteGraph& g, Scratch& sc, std::span<const int> pi
   }
   if (!edges.empty())
     for (std::size_t i = 0; i < pins.size(); ++i) {
-      const std::uint32_t m = mask_of(masks, i);
-      touch(pins[i], std::countr_zero(m));
-      touch(pins[i], 31 - std::countl_zero(m));
+      const LayerBits m = mask_of(masks, i, static_cast<std::size_t>(g.num_layers()));
+      touch(pins[i], static_cast<int>(m.lowest()));
+      touch(pins[i], static_cast<int>(m.highest()));
     }
   std::uint32_t v = 0;
   for (int n : touched) {
@@ -1932,10 +2075,10 @@ void net_stacks(const RouteGraph& g, Scratch& sc, std::span<const int> pins, std
     const std::size_t ni = static_cast<std::size_t>(n);
     if (sc.mstamp[ni] != sc.ms) {
       sc.mstamp[ni] = sc.ms;
-      sc.lmask[ni] = 0;
+      sc.lmask[ni] = {};
       touched.push_back(n);
     }
-    if (l < 32) sc.lmask[ni] |= std::uint32_t{1} << l;
+    sc.lmask[ni].set(static_cast<std::size_t>(l));
   };
   for (std::size_t i = 0; i < edges.size(); ++i) {
     const int l = layers[i] == kNoLayer ? g.layers_of(edges[i]).front() : layers[i];
@@ -1944,15 +2087,14 @@ void net_stacks(const RouteGraph& g, Scratch& sc, std::span<const int> pins, std
     touch(b, l);
   }
   for (std::size_t i = 0; i < pins.size(); ++i) {
-    const std::uint32_t m = mask_of(masks, i);
-    touch(pins[i], std::countr_zero(m));
+    const LayerBits m = mask_of(masks, i, static_cast<std::size_t>(g.num_layers()));
+    touch(pins[i], static_cast<int>(m.lowest()));
     sc.lmask[static_cast<std::size_t>(pins[i])] |= m;
   }
-  const int L = std::min(g.num_layers(), 32);
   for (int n : touched) {
-    const std::uint32_t m = sc.lmask[static_cast<std::size_t>(n)];
-    for (int l = std::countr_zero(m) + 1, top = 31 - std::countl_zero(m); l < std::min(top, L); ++l)
-      if (!(m >> l & 1) && g.stack_tracks(l) > 0.0f)
+    const LayerBits& m = sc.lmask[static_cast<std::size_t>(n)];
+    for (int l = static_cast<int>(m.lowest()) + 1, top = static_cast<int>(m.highest()); l < top; ++l)
+      if (!m.has(static_cast<std::size_t>(l)) && g.stack_tracks(l) > 0.0f)
         out.push_back(static_cast<std::uint32_t>(n) * static_cast<std::uint32_t>(g.num_layers()) + static_cast<std::uint32_t>(l));
   }
   std::sort(out.begin(), out.end());
@@ -2131,6 +2273,290 @@ void gcell_route(const Design& d, const GlobalRouter::State& s, Id net, std::spa
              [&](int n, int lo, int hi) { vias->push_back({center(n), lo, hi}); });
 }
 
+/// The stored wires of a net; only those that are kept.
+void stored_route(const GlobalRouter::State& s, Id net, bool only_kept, LocalRoute& r) {
+  const StoredWires& t = *s.stored;
+  const std::size_t i = t.find(net);
+  if (i == StoredWires::kNone) return;
+  const Point o = t.from();
+  t.each(
+      i,
+      [&](const WireShape& w, WireStatus st) {
+        if (!only_kept || wire_kept(st)) r.wires.push_back({{o.x + w.x, o.y + w.y}, {o.x + w.x1(), o.y + w.y1()}, w.layer});
+      },
+      [&](const ViaStack& v, WireStatus st) {
+        if (!only_kept || wire_kept(st)) r.vias.push_back({{o.x + v.x, o.y + v.y}, static_cast<int>(v.lo), static_cast<int>(v.hi), v.type()});
+      });
+}
+/// f(area, layer): where wires and vias are connected to a pin. A pin without
+/// shapes is a point on the lowest metal.
+template <class F>
+void each_contact(const Design& d, const GlobalRouter::State& s, Id pin, F&& f) {
+  const Point at = pin_location(d, pin);
+  const PinShapes* const shapes = s.stack().source == "lef" ? d.pin_shapes().get() : nullptr;
+  const std::int32_t q = shapes ? d.pin(pin).shape : -1;
+  if (q < 0) return f(Rect{at.x, at.y, at.x, at.y}, 0), void();
+  for (const PinShapes::Box& b : shapes->of(q)) f(pin_contact(s.tracks, at, b), b.layer);
+}
+/// How many of a net's pins these wires do not reach, and in how many pieces
+/// the net is: 1 if it is connected. From where wires and pins are.
+struct Opens {
+  std::size_t pins = 0;
+  int pieces = 0;
+};
+Opens find_opens(const Design& d, const GlobalRouter::State& s, Id net, const LocalRoute& r) {
+  const WireParts parts(r.wires, r.vias);
+  Opens o;
+  o.pieces = parts.count();
+  std::vector<int> up(static_cast<std::size_t>(parts.count()));
+  std::iota(up.begin(), up.end(), 0);
+  const auto find = [&](int a) {
+    while (up[static_cast<std::size_t>(a)] != a) a = up[static_cast<std::size_t>(a)];
+    return a;
+  };
+  for (Id p : d.net_pins(net)) {
+    int first = -1;
+    each_contact(d, s, p, [&](const Rect& a, int l) {
+      parts.in(a, l, [&](int q) {
+        q = find(q);
+        if (first < 0) first = q;
+        else if (find(first) != q) up[static_cast<std::size_t>(q)] = find(first), --o.pieces;
+      });
+    });
+    if (first < 0) ++o.pins, ++o.pieces;
+  }
+  return o;
+}
+bool all_joined(const Design& d, const GlobalRouter::State& s, Id net) {
+  LocalRoute r;
+  stored_route(s, net, false, r);
+  return d.net_pins(net).size() < 2 || find_opens(d, s, net, r).pieces <= 1;
+}
+
+/// The kept wires of a net on the graph.
+Held make_held(const GlobalRouter::State& s, Id net) {
+  Held h;
+  const RouteGraph& g = s.g;
+  LocalRoute r;
+  stored_route(s, net, true, r);
+  const WireParts parts(r.wires, r.vias);
+  std::vector<std::pair<std::uint32_t, std::uint8_t>> es;
+  struct Touch {
+    int part, layer, node;
+  };
+  std::vector<Touch> touch;  // the GCells of the ends of wires, and of vias
+  for (std::size_t i = 0; i < r.wires.size(); ++i) {
+    const WireSegment& w = r.wires[i];
+    const auto [x0, y0] = g.grid().bin_of(w.a);
+    const auto [x1, y1] = g.grid().bin_of(w.b);
+    touch.push_back({parts.of_wire(i), w.layer, g.node(x0, y0)});
+    if (x0 != x1 || y0 != y1) touch.push_back({parts.of_wire(i), w.layer, g.node(x1, y1)});
+    const auto& of = w.a.x == w.b.x ? g.v_layers() : g.h_layers();
+    if (std::find(of.begin(), of.end(), w.layer) == of.end()) continue;  // no tracks of the graph there
+    for (int x = x0; x < x1; ++x) es.push_back({g.h_edge(x, y0), static_cast<std::uint8_t>(w.layer)});
+    for (int y = y0; y < y1; ++y) es.push_back({g.v_edge(x0, y), static_cast<std::uint8_t>(w.layer)});
+  }
+  for (std::size_t i = 0; i < r.vias.size(); ++i) {
+    const auto [x, y] = g.grid().bin_of(r.vias[i].at);
+    touch.push_back({parts.of_via(i), r.vias[i].to, g.node(x, y)});
+  }
+  std::sort(es.begin(), es.end());
+  es.erase(std::unique(es.begin(), es.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), es.end());
+  for (const auto& [e, l] : es) {
+    h.edges.push_back(e);
+    h.layers.push_back(l);
+  }
+  // What the edges join, and what is missing of the pieces.
+  std::unordered_map<int, int> up;
+  const auto find = [&](int n) {
+    up.try_emplace(n, n);
+    while (up[n] != n) n = up[n];
+    return n;
+  };
+  for (std::uint32_t e : h.edges) {
+    const auto [a, b] = g.ends(e);
+    up[find(a)] = find(b);
+  }
+  // Per piece the place on its highest layer first.
+  std::sort(touch.begin(), touch.end(), [](const Touch& a, const Touch& b) { return a.part != b.part ? a.part < b.part : a.layer != b.layer ? a.layer > b.layer : a.node < b.node; });
+  const Touch* first = nullptr;
+  for (const Touch& t : touch) {
+    if (!first || first->part != t.part) {
+      first = &t;
+      h.nodes.push_back({t.node, t.layer});
+    } else if (const int a = find(first->node), b = find(t.node); a != b) {
+      up[a] = b;
+      h.links.push_back({first->node, t.node});
+      h.nodes.push_back({t.node, t.layer});
+    }
+  }
+  std::sort(h.nodes.begin(), h.nodes.end());
+  h.nodes.erase(std::unique(h.nodes.begin(), h.nodes.end()), h.nodes.end());
+  return h;
+}
+
+/// The other wires of a net with kept ones (`r`, already there), added to it:
+/// its route without their tracks, joined to them and to the pins that they do
+/// not reach. All in one GCell that the route leaves in pieces is joined there.
+void join_stored(const Design& d, const GlobalRouter::State& s, Id net, LocalRoute& r) {
+  const std::size_t i = static_cast<std::size_t>(net);
+  const RouteGraph& g = s.g;
+  const Held* const held = s.held_of(net);
+  if (!held || d.net_pins(net).size() < 2) return;
+  const std::size_t nw = r.wires.size(), nv = r.vias.size();
+  const WireParts parts(r.wires, r.vias);
+  // The pieces: kept wires, then the free edges by GCell, then free pins.
+  std::vector<int> up(static_cast<std::size_t>(parts.count()));
+  std::iota(up.begin(), up.end(), 0);
+  const auto find = [&](int a) {
+    while (up[static_cast<std::size_t>(a)] != a) a = up[static_cast<std::size_t>(a)] = up[static_cast<std::size_t>(up[static_cast<std::size_t>(a)])];
+    return a;
+  };
+  const auto join = [&](int a, int b) { up[static_cast<std::size_t>(find(a))] = find(b); };
+  const auto fresh = [&] {
+    up.push_back(static_cast<int>(up.size()));
+    return up.back();
+  };
+  // By GCell: what is there.
+  struct Cell {
+    int tree = -1;                          // piece of the free edges
+    int sides = 0;                          // bits: free edges to the left, right, bottom, top
+    std::vector<std::pair<int, RoutePin>> pins;  // piece, place
+  };
+  std::map<int, Cell> cells;
+  std::vector<std::uint32_t> E;
+  std::vector<std::uint8_t> L;
+  for (std::size_t k = 0; k < s.edges[i].size(); ++k) {
+    const std::uint32_t e = s.edges[i][k];
+    if (held->has(e)) continue;
+    E.push_back(e);
+    L.push_back(s.layers[i][k]);
+    const auto [a, b] = g.ends(e);
+    for (int n : {a, b})
+      if (Cell& c = cells[n]; c.tree < 0) c.tree = fresh();
+    join(cells[a].tree, cells[b].tree);
+    cells[a].sides |= g.is_h(e) ? 2 : 8;
+    cells[b].sides |= g.is_h(e) ? 1 : 4;
+  }
+  thread_local std::vector<RoutePin> pts;
+  route_pins_of(d, g.grid(), s.tracks, g.stack().source == "lef", net, pts);
+  const auto pins = d.net_pins(net);
+  for (std::size_t k = 0; k < pins.size(); ++k) {
+    int on = -1;
+    each_contact(d, s, pins[k], [&](const Rect& a, int l) {
+      parts.in(a, l, [&](int q) {
+        if (on >= 0) join(on, q);
+        on = q;
+      });
+    });
+    if (on < 0) cells[g.node(pts[k].gx, pts[k].gy)].pins.push_back({fresh(), pts[k]});
+  }
+  // The kept wires in each GCell where something may have to be joined.
+  std::map<int, std::vector<std::pair<int, int>>> there;  // GCell: part, wire (or nw + via)
+  const auto put = [&](int x, int y, int part, std::size_t k) { there[g.node(x, y)].push_back({part, static_cast<int>(k)}); };
+  for (std::size_t k = 0; k < nw; ++k) {
+    const auto [x0, y0] = g.grid().bin_of(r.wires[k].a);
+    const auto [x1, y1] = g.grid().bin_of(r.wires[k].b);
+    for (int y = y0; y <= y1; ++y)
+      for (int x = x0; x <= x1; ++x) put(x, y, parts.of_wire(k), k);
+  }
+  for (std::size_t k = 0; k < nv; ++k) {
+    const auto [x, y] = g.grid().bin_of(r.vias[k].at);
+    put(x, y, parts.of_via(k), nw + k);
+  }
+  for (const auto& [n, v] : there)
+    if (std::any_of(v.begin(), v.end(), [&](const auto& q) { return q.first != v[0].first; })) cells[n];
+
+  // The place on a piece in GCell n that is nearest to `to`, on a track of
+  // the next layer across if there is one: a via fits there.
+  const auto place_on = [&](int n, int part, Point to) {
+    const int x = g.node_x(n), y = g.node_y(n);
+    const Rect c = g.grid().bin_rect(x, y);
+    RoutePin best{to, 0, x, y};
+    Dbu best_d = std::numeric_limits<Dbu>::max();
+    const auto offer = [&](Point p, int l, Dbu more) {
+      const Dbu q = std::abs(p.x - to.x) + std::abs(p.y - to.y) + more;
+      if (q < best_d || (q == best_d && l > best.layer)) best_d = q, best.at = p, best.layer = l;
+    };
+    const Dbu low = g.grid().bin_width();  // rather not on short wires below the routing layers
+    for (const auto& [q, k] : there[n]) {
+      if (find(q) != find(part)) continue;
+      if (static_cast<std::size_t>(k) >= nw) {
+        const ViaShape& v = r.vias[static_cast<std::size_t>(k) - nw];
+        offer(v.at, v.to, v.to < s.tracks.jog ? low : 0);
+        continue;
+      }
+      const WireSegment& w = r.wires[static_cast<std::size_t>(k)];
+      const bool h = w.a.y == w.b.y;
+      const Dbu a = h ? std::max(w.a.x, c.xlo) : std::max(w.a.y, c.ylo), b = h ? std::min(w.b.x, c.xhi - 1) : std::min(w.b.y, c.yhi - 1);
+      if (a > b) continue;
+      Dbu at = std::clamp(h ? to.x : to.y, a, b);
+      const TrackMap::Crossing cross = s.tracks.crossing_layers(w.layer);
+      if (const Dbu t = s.tracks.axis(!h, h ? cross.x : cross.y).nearest_in(at, a, b); t >= a && t <= b) at = t;
+      offer(h ? Point{at, w.a.y} : Point{w.a.x, at}, w.layer, w.layer < s.tracks.jog ? low : 0);
+    }
+    return best;
+  };
+
+  thread_local LocalRoute part;
+  std::vector<RoutePin> ends, local;
+  const auto take = [&] {
+    r.wires.insert(r.wires.end(), part.wires.begin(), part.wires.end());
+    r.vias.insert(r.vias.end(), part.vias.begin(), part.vias.end());
+  };
+  // First where free edges are: they end at pins and at kept wires.
+  std::vector<int> all;
+  for (const bool trees : {true, false})
+    for (auto& [n, c] : cells) {
+      if ((c.tree >= 0) != trees) continue;
+      const Rect box = g.grid().bin_rect(g.node_x(n), g.node_y(n));
+      Point to = box.center();
+      if (!c.pins.empty()) {
+        to = c.pins[0].second.at;
+      } else if (trees) {  // toward the side the route comes from
+        if ((c.sides & 3) == 1) to.x = box.xlo;
+        if ((c.sides & 3) == 2) to.x = box.xhi - 1;
+        if ((c.sides & 12) == 4) to.y = box.ylo;
+        if ((c.sides & 12) == 8) to.y = box.yhi - 1;
+      }
+      all.clear();
+      if (const auto it = there.find(n); it != there.end())
+        for (const auto& [q, k] : it->second)
+          if (std::find(all.begin(), all.end(), q) == all.end()) all.push_back(q);
+      local.clear();
+      int with = c.tree;
+      for (const auto& [id, p] : c.pins) {
+        local.push_back(p);
+        if (with < 0) with = id;
+        else join(with, id);
+      }
+      for (int q : all) {
+        if (with >= 0 && find(q) == find(with)) continue;
+        const RoutePin p = place_on(n, q, local.empty() || trees ? to : local[0].at);
+        local.push_back(p);
+        if (with < 0) with = q;
+        else join(with, q);
+      }
+      if (trees) {
+        ends.insert(ends.end(), local.begin(), local.end());
+      } else if (local.size() > 1) {
+        route_local(s.tracks, s.direct, local, part);
+        take();
+      }
+    }
+  if (E.empty()) return;
+  std::vector<GcellRun> runs;
+  std::vector<std::size_t> hs, vs;
+  for_each_run(g, E, L, hs, vs, [&](int a, int b, int l) {
+    const bool h = g.node_y(a) == g.node_y(b);
+    if (l == kNoLayer) l = h ? s.tracks.hl : s.tracks.vl;
+    if (h) runs.push_back({true, g.node_y(a), g.node_x(a), g.node_x(b), l});
+    else runs.push_back({false, g.node_x(a), g.node_y(a), g.node_y(b), l});
+  });
+  route_pins(g.grid(), s.tracks, runs, ends, s.direct, static_cast<std::uint32_t>(net), part);
+  take();
+}
+
 /// The real wires and vias of a net: its route with every wire on a track
 /// inside its GCells and all pins connected; inside one GCell, a tree on the
 /// pins. If pins left their GCells since it was routed: the same route, with
@@ -2148,10 +2574,9 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   r.wires.clear();
   r.vias.clear();
   if (!net_live(d, net)) return r;
-  if (const KeptWires* const k = s.kept_wires(net)) {
-    const Point o = s.kept_from;
-    for (const RouteShapes::Wire& w : k->wires) r.wires.push_back({{o.x + w.x, o.y + w.y}, {o.x + w.x1(), o.y + w.y1()}, w.layer});
-    for (const RouteShapes::Via& v : k->vias) r.vias.push_back({{o.x + v.x, o.y + v.y}, v.lo, v.hi});
+  if (const std::uint8_t h = s.hold_of(net); h != 0) {
+    stored_route(s, net, (h & kWhole) == 0, r);
+    if ((h & kWhole) == 0 && s.routed && s.key[i] != 0) join_stored(d, s, net, r);
     return r;
   }
   if (d.net_pins(net).size() < 2) return r;
@@ -2174,15 +2599,19 @@ const LocalRoute& real_route(const Design& d, const GlobalRouter::State& s, Id n
   return r;
 }
 
-RouteShapes::Wire packed_wire(const WireSegment& w, Point o) {
+/// A wire or via with coordinates from `o`.
+WireShape shape_of(const WireSegment& w, Point o) {
   const bool vertical = w.a.x == w.b.x;
   return {static_cast<std::int32_t>(w.a.x - o.x), static_cast<std::int32_t>(w.a.y - o.y),
-          static_cast<std::int32_t>(vertical ? w.b.y - w.a.y : w.b.x - w.a.x), static_cast<std::uint16_t>(w.layer),
-          static_cast<std::uint16_t>(vertical)};
+          static_cast<std::int32_t>(vertical ? w.b.y - w.a.y : w.b.x - w.a.x), static_cast<std::uint8_t>(w.layer), vertical};
 }
-RouteShapes::Via packed_via(const ViaShape& v, Point o) {
-  return {static_cast<std::int32_t>(v.at.x - o.x), static_cast<std::int32_t>(v.at.y - o.y), static_cast<std::uint16_t>(v.from),
-          static_cast<std::uint16_t>(v.to)};
+ViaStack shape_of(const ViaShape& v, Point o) {
+  return {static_cast<std::int32_t>(v.at.x - o.x), static_cast<std::int32_t>(v.at.y - o.y), v.from, v.to, v.type};
+}
+LayerDirections directions(const LayerStack& stack) {
+  LayerDirections v;
+  for (std::size_t l = 0; l < stack.layers.size(); ++l) v[l] = stack.layers[l].dir == LayerDir::Vertical;
+  return v;
 }
 
 /// Sets what a net inside one GCell takes from the capacities there.
@@ -2248,10 +2677,7 @@ LocalWires measure_net(GlobalRouter::State& s, const Design& d, Id net) {
   // 0, a key no positions have, if the route is for other GCells: update()
   // must still see that.
   thread_local std::vector<int> nodes;
-  if (const KeptWires* const k = s.kept_wires(net)) {
-    s.place[i] = k->place;
-    return kept_local_wires(s, r, net);
-  }
+  if ((s.hold_of(net) & kWhole) != 0) return kept_local_wires(s, r, net);  // s.place: what they were made for
   s.place[i] = 0;
   if (!net_live(d, net)) return {};
   pin_nodes(s, d, net, nodes);
@@ -2298,18 +2724,84 @@ void measure_all(GlobalRouter::State& s, const Design& d) {
   });
 }
 
-/// Do the wires of a kept net still belong to pins that are elsewhere now?
-bool kept_moved(const Design& d, Id net, const KeptWires& k) { return ((place_key(d, net) ^ k.place) & ~kRangeBits) != 0; }
+/// Have the pins of a net moved or changed since its stored wires were made?
+bool pins_moved(const Design& d, const GlobalRouter::State& s, Id net) {
+  return ((place_key(d, net) ^ s.place[static_cast<std::size_t>(net)]) & ~kRangeBits) != 0;
+}
 
-/// Counts the kept wires on their layers, after State::clear_layer_use().
-void count_kept_layers(GlobalRouter::State& s) {
-  for (const auto& [net, k] : s.kept) {
-    const auto n = static_cast<std::size_t>(net);
-    for (std::size_t i = 0; i < s.edges[n].size(); ++i) s.count_layer(net, s.layers[n][i], s.edges[n][i], 1);
+/// Before the route of a net with kept wires changes: from its stored wires to
+/// a route on the graph that has the tracks of the kept ones, and what fits to
+/// them of the route it had. Nothing to do for other nets.
+void free_rest(GlobalRouter::State& s, const Design& d, Id net) {
+  if ((s.hold_of(net) & (kFixed | kWhole)) != (kFixed | kWhole)) return;
+  const auto n = static_cast<std::size_t>(net);
+  const RouteGraph& g = s.g;
+  s.save(net);
+  std::vector<int> pins;
+  pin_nodes(s, d, net, pins);
+  const bool current = s.key[n] != 0 && pin_key(pins) == s.key[n];
+  const std::vector<std::uint32_t> E = s.edges[n];
+  const std::vector<std::uint8_t> L = s.layers[n];
+  rip(s, net);
+  s.touch(net);
+  Held& h = s.held[net] = make_held(s, net);
+  pin_nodes(s, d, net, pins);
+  // The kept edges and the others without loops, then without loose ends.
+  std::unordered_map<int, int> up, deg;
+  const auto find = [&](int a) {
+    up.try_emplace(a, a);
+    while (up[a] != a) a = up[a];
+    return a;
+  };
+  const auto unite = [&](int a, int b) {
+    const int x = find(a), y = find(b);
+    if (x != y) up[x] = y;
+    return x != y;
+  };
+  for (std::uint32_t e : h.edges) unite(g.ends(e).first, g.ends(e).second), deg[g.ends(e).first] += 2, deg[g.ends(e).second] += 2;
+  for (const auto& [a, b] : h.links) unite(a, b);
+  for (int p : pins) deg[p] += 2;
+  std::vector<std::size_t> left;
+  for (std::size_t k = 0; k < E.size(); ++k)
+    if (!h.has(E[k]) && unite(g.ends(E[k]).first, g.ends(E[k]).second)) left.push_back(k), ++deg[g.ends(E[k]).first], ++deg[g.ends(E[k]).second];
+  for (bool again = true; again;) {
+    again = std::erase_if(left, [&](std::size_t k) {
+              const auto [a, b] = g.ends(E[k]);
+              if (deg[a] > 1 && deg[b] > 1) return false;
+              --deg[a], --deg[b];
+              return true;
+            }) > 0;
+  }
+  std::vector<std::uint32_t> es;
+  std::vector<std::uint8_t> ls;
+  for (std::size_t a = 0, b = 0; a < h.edges.size() || b < left.size();) {
+    if (b == left.size() || (a < h.edges.size() && h.edges[a] < E[left[b]])) es.push_back(h.edges[a]), ls.push_back(h.layers[a++]);
+    else es.push_back(E[left[b]]), ls.push_back(L[left[b++]]);
+  }
+  add(s, net, es, ls.data());
+  const bool joined = std::all_of(pins.begin(), pins.end(), [&](int p) { return find(p) == find(pins[0]); });
+  s.key[n] = current && joined ? pin_key(pins) : 0;
+  s.recompute_box(net, pins);
+  if (counts_stacks(g)) {
+    std::vector<std::uint32_t> v;
+    if (std::find(ls.begin(), ls.end(), kNoLayer) == ls.end()) net_stacks(g, scratch(g), pins, pin_masks(s, d, net, pins), es, ls, v);
+    set_stacks(s, net, std::move(v));
   }
 }
 
-/// GCell routes of kept nets, while the graph is made again.
+/// Counts the kept wires on their layers, after State::clear_layer_use().
+void count_kept_layers(GlobalRouter::State& s) {
+  if (!s.stored) return;
+  for (const StoredWires::Net& q : s.stored->nets()) {
+    const auto n = static_cast<std::size_t>(q.net);
+    if (s.is_kept(q.net))
+      for (std::size_t i = 0; i < s.edges[n].size(); ++i) s.count_layer(q.net, s.layers[n][i], s.edges[n][i], 1);
+    else if (const Held* const h = s.held_of(q.net))
+      for (std::size_t i = 0; i < h->edges.size(); ++i) s.count_layer(q.net, h->layers[i], h->edges[i], 1);
+  }
+}
+
+/// GCell routes of nets with nothing but kept wires, while the graph is made again.
 struct KeptRoutes {
   BinGrid grid;
   std::vector<int> h, v;  // layers
@@ -2322,76 +2814,72 @@ struct KeptRoutes {
 };
 KeptRoutes take_kept(GlobalRouter::State& s) {
   KeptRoutes r;
-  if (!s.routed || s.kept.empty()) return r;
+  if (!s.routed || !s.stored) return r;
   r.grid = s.g.grid();
   r.h = s.g.h_layers();
   r.v = s.g.v_layers();
-  r.of.reserve(s.kept.size());
-  for (const auto& k : s.kept) {
-    const auto n = static_cast<std::size_t>(k.first);
-    r.of.emplace(k.first, KeptRoutes::Route{std::move(s.edges[n]), std::move(s.layers[n]), s.key[n]});
+  for (const StoredWires::Net& k : s.stored->nets()) {
+    const auto n = static_cast<std::size_t>(k.net);
+    if (s.is_kept(k.net)) r.of.emplace(k.net, KeptRoutes::Route{std::move(s.edges[n]), std::move(s.layers[n]), s.key[n]});
   }
   return r;
 }
 
-/// On a new graph: the kept wires, with the tracks they take. On the same
-/// GCells as before these are those of `old`; else each wire takes a track of
-/// its layer at every GCell border it crosses. Everything else has no status
-/// any more.
+/// On a new graph: the kept wires, with the tracks they take. Each takes one of
+/// its layer at every GCell border it crosses; nets with nothing but kept
+/// wires that still reach their pins have the route of `old` if the GCells are
+/// the same. Of all other wires nothing is stored any more.
 void place_kept(GlobalRouter::State& s, const Design& d, KeptRoutes old) {
   const std::size_t nn = s.edges.size();
-  std::erase_if(s.kept, [&](const auto& k) { return !net_live(d, k.first); });
-  if (s.kept.empty()) {
-    s.status.clear();
+  s.held.clear();
+  if (!s.stored) {
+    s.hold.clear();
     return;
   }
+  s.hold.resize(nn, 0);
   std::vector<Id> nets;
-  nets.reserve(s.kept.size());
-  for (const auto& k : s.kept) nets.push_back(k.first);
-  std::sort(nets.begin(), nets.end());
-  std::vector<WireStatus> status(nn, WireStatus::Global);
-  for (Id n : nets) status[static_cast<std::size_t>(n)] = s.status[static_cast<std::size_t>(n)];
-  s.status = std::move(status);
+  for (const StoredWires::Net& q : s.stored->nets())
+    if (net_live(d, q.net) && (s.hold_of(q.net) & kFixed) != 0) nets.push_back(q.net);
+  std::vector<std::uint8_t> hold(nn, 0);
   const RouteGraph& g = s.g;
   const bool same = !old.of.empty() && old.grid.nx() == g.nx() && old.grid.ny() == g.ny() && old.grid.region() == g.grid().region() &&
                     old.h == g.h_layers() && old.v == g.v_layers();
+  std::vector<Held> held(nets.size());
   par::parallel_for(0, nets.size(), 256, [&](std::size_t lo, std::size_t hi) {
-    std::vector<std::pair<std::uint32_t, std::uint8_t>> es;
     std::vector<int> pins;
     for (std::size_t k = lo; k < hi; ++k) {
       const Id net = nets[k];
       const auto n = static_cast<std::size_t>(net);
-      if (same) {
-        KeptRoutes::Route& r = old.of.find(net)->second;
-        s.edges[n] = std::move(r.edges);
-        s.layers[n] = std::move(r.layers);
-        s.key[n] = r.key;
-        pin_nodes(s, d, net, pins);
-        s.recompute_box(net, pins);
-        continue;
+      s.place[n] = s.stored->nets()[s.stored->find(net)].place;
+      const bool moved = pins_moved(d, s, net), whole = s.is_kept(net) && (!moved || all_joined(d, s, net));
+      hold[n] = whole ? kStored | kFixed | kWhole | kAll : kStored | kFixed;
+      if (whole && moved) s.place[n] = place_key(d, net);
+      const auto was = whole && same ? old.of.find(net) : old.of.end();
+      if (was != old.of.end()) {
+        s.edges[n] = std::move(was->second.edges);
+        s.layers[n] = std::move(was->second.layers);
+        s.key[n] = moved ? 0 : was->second.key;
+      } else {
+        held[k] = make_held(s, net);
+        s.edges[n] = held[k].edges;
+        s.layers[n] = held[k].layers;
       }
-      const KeptWires& w = *s.kept.find(net)->second;
-      es.clear();
-      for (const RouteShapes::Wire& q : w.wires) {
-        const auto& of = q.vertical ? g.v_layers() : g.h_layers();
-        if (std::find(of.begin(), of.end(), static_cast<int>(q.layer)) == of.end()) continue;  // no tracks of the graph there
-        const auto [x0, y0] = g.grid().bin_of({s.kept_from.x + q.x, s.kept_from.y + q.y});
-        const auto [x1, y1] = g.grid().bin_of({s.kept_from.x + q.x1(), s.kept_from.y + q.y1()});
-        for (int x = x0; x < x1; ++x) es.push_back({g.h_edge(x, y0), static_cast<std::uint8_t>(q.layer)});
-        for (int y = y0; y < y1; ++y) es.push_back({g.v_edge(x0, y), static_cast<std::uint8_t>(q.layer)});
-      }
-      std::sort(es.begin(), es.end());
-      es.erase(std::unique(es.begin(), es.end(), [](const auto& a, const auto& b) { return a.first == b.first; }), es.end());
-      for (const auto& [e, l] : es) {
-        s.edges[n].push_back(e);
-        s.layers[n].push_back(l);
+      if (!whole) {
+        s.place[n] = 0;
+        continue;  // its key and box: with those of the nets without kept wires
       }
       pin_nodes(s, d, net, pins);
       // These edges need not join its pins: once it is free it gets a new route.
-      s.key[n] = !s.edges[n].empty() || pins.size() != 1 || kept_moved(d, net, w) ? 0 : pin_key(pins);
+      if (was == old.of.end()) s.key[n] = !s.edges[n].empty() || pins.size() != 1 || moved ? 0 : pin_key(pins);
       s.recompute_box(net, pins);
     }
   });
+  s.hold = std::move(hold);
+  s.loosened = true;
+  s.tidy();
+  if (nets.empty()) return;
+  for (std::size_t k = 0; k < nets.size(); ++k)
+    if (!s.is_kept(nets[k])) s.held.emplace(nets[k], std::move(held[k]));
   std::vector<int> pins;
   std::vector<std::uint32_t> v;
   const bool stacked = counts_stacks(g);
@@ -2570,7 +3058,7 @@ void restore(GlobalRouter::State& s, const std::vector<Saved>& saved) {
     s.length[i] = it->length;
     set_local(s, it->net, it->local);
     set_stacks(s, it->net, it->stacks);
-    s.set_status(it->net, it->status);
+    s.set_hold(it->net, it->hold);
   }
 }
 
@@ -3093,7 +3581,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   std::vector<std::pair<std::uint32_t, int>> retry, again;
   std::vector<std::uint32_t> touched, had_edges, had_stacks;
   std::vector<std::uint8_t> had_layers;
-  WireStatus had_status = WireStatus::Global;
+  std::uint8_t had_hold = 0;
   auto bad = [&](std::uint32_t e) {
     return g.overflow(e) > (repair && repair->base ? (*repair->base)[e] : 0.0f);
   };
@@ -3129,9 +3617,10 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
   // The layers of a new route, next to the usage left by the chunk before.
   const auto choose_added = [&](SpecNet& w, Id net, std::span<const int> pins, std::span<const std::uint32_t> kept) {
     thread_local std::vector<std::uint32_t> es;
-    thread_local std::vector<std::uint8_t> now, out;
+    thread_local std::vector<std::uint8_t> now, bound, out;
     es.clear();
     now.clear();
+    bound.clear();
     const auto& E = s.edges[static_cast<std::size_t>(net)];
     const auto& Lv = s.layers[static_cast<std::size_t>(net)];
     std::size_t q = 0;
@@ -3141,20 +3630,22 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         if (Lv[q] == kNoLayer) return;
         es.push_back(kept[a++]);
         now.push_back(Lv[q]);
+        bound.push_back(1);
       } else {
         // Still counted if it is one of the old edges, too.
         const std::uint32_t e = w.added[b++];
         const auto it = std::lower_bound(E.begin(), E.end(), e);
         const std::uint8_t was = it != E.end() && *it == e ? Lv[static_cast<std::size_t>(it - E.begin())] : kNoLayer;
         es.push_back(e);
-        now.push_back(was == kNoLayer ? kNoLayer : static_cast<std::uint8_t>(was | kCounted));
+        now.push_back(was);
+        bound.push_back(0);
       }
     }
     const auto masks = pin_masks(s, d, net, pins);
-    choose_layers(g, scratch(g), o, layer_range(d, net), pins, masks, es, now, true, s.stacks.of(net), s.first(net), out);
+    choose_layers(g, scratch(g), o, layer_range(d, net), pins, masks, es, now, bound, s.stacks.of(net), s.first(net), out);
     if (stacked) net_stacks(g, scratch(g), pins, masks, es, out, w.through);
     for (std::size_t i = 0; i < es.size(); ++i)
-      if (now[i] >= kCounted) w.layers.push_back(out[i]);
+      if (!bound[i]) w.layers.push_back(out[i]);
   };
   for (std::size_t next = 0; next < nets.size() || !retry.empty();) {
     if (ctl && ctl->cancelled()) {
@@ -3192,13 +3683,14 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       const int group = s.prio.group(net);
       const std::uint8_t giving = gives(w.k);
       const bool near = crowds && group < 0 && mark_near(g, sc, s.crowds, pins, E);
+      const Held* const held = s.held_of(net);
       const auto must_fix = [&](std::uint32_t e) { return leave(group, giving, e) && (giving == Repair::Again || !(near && sc.near[e] == sc.es)); };
       w.near.clear();
       if (margin >= 0) {
         pick_connections(
-            g, sc, pins, E, must_fix, [&](std::uint32_t e) { return s.edge_in(e, repair->fence); }, w.old, kept, box);
+            g, sc, pins, E, must_fix, [&](std::uint32_t e) { return s.edge_in(e, repair->fence) && !(held && held->has(e)); }, w.old, kept, box);
       } else {
-        for (std::uint32_t e : E) (s.edge_in(e, F) ? w.old : kept).push_back(e);
+        for (std::uint32_t e : E) (s.edge_in(e, F) && !(held && held->has(e)) ? w.old : kept).push_back(e);
       }
       if (only_overflowed && std::none_of(w.old.begin(), w.old.end(), must_fix)) {
         w.state = SpecNet::Resolved;
@@ -3207,7 +3699,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       w.valid = !only_overflowed && s.key[static_cast<std::size_t>(net)] == pin_key(pins);
       sc.next_marks();
       for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
-      const Ctx c{g, sc, o, pen, cost, false, near, &s.crowds.share, &s.prio, group, giving == Repair::StepsAside || giving == Repair::Gives ? 1.0f : static_cast<float>(o.layer_group_aside), s.crit_of(net)};
+      const Ctx c{g, sc, o, pen, cost, false, near, &s.crowds.share, &s.prio, group, giving == Repair::StepsAside || giving == Repair::Gives ? 1.0f : static_cast<float>(o.layer_group_aside), s.crit_of(net), 1.0f, held};
       bool ok = false;
       if (margin >= 0) {
         const GBox around = box.expanded(margin, g.nx(), g.ny()).intersect(repair->fence.b);
@@ -3231,7 +3723,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
         };
         sc.next_net();
         for (std::uint32_t e : w.old) sc.estamp[e] = sc.es + 1;
-        const Ctx c2{g, sc, o, pen, cost, false, false, nullptr, &s.prio, -1, 0.0f, c.crit};
+        const Ctx c2{g, sc, o, pen, cost, false, false, nullptr, &s.prio, -1, 0.0f, c.crit, 1.0f, held};
         const GBox around = box.expanded(margin, g.nx(), g.ny()).intersect(repair->fence.b);
         if (connect_parts(c2, pins, kept, Region(around, repair->fence.mask, g.nx()), other) &&
             std::none_of(other.begin(), other.end(), [&](std::uint32_t e) { return static_cast<float>(use[e] + (sc.estamp[e] == sc.es + 1 ? 0 : 1)) > g.cap(e) + 1e-4f; }) &&
@@ -3324,7 +3816,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
       if (w.valid && stacked) {
         had_edges = s.edges[at];
         had_layers = s.layers[at];
-        had_status = s.status.empty() ? WireStatus::Global : s.status[at];
+        had_hold = s.hold_of(net);
         had_stacks.assign(s.stacks.of(net).begin(), s.stacks.of(net).end());
       }
       if (w.leaves) leave_group(s, net);
@@ -3366,7 +3858,7 @@ SpecStats run_speculative(GlobalRouter::State& s, const Design& d, const GlobalR
           if (had_layers[k] != kNoLayer) s.count_layer(net, had_layers[k], had_edges[k], 1);
         }
         set_stacks(s, net, had_stacks, grown);
-        s.set_status(net, had_status);
+        s.set_hold(net, had_hold);
         keep_old();
         continue;
       }
@@ -3626,7 +4118,9 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
         if (asking && group >= 0 && std::any_of(s.edges[n].begin(), s.edges[n].end(), [&](std::uint32_t e) { return s.oflag[e] && s.prio.wanted(e); }) &&
             s.prio.slack(static_cast<Id>(n)) > o.layer_group_spare_slack)
           giving = Repair::Gives;
+        const Held* const held = s.held_of(static_cast<Id>(n));
         const auto leave = [&](std::uint32_t e) {
+          if (held && held->has(e)) return false;
           return group < 0 ? s.oflag[e] && !left_alone(e) : s.prio.bad(s.g, group, e, sc.base != nullptr) || (giving && s.oflag[e] && (giving == Repair::StepsAside || s.prio.wanted(e)));
         };
         GBox ob;
@@ -3826,6 +4320,27 @@ std::vector<Id> net_order(GlobalRouter::State& s, const Design& design, bool ini
   return order;
 }
 
+/// First route of a net with kept wires: joins them and the pins the shortest way.
+void join_held(const Ctx& c, const Held& h, std::span<const int> pins, const GBox& box, std::vector<std::uint32_t>& E, std::vector<std::uint8_t>& L) {
+  const RouteGraph& g = c.g;
+  thread_local std::vector<std::uint32_t> added;
+  Ctx with = c;
+  with.held = &h;
+  for (std::uint32_t e : h.edges) c.sc.estamp[e] = c.sc.es;
+  if (!connect_parts(with, pins, h.edges, Region(box.expanded(c.o.maze_margin, g.nx(), g.ny())), added)) added.clear();
+  E.clear();
+  L.clear();
+  for (std::size_t a = 0, b = 0; a < h.edges.size() || b < added.size();) {
+    if (b == added.size() || (a < h.edges.size() && h.edges[a] < added[b])) {
+      E.push_back(h.edges[a]);
+      L.push_back(h.layers[a++]);
+    } else {
+      E.push_back(added[b++]);
+      L.push_back(kNoLayer);
+    }
+  }
+}
+
 /// Initial pattern route in rounds: a round reads the usage committed by the
 /// rounds before it (deterministic), then commits. On spanning trees, or on
 /// the Steiner trees in s.trees when those are on.
@@ -3852,6 +4367,10 @@ void pattern_stage(GlobalRouter::State& s, const Design& design, const GlobalRou
         const NetCrit* const crit = s.crit_of(order[k]);
         const Ctx c{s.g, sc, o, pen0, nullptr, false, false, nullptr, &s.prio, s.prio.group(order[k]), 1.0f, crit, crit ? crit->mix(crit->top) : 1.0f};
         auto& E = s.edges[n];
+        if (const Held* const h = s.held_of(order[k])) {
+          join_held(c, *h, pins, s.box[n], E, s.layers[n]);
+          continue;
+        }
         if (steiner) {
           NetTree t = known && n < s.trees.key.size() && s.trees.key[n] == s.key[n]
                           ? s.trees.tree[n]
@@ -3877,10 +4396,12 @@ void pattern_stage(GlobalRouter::State& s, const Design& design, const GlobalRou
       for (std::size_t k = a; k < b; ++k) {
         const std::size_t n = static_cast<std::size_t>(order[k]);
         const int group = s.prio.group(order[k]);
+        const Held* const h = s.held_of(order[k]);
         for (std::uint32_t e : s.edges[n]) {
+          if (h && h->has(e)) continue;  // counted already
           atomic_add(use[e], 1);
           if (group >= 0) atomic_add(s.prio.groups[static_cast<std::size_t>(group)].use[e], 1);
-          if (!steiner) continue;  // else inside the pins' box
+          if (!steiner && !h) continue;  // else inside the pins' box
           const auto [p, q] = s.g.ends(e);
           s.box[n].add(s.g.node_x(p), s.g.node_y(p));
           s.box[n].add(s.g.node_x(q), s.g.node_y(q));
@@ -3950,18 +4471,20 @@ std::size_t shorten_stage(GlobalRouter::State& s, const Design& d, const GlobalR
         sc.next_net();
         for (std::uint32_t e : route) sc.estamp[e] = sc.es + 1;
         const int group = s.prio.group(nets[lo + i]);
-        const Ctx c{g, sc, o, 0.0f, s.cost.data(), true, false, nullptr, &s.prio, group};
+        const Held* const held = s.held_of(nets[lo + i]);
+        const Ctx c{g, sc, o, 0.0f, s.cost.data(), true, false, nullptr, &s.prio, group, 0.0f, nullptr, 1.0f, held};
+        const auto free = [&](std::uint32_t e) { return !(held && held->has(e)); };
         if (tried.size() < g.num_edges()) tried.assign(g.num_edges(), 0);
         if (++round == 0) std::fill(tried.begin(), tried.end(), 0), round = 1;
         bool changed = false;
         for (std::size_t k = 0; k < route.size(); ++k) {
           const std::uint32_t seed = route[k];
-          if (tried[seed] == round) continue;
+          if (tried[seed] == round || !free(seed)) continue;
           conn.clear();
           kept.clear();
           GBox box;
           pick_connections(
-              g, sc, pins, route, [&](std::uint32_t e) { return e == seed; }, [](std::uint32_t) { return true; }, conn, kept, box);
+              g, sc, pins, route, [&](std::uint32_t e) { return e == seed; }, free, conn, kept, box);
           for (std::uint32_t e : conn) tried[e] = round;
           if (conn.size() < 2) continue;
           const int margin = std::min(o.maze_margin, static_cast<int>(conn.size()) / 2);
@@ -4042,7 +4565,7 @@ void layer_stage(GlobalRouter::State& s, const Design& d, const GlobalRouterOpti
       const std::size_t n = static_cast<std::size_t>(order[k]);
       pin_nodes(s, d, order[k], pins);
       score[n] = static_cast<float>(s.edges[n].size()) / static_cast<float>(pins.size());
-      std::fill(s.layers[n].begin(), s.layers[n].end(), kNoLayer);
+      unlayer(s, order[k]);
     }
   });
   std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) { return score[static_cast<std::size_t>(a)] < score[static_cast<std::size_t>(b)]; });
@@ -4072,7 +4595,7 @@ void layer_stage(GlobalRouter::State& s, const Design& d, const GlobalRouterOpti
         const std::size_t n = static_cast<std::size_t>(order[lo + i]);
         pin_nodes(s, d, order[lo + i], pins);
         const auto masks = pin_masks(s, d, order[lo + i], pins);
-        choose_layers(g, scratch(g), o, layer_range(d, order[lo + i]), pins, masks, s.edges[n], s.layers[n], false, s.stacks.of(order[lo + i]), s.first(order[lo + i]), out[i]);
+        choose_layers(g, scratch(g), o, layer_range(d, order[lo + i]), pins, masks, s.edges[n], s.layers[n], bound_edges(s, order[lo + i], s.edges[n]), s.stacks.of(order[lo + i]), s.first(order[lo + i]), out[i]);
         if (stacked) net_stacks(g, scratch(g), pins, masks, s.edges[n], out[i], through[i]);
       };
       par::parallel_for(0, m, 16, [&](std::size_t a, std::size_t b) {
@@ -4121,7 +4644,7 @@ void estimate_stacks(GlobalRouter::State& s, const Design& d, const GlobalRouter
   count_kept_layers(s);
   par::parallel_for(0, s.layers.size(), 1024, [&](std::size_t lo, std::size_t hi) {
     for (std::size_t n = lo; n < hi; ++n)
-      if (!s.is_kept(static_cast<Id>(n))) std::fill(s.layers[n].begin(), s.layers[n].end(), kNoLayer);
+      if (!s.is_kept(static_cast<Id>(n))) unlayer(s, static_cast<Id>(n));
   });
   s.layered = false;
 }
@@ -4146,7 +4669,7 @@ std::vector<Id> return_to_layers(GlobalRouter::State& s, const Design& d, const 
     const auto& E = s.edges[n];
     pin_nodes(s, d, net, pins);
     const auto masks = pin_masks(s, d, net, pins);
-    choose_layers(g, scratch(g), o, range, pins, masks, E, now, false, s.stacks.of(net), s.first(net), out);
+    choose_layers(g, scratch(g), o, range, pins, masks, E, now, bound_edges(s, net, E), s.stacks.of(net), s.first(net), out);
     if (outside(out) >= outside(now)) continue;
     s.save(net);
     s.touch(net);
@@ -4231,7 +4754,7 @@ std::vector<Id> spread_layers(GlobalRouter::State& s, const Design& d, const Glo
       for (std::size_t k = 0; k < E.size() && !bad; ++k) bad = over(now[k], E[k]);
       if (!bad) return;
       pin_nodes(s, d, net, pins);
-      choose_layers(g, scratch(g), o, layer_range(d, net), pins, pin_masks(s, d, net, pins), E, now, false, s.stacks.of(net), s.first(net), choice[i]);
+      choose_layers(g, scratch(g), o, layer_range(d, net), pins, pin_masks(s, d, net, pins), E, now, bound_edges(s, net, E), s.stacks.of(net), s.first(net), choice[i]);
       // Only for less overflow: a net must not go back and forth between
       // layers that are equally full, with a scan of all nets each time.
       std::size_t was = 0, is = 0;
@@ -4412,6 +4935,7 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
     res.cancelled = final_layers(s, design, opts_, order, clock, ctl);
   }
   clock.stage("pin connections");
+  s.tidy();
   measure_all(s, design);
   clock.stage("final evaluation");
   set_totals(res, stats());
@@ -4593,6 +5117,7 @@ GlobalRouteResult GlobalRouter::run_stage(const Design& design, RouteStage stage
     }
   }
   clock.stage("pin connections");
+  s.tidy();
   measure_all(s, design);
   clock.stage("final evaluation");
   set_totals(res, stats());
@@ -4636,7 +5161,10 @@ bool GlobalRouter::routes_current(const Design& design) const {
         if (!s.edges[n].empty()) same = false;
         continue;
       }
-      if (s.is_kept(static_cast<Id>(n))) continue;  // the pins may be elsewhere
+      if ((s.hold_of(static_cast<Id>(n)) & kWhole) != 0 && (s.hold_of(static_cast<Id>(n)) & kFixed) != 0) {
+        if (pins_moved(design, s, static_cast<Id>(n))) same = false;
+        continue;
+      }
       pin_nodes(s, design, static_cast<Id>(n), pins);
       if (pin_key(pins) != s.key[n]) same = false;
     }
@@ -4694,7 +5222,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
       if (static_cast<std::size_t>(n) >= s.edges.size() || seen.test(n)) continue;
       seen.mark(n);
       if (!net_live(design, n)) {
-        s.forget_kept(n);
+        s.forget(n);
         rip(s, n);
         s.box[static_cast<std::size_t>(n)] = {};
         s.key[static_cast<std::size_t>(n)] = 0;
@@ -4704,10 +5232,11 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
         set_stacks(s, n, {});
         continue;
       }
-      if (s.is_kept(n)) {
+      if (s.is_kept(n) && !pins_moved(design, s, n)) {
         ++res.nets_kept;
         continue;
       }
+      free_rest(s, design, n);
       nets.push_back(n);
     }
   }
@@ -4837,6 +5366,7 @@ RerouteResult GlobalRouter::reroute(const Design& design, const RerouteRequest& 
     res.total_overflow = t.total_overflow;
     res.wirelength_delta = t.wirelength - wl_before;
   }
+  s.tidy();
   res.cancelled = !ok;
   res.seconds = since(t0);
   HLOG_DEBUG_ID(log_inc, "GRT-0020",
@@ -4949,32 +5479,38 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
   const std::size_t nn = s.edges.size();
   const bool all = !s.attached || s.dirty_all;
   std::vector<std::uint8_t> changed(all ? nn : 0, 0);
-  // 0: up to date. 1: reroute. 2: pins moved, but stay in their GCells: the
+  // 0: up to date. 3: pins moved, but its wires are all kept and reach them. 1: reroute. 2: pins moved, but stay in their GCells: the
   // route stays, only its wires inside those GCells change.
   auto check = [&](Id n, std::vector<int>& pins) -> std::uint8_t {
     const std::size_t i = static_cast<std::size_t>(n);
     if (!net_live(design, n)) return !s.edges[i].empty() || s.length[i] > 0;
-    if (s.is_kept(n)) return 0;
     const std::uint64_t at = place_key(design, n);
+    if (const std::uint8_t h = s.hold_of(n); (h & kWhole) != 0 && (h & kFixed) != 0) {
+      if ((h & kAll) != 0 ? ((at ^ s.place[i]) & ~kRangeBits) == 0 : at == s.place[i]) return 0;
+      if ((h & kAll) != 0 && all_joined(design, s, n)) return 3;
+      pin_nodes(s, design, n, pins);
+      return 1;
+    }
     if (at == s.place[i]) return 0;
     pin_nodes(s, design, n, pins);  // for the reroute, too
     if (((at ^ s.place[i]) & kRangeBits) != 0) return 1;
     return pin_key(pins) == s.key[i] ? 2 : 1;
   };
-  std::vector<Id> inside;
+  std::vector<Id> inside, reached;
   if (all) {
     par::parallel_for(0, nn, 2048, [&](std::size_t lo, std::size_t hi) {
       std::vector<int> pins;
       for (std::size_t n = lo; n < hi; ++n) changed[n] = check(static_cast<Id>(n), pins);
     });
     for (std::size_t n = 0; n < nn; ++n)
-      if (changed[n]) (changed[n] == 1 ? cand : inside).push_back(static_cast<Id>(n));
+      if (changed[n] == 3) reached.push_back(static_cast<Id>(n));
+      else if (changed[n]) (changed[n] == 1 ? cand : inside).push_back(static_cast<Id>(n));
   } else {
     std::vector<Id> ids(s.dirty.ids().begin(), s.dirty.ids().end());
     std::sort(ids.begin(), ids.end());
     constexpr std::size_t kNets = 64;
     struct Part {
-      std::vector<Id> cand, inside;
+      std::vector<Id> cand, inside, reached;
       std::vector<std::size_t> sizes;
       std::vector<int> nodes;
     };
@@ -4986,6 +5522,7 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
         pins.clear();
         const std::uint8_t c = static_cast<std::size_t>(ids[i]) < nn ? check(ids[i], pins) : 0;
         if (c == 2) q.inside.push_back(ids[i]);
+        if (c == 3) q.reached.push_back(ids[i]);
         if (c != 1) continue;
         q.cand.push_back(ids[i]);
         q.sizes.push_back(pins.size());
@@ -4997,6 +5534,7 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
     for (const Part& q : parts) {
       cand.insert(cand.end(), q.cand.begin(), q.cand.end());
       inside.insert(inside.end(), q.inside.begin(), q.inside.end());
+      reached.insert(reached.end(), q.reached.begin(), q.reached.end());
       for (std::size_t z : q.sizes) f.begin.push_back(f.begin.back() + z);
       f.nodes.insert(f.nodes.end(), q.nodes.begin(), q.nodes.end());
     }
@@ -5009,12 +5547,18 @@ RerouteResult GlobalRouter::update(const Design& design, RunControl* ctl) {
   const std::size_t checked = all ? nn : s.dirty.size();
   s.dirty.clear();
   s.dirty_all = false;
+  for (Id n : reached) {
+    s.save(n);
+    s.place[static_cast<std::size_t>(n)] = place_key(design, n);
+    s.key[static_cast<std::size_t>(n)] = 0;  // free again, it gets a new route
+  }
   // First these: with local_net_tracks they change the capacities.
   for (Id n : inside) {
     s.save(n);
     s.touch(n);
   }
   measure_nets(s, design, inside);
+  s.tidy();
   RerouteResult res;
   if (!cand.empty()) {
     RerouteRequest req;
@@ -5055,6 +5599,7 @@ void GlobalRouter::commit_trial() {
   s.trial = false;
   s.trial_set.clear();
   s.saved.clear();
+  s.tidy();
 }
 void GlobalRouter::rollback_trial() {
   State& s = *st_;
@@ -5063,6 +5608,7 @@ void GlobalRouter::rollback_trial() {
   HLOG_DEBUG_ID(log_inc, "GRT-0024", "trial rolled back: {} nets restored", s.saved.size());
   s.trial_set.clear();
   s.saved.clear();
+  s.tidy();
 }
 bool GlobalRouter::in_trial() const { return st_->trial; }
 
@@ -5075,6 +5621,7 @@ bool has_route(const GlobalRouter::State& s, std::size_t n) { return !s.edges[n]
 }  // namespace
 
 struct GlobalRouter::RemovedRoutes::Data {
+  std::shared_ptr<const StoredWires> stored;  // of `saved`
   std::uint64_t made = 0;         // State::made they belong to
   std::vector<Saved> saved;
   std::unique_ptr<State> whole;   // remove_all_routes()
@@ -5086,20 +5633,23 @@ GlobalRouter::RemovedRoutes::RemovedRoutes(RemovedRoutes&&) noexcept = default;
 GlobalRouter::RemovedRoutes& GlobalRouter::RemovedRoutes::operator=(RemovedRoutes&&) noexcept = default;
 std::size_t GlobalRouter::RemovedRoutes::nets() const { return data_ ? data_->nets : 0; }
 
-GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(std::span<const Id> nets) {
+GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(const Design& design, std::span<const Id> nets, bool with_kept) {
   State& s = *st_;
   RemovedRoutes out;
-  if (!s.routed && s.kept.empty()) return out;
+  if (!s.routed && !s.stored) return out;
+  s.tidy();
   out.data_ = std::make_unique<RemovedRoutes::Data>();
   out.data_->made = s.made;
+  out.data_->stored = s.stored;
   for (Id n : nets) {
     const auto i = static_cast<std::size_t>(n);
-    const auto kept = s.kept.find(n);
-    if (n < 0 || (kept == s.kept.end() && (i >= s.edges.size() || !has_route(s, i)))) continue;
+    if (n < 0 || !has_wires(n)) continue;
+    const std::uint8_t hold = s.hold_of(n);
+    const bool rest = (hold & kFixed) != 0 && !with_kept;  // something stays
+    if (rest && ((hold & kAll) != 0 || (hold & kWhole) == 0) && (!s.routed || (hold & kAll) != 0 || s.key[i] == 0)) continue;  // nothing goes
     Saved v{};
     v.net = n;
-    if (!s.status.empty()) v.status = s.status[i];
-    if (kept != s.kept.end()) v.kept = kept->second;
+    v.hold = hold;
     if (s.routed) {
       s.save(n);
       const auto st = s.stacks.of(n);
@@ -5114,7 +5664,7 @@ GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(std::span<const Id> nets
         s.count(n, s.edges[i][k], -1);
         if (s.layers[i][k] != kNoLayer) s.count_layer(n, s.layers[i][k], s.edges[i][k], -1);
       }
-      v.edges = std::exchange(s.edges[i], {});
+      v.edges = std::exchange(s.edges[i], {});  // as they are: free_rest() may change them
       v.layers = std::exchange(s.layers[i], {});
       s.box[i] = {};
       s.key[i] = s.place[i] = s.length[i] = 0;
@@ -5123,11 +5673,29 @@ GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(std::span<const Id> nets
       set_stacks(s, n, {});
       s.dirty.mark(n);
     }
-    s.forget_kept(n);
-    s.set_status(n, WireStatus::Global);
+    if (rest) {
+      s.set_hold(n, kStored | kFixed);
+      s.loosened = true;
+      if (s.routed) {
+        const Held& h = s.held[n] = make_held(s, n);
+        add(s, n, h.edges, h.layers.data());
+        std::vector<int> pins;
+        pin_nodes(s, design, n, pins);
+        s.recompute_box(n, pins);
+        if (counts_stacks(s.g)) {
+          std::vector<std::uint32_t> st;
+          net_stacks(s.g, scratch(s.g), pins, pin_masks(s, design, n, pins), s.edges[i], s.layers[i], st);
+          set_stacks(s, n, std::move(st));
+        }
+        measure_nets(s, design, std::span(&n, 1));
+      }
+    } else {
+      s.forget(n);
+    }
     out.data_->saved.push_back(std::move(v));
   }
   out.data_->nets = out.data_->saved.size();
+  s.tidy();
   return out;
 }
 
@@ -5135,13 +5703,16 @@ namespace {
 /// A state without routes, but with the kept wires of `s`.
 std::unique_ptr<GlobalRouter::State> only_kept(const GlobalRouter::State& s) {
   auto out = std::make_unique<GlobalRouter::State>();
-  if (s.kept.empty()) return out;
-  out->kept = s.kept;
-  out->kept_from = s.kept_from;
+  if (!s.stored) return out;
+  out->hold = s.hold;
+  for (std::uint8_t& h : out->hold) h = (h & kAll) != 0 ? h : (h & kFixed) != 0 ? kStored | kFixed : 0;
+  out->stored = s.stored;
+  out->loosened = true;
+  out->tidy();
+  if (!out->stored) return out;
   out->kept_stack = s.stack();
+  out->tracks = s.tracks;
   out->kept_grid = s.grid();
-  out->status.assign(s.status.size(), WireStatus::Global);
-  for (const auto& k : s.kept) out->status[static_cast<std::size_t>(k.first)] = s.status[static_cast<std::size_t>(k.first)];
   return out;
 }
 }  // namespace
@@ -5151,11 +5722,11 @@ void GlobalRouter::clear_routes() { st_ = only_kept(*st_); }
 GlobalRouter::RemovedRoutes GlobalRouter::remove_all_routes(bool with_kept) {
   RemovedRoutes out;
   const State& s = *st_;
-  if (!s.routed && (s.kept.empty() || !with_kept)) return out;
+  if (!s.routed && (!s.stored || !with_kept)) return out;
   out.data_ = std::make_unique<RemovedRoutes::Data>();
   if (s.routed)
     for (std::size_t n = 0; n < s.edges.size(); ++n) out.data_->nets += has_route(s, n) && (with_kept || !s.is_kept(static_cast<Id>(n)));
-  else out.data_->nets = s.kept.size();
+  else out.data_->nets = s.stored->nets().size();
   auto left = with_kept ? std::make_unique<State>() : only_kept(s);
   out.data_->whole = std::exchange(st_, std::move(left));
   return out;
@@ -5172,9 +5743,10 @@ std::size_t GlobalRouter::restore_routes(RemovedRoutes removed) {
   State& s = *st_;
   if (s.made != r.made) return 0;
   std::size_t back = 0;
+  std::vector<Id> nets;
   for (Saved& v : r.saved) {
     const auto i = static_cast<std::size_t>(v.net);
-    if (s.is_kept(v.net)) continue;  // new wires that are kept, too
+    if ((s.hold_of(v.net) & (kFixed | kWhole)) == (kFixed | kWhole)) continue;  // new wires that are kept, too
     if (s.routed) {
       // Layers were assigned to all routes since: one without them does not fit in.
       if (s.layered && std::find(v.layers.begin(), v.layers.end(), kNoLayer) != v.layers.end()) continue;
@@ -5189,10 +5761,23 @@ std::size_t GlobalRouter::restore_routes(RemovedRoutes removed) {
       set_stacks(s, v.net, std::move(v.stacks));
       s.dirty.mark(v.net);
     }
-    s.set_status(v.net, v.status);
-    if (v.kept) s.kept[v.net] = std::move(v.kept);
+    s.set_hold(v.net, v.hold);
+    s.held.erase(v.net);
+    nets.push_back(v.net);
     ++back;
   }
+  std::sort(nets.begin(), nets.end());
+  std::vector<StoredWires> old;
+  if (r.stored) {
+    old.emplace_back(r.stored->from(), r.stored->vertical());
+    for (Id n : nets)
+      if (const std::size_t k = r.stored->find(n); k != StoredWires::kNone) old[0].add_net(*r.stored, k, false);
+  }
+  s.stored = StoredWires::merge(s.stored.get(), [&](Id n) { return std::binary_search(nets.begin(), nets.end(), n) ? 0 : 2; }, old);
+  if (!s.stored) s.hold.clear();
+  if (s.routed)
+    for (Id n : nets)
+      if ((s.hold_of(n) & (kFixed | kWhole)) == kFixed) s.held[n] = make_held(s, n);
   return back;
 }
 
@@ -5200,146 +5785,308 @@ std::size_t GlobalRouter::restore_routes(RemovedRoutes removed) {
 // Status of wires
 // ---------------------------------------------------------------------------
 
-std::optional<WireStatus> GlobalRouter::wire_status(Id net) const {
+bool GlobalRouter::has_wires(Id net) const {
   const State& s = *st_;
   const auto i = static_cast<std::size_t>(net);
-  if (net < 0 || (!s.kept_wires(net) && (!s.routed || i >= s.edges.size() || !has_route(s, i)))) return std::nullopt;
-  return s.status.empty() ? WireStatus::Global : s.status[i];
+  if (net < 0 || i >= std::max(s.edges.size(), s.hold.size())) return false;
+  return s.hold_of(net) != 0 || (s.routed && has_route(s, i));
+}
+bool GlobalRouter::has_kept(Id net) const {
+  return net >= 0 && static_cast<std::size_t>(net) < st_->hold.size() && (st_->hold_of(net) & kFixed) != 0;
+}
+bool GlobalRouter::all_kept(Id net) const { return has_kept(net) && st_->is_kept(net); }
+
+std::shared_ptr<const StoredWires> GlobalRouter::statuses() const { return st_->tidied(); }
+
+namespace {
+/// What a caller picked: all of some nets (nothing stored per net), or WirePicks.
+struct Picks {
+  std::span<const Id> nets;
+  std::span<const GlobalRouter::WirePick> picks;
+  std::size_t size() const { return picks.empty() ? nets.size() : picks.size(); }
+  Id net(std::size_t i) const { return picks.empty() ? nets[i] : picks[i].net; }
+  /// f(index) for those of `n` wires (or vias).
+  template <class F>
+  void each(std::size_t i, bool via, std::size_t n, F&& f) const {
+    if (picks.empty() || picks[i].all) {
+      for (std::size_t k = 0; k < n; ++k) f(k);
+    } else {
+      for (std::uint32_t k : via ? picks[i].vias : picks[i].wires)
+        if (k < n) f(k);
+    }
+  }
+};
+/// The status of each wire and via of real_route(): the stored
+/// ones come first, the others are Global.
+void statuses_of(const GlobalRouter::State& s, Id net, const LocalRoute& r, std::vector<WireStatus>& wires, std::vector<WireStatus>& vias) {
+  wires.clear();
+  vias.clear();
+  if (const std::uint8_t h = s.hold_of(net); h != 0) {
+    const auto want = [&](WireStatus st) { return (h & kWhole) != 0 || wire_kept(st); };
+    s.stored->each(
+        s.stored->find(net),
+        [&](const WireShape&, WireStatus st) {
+          if (want(st)) wires.push_back(st);
+        },
+        [&](const ViaStack&, WireStatus st) {
+          if (want(st)) vias.push_back(st);
+        });
+  }
+  wires.resize(r.wires.size(), WireStatus::Global);
+  vias.resize(r.vias.size(), WireStatus::Global);
 }
 
-std::shared_ptr<const WireStatuses> GlobalRouter::statuses() const {
-  return st_->status.empty() ? nullptr : std::make_shared<const WireStatuses>(st_->status);
+GlobalRouter::StatusCount count_picked(const GlobalRouter& router, const GlobalRouter::State& s, const Design& design, const Picks& t) {
+  using StatusCount = GlobalRouter::StatusCount;
+  StatusCount zero;
+  zero.wires.assign(wire_statuses().size(), 0);
+  zero.vias = zero.wires;
+  return par::parallel_reduce(
+      0, t.size(), 256, zero,
+      [&](std::size_t lo, std::size_t hi) {
+        StatusCount c = zero;
+        std::vector<WireStatus> w, v;
+        for (std::size_t k = lo; k < hi; ++k) {
+          const Id net = t.net(k);
+          if (!router.has_wires(net) || !net_live(design, net)) continue;
+          ++c.nets;
+          c.nets_kept += router.has_kept(net);
+          statuses_of(s, net, real_route(design, s, net), w, v);
+          t.each(k, false, w.size(), [&](std::size_t i) { ++c.wires[static_cast<std::size_t>(w[i])]; });
+          t.each(k, true, v.size(), [&](std::size_t i) { ++c.vias[static_cast<std::size_t>(v[i])]; });
+        }
+        return c;
+      },
+      [](StatusCount a, const StatusCount& b) {
+        for (std::size_t i = 0; i < a.wires.size(); ++i) a.wires[i] += b.wires[i], a.vias[i] += b.vias[i];
+        a.nets += b.nets;
+        a.nets_kept += b.nets_kept;
+        return a;
+      });
 }
 
-std::vector<std::size_t> GlobalRouter::count_statuses() const {
-  std::vector<std::size_t> n(wire_statuses().size(), 0);
-  for (std::size_t i = 0; i < std::max(st_->edges.size(), st_->status.size()); ++i)
-    if (const auto w = wire_status(static_cast<Id>(i))) ++n[static_cast<std::size_t>(*w)];
-  return n;
-}
+}  // namespace
+
+GlobalRouter::StatusCount GlobalRouter::count_statuses(const Design& design, std::span<const Id> nets) const { return count_picked(*this, *st_, design, {nets, {}}); }
+GlobalRouter::StatusCount GlobalRouter::count_statuses(const Design& design, std::span<const WirePick> wires) const { return count_picked(*this, *st_, design, {{}, wires}); }
 
 GlobalRouter::KeptNets GlobalRouter::kept_nets(const Design& design) const {
-  KeptNets r;
-  for (const auto& [net, k] : st_->kept) {
-    if (!net_live(design, net)) continue;
-    ++r.nets;
-    r.moved += kept_moved(design, net, *k);
-  }
-  return r;
+  const State& s = *st_;
+  if (!s.stored) return {};
+  const auto all = s.stored->nets();
+  return par::parallel_reduce(
+      0, all.size(), 256, KeptNets{},
+      [&](std::size_t lo, std::size_t hi) {
+        KeptNets r;
+        for (std::size_t k = lo; k < hi; ++k) {
+          const Id n = all[k].net;
+          if (!net_live(design, n) || (s.hold_of(n) & kFixed) == 0) continue;
+          ++r.nets;
+          const std::uint64_t made = s.routed ? s.place[static_cast<std::size_t>(n)] : (s.hold_of(n) & kWhole) != 0 ? all[k].place : 0;
+          if (made != 0 && ((place_key(design, n) ^ made) & ~kRangeBits) == 0) continue;
+          if (design.net_pins(n).size() < 2) continue;
+          const Opens o = find_opens(design, s, n, real_route(design, s, n));
+          r.open += o.pieces > 1;
+          r.open_pins += o.pins;
+        }
+        return r;
+      },
+      [](KeptNets a, KeptNets b) { return KeptNets{a.nets + b.nets, a.open + b.open, a.open_pins + b.open_pins}; });
 }
 
-GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to) {
+std::size_t GlobalRouter::open_pins(const Design& design, Id net) const {
+  return has_wires(net) && net_live(design, net) ? find_opens(design, *st_, net, real_route(design, *st_, net)).pins : design.net_pins(net).size();
+}
+
+GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to) { return change_status(design, nets, {}, to); }
+GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const WirePick> wires, WireStatus to) { return change_status(design, {}, wires, to); }
+
+GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std::span<const Id> of_nets, std::span<const WirePick> of_wires, WireStatus to) {
   State& s = *st_;
-  StatusChange r;
-  std::vector<Id> keep, release;
-  DirtySet seen;
-  for (Id n : nets) {
-    if (n < 0 || seen.test(n)) continue;
-    seen.mark(n);
-    const auto now = net_live(design, n) ? wire_status(n) : std::nullopt;
-    if (!now) {
-      ++r.no_wires;
-      continue;
-    }
-    if (*now == to) {
-      ++r.same;
-      continue;
-    }
-    if (!wire_kept(*now) && wire_kept(to)) {
-      const auto& L = s.layers[static_cast<std::size_t>(n)];
-      if (std::find(L.begin(), L.end(), kNoLayer) != L.end()) {
-        ++r.no_layers;
+  const Picks picks{of_nets, of_wires};
+  StatusChange total;
+  s.tidy();
+  std::vector<std::uint32_t> order;
+  for (std::size_t k = 0; k < picks.size(); ++k)
+    if (picks.net(k) >= 0) order.push_back(static_cast<std::uint32_t>(k));
+  std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) { return picks.net(a) < picks.net(b); });
+  std::vector<std::uint32_t> begin;  // of the picks of each net
+  for (std::size_t k = 0; k < order.size(); ++k)
+    if (k == 0 || picks.net(order[k]) != picks.net(order[k - 1])) begin.push_back(static_cast<std::uint32_t>(k));
+  begin.push_back(static_cast<std::uint32_t>(order.size()));
+  const std::size_t nn = begin.size() - 1;
+  if (nn == 0) return total;
+  const Point from = s.stored ? s.stored->from() : Point{s.grid().region().xlo, s.grid().region().ylo};
+  if (!s.stored && (s.grid().region().width() > INT32_MAX / 2 || s.grid().region().height() > INT32_MAX / 2)) throw std::runtime_error("the die is too large to store wires");
+  const LayerDirections vertical = s.stored ? s.stored->vertical() : directions(s.stack());
+  // The new wires of all these nets, in blocks.
+  constexpr std::size_t kBlock = 4096;
+  struct Part {
+    StatusChange c;
+    std::vector<std::pair<Id, std::uint8_t>> hold;  // what changes
+    std::vector<Id> released;                        // all Global now
+  };
+  std::vector<Part> parts((nn + kBlock - 1) / kBlock);
+  std::vector<StoredWires> stores(parts.size(), StoredWires(from, vertical));
+  par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
+    Part& p = parts[b];
+    std::vector<WireStatus> w, v;
+    for (std::size_t k = b * kBlock; k < std::min(nn, (b + 1) * kBlock); ++k) {
+      const Id net = picks.net(order[begin[k]]);
+      if (!has_wires(net) || !net_live(design, net)) {
+        ++p.c.no_wires;
         continue;
       }
-      keep.push_back(n);
-    } else if (wire_kept(*now) && !wire_kept(to)) {
-      release.push_back(n);
-    } else {
-      s.set_status(n, to);
-    }
-    ++r.changed;
-  }
-  if (!keep.empty()) {
-    if (s.kept.empty()) {
-      const Rect& all = s.g.grid().region();
-      if (all.width() > INT32_MAX / 2 || all.height() > INT32_MAX / 2) throw std::runtime_error("the die is too large to keep wires");
-      s.kept_from = {all.xlo, all.ylo};
-    }
-    std::vector<std::shared_ptr<const KeptWires>> wires(keep.size());
-    par::parallel_for(0, keep.size(), 64, [&](std::size_t lo, std::size_t hi) {
-      for (std::size_t k = lo; k < hi; ++k) {
-        const LocalRoute& q = real_route(design, s, keep[k]);
-        auto w = std::make_shared<KeptWires>();
-        w->place = s.place[static_cast<std::size_t>(keep[k])];
-        w->wires.reserve(q.wires.size());
-        w->vias.reserve(q.vias.size());
-        for (const WireSegment& x : q.wires) w->wires.push_back(packed_wire(x, s.kept_from));
-        for (const ViaShape& x : q.vias) w->vias.push_back(packed_via(x, s.kept_from));
-        wires[k] = std::move(w);
+      const auto n = static_cast<std::size_t>(net);
+      const LocalRoute& r = real_route(design, s, net);
+      statuses_of(s, net, r, w, v);
+      std::size_t asked = 0, wires = 0, vias = 0;
+      bool freed = false;
+      const auto set = [&](std::vector<WireStatus>& of, std::size_t i, std::size_t& changed) {
+        ++asked;
+        if (of[i] == to) return;
+        freed = freed || (wire_kept(of[i]) && !wire_kept(to));
+        of[i] = to;
+        ++changed;
+      };
+      for (std::size_t q = begin[k]; q < begin[k + 1]; ++q) {
+        picks.each(order[q], false, w.size(), [&](std::size_t i) { set(w, i, wires); });
+        picks.each(order[q], true, v.size(), [&](std::size_t i) { set(v, i, vias); });
       }
-    });
-    s.kept.reserve(s.kept.size() + keep.size());
-    for (std::size_t k = 0; k < keep.size(); ++k) {
-      s.set_status(keep[k], to);
-      s.kept.emplace(keep[k], std::move(wires[k]));
-    }
-  }
-  if (!release.empty()) {
-    r.released = release.size();
-    std::vector<std::uint64_t> place(release.size());
-    for (std::size_t k = 0; k < release.size(); ++k) {
-      place[k] = s.kept.find(release[k])->second->place;
-      s.forget_kept(release[k]);
-      if (s.routed) s.set_status(release[k], to);
-    }
-    if (s.routed) {
-      // Their wires follow the pins again; update() reroutes them if those are in other GCells.
-      measure_nets(s, design, release);
-      for (std::size_t k = 0; k < release.size(); ++k) {
-        std::uint64_t& at = s.place[static_cast<std::size_t>(release[k])];
-        if (((at ^ place[k]) & kRangeBits) != 0) at = place[k];
-        r.outdated += !route_is_current(design, release[k]);
-        s.dirty.mark(release[k]);
+      if (asked == 0 || wires + vias == 0) {
+        ++(asked == 0 ? p.c.no_wires : p.c.same);
+        continue;
       }
-    }
-  }
-  if (s.kept.empty() && to == WireStatus::Global && std::all_of(s.status.begin(), s.status.end(), [](WireStatus x) { return x == WireStatus::Global; }))
-    s.status.clear();
-  return r;
-}
-
-std::vector<Id> GlobalRouter::nets_through(const Design& design, const Rect& area) const {
-  const State& s = *st_;
-  std::vector<Id> out;
-  const auto touches = [&](Id net) {
-    const Id rule = design.net(net).rule;
-    for (const WireSegment& w : real_route(design, s, net).wires) {
-      const Dbu h = static_cast<Dbu>(s.stack().wire_width(w.layer, rule)) / 2;
-      const bool vertical = w.a.x == w.b.x;
-      const Dbu dx = vertical ? h : 0, dy = vertical ? 0 : h;
-      if (w.a.x - dx <= area.xhi && w.b.x + dx >= area.xlo && w.a.y - dy <= area.yhi && w.b.y + dy >= area.ylo) return true;
-    }
-    return false;
-  };
-  if (!s.routed) {
-    for (const auto& k : s.kept)
-      if (net_live(design, k.first) && touches(k.first)) out.push_back(k.first);
-    std::sort(out.begin(), out.end());
-    return out;
-  }
-  const GBox F = s.gbox(area).intersect(s.full());
-  const std::size_t nn = std::min(s.edges.size(), design.num_nets());
-  // The boxes leave out directly joined pins: those are this close.
-  const int margin = 1 + (s.direct.on() ? 2 + static_cast<int>(s.direct.length() / std::max<Dbu>(1, std::min(s.g.grid().bin_width(), s.g.grid().bin_height()))) : 0);
-  std::vector<std::uint8_t> hit(nn, 0);
-  par::parallel_for(0, nn, 1024, [&](std::size_t lo, std::size_t hi) {
-    for (std::size_t n = lo; n < hi; ++n) {
-      if (!has_route(s, n) || !s.box[n].expanded(margin, s.g.nx(), s.g.ny()).overlaps(F)) continue;
-      hit[n] = touches(static_cast<Id>(n));
+      if (s.routed && s.hold_of(net) == 0 && std::find(s.layers[n].begin(), s.layers[n].end(), kNoLayer) != s.layers[n].end()) {
+        ++p.c.no_layers;
+        continue;
+      }
+      ++p.c.nets;
+      p.c.wires += wires;
+      p.c.vias += vias;
+      p.c.released += freed;
+      const auto count = [&](auto&& f) { return std::count_if(w.begin(), w.end(), f) + std::count_if(v.begin(), v.end(), f); };
+      const auto shapes = static_cast<std::ptrdiff_t>(w.size() + v.size()), kept = count(wire_kept), global = count([](WireStatus q) { return q == WireStatus::Global; });
+      // Without a graph there is no way to make wires that are not kept.
+      const bool whole = s.routed || ((s.hold_of(net) & kWhole) != 0 && !freed);
+      if (global == shapes || (!whole && kept == 0)) {
+        p.hold.push_back({net, 0});
+        if (s.routed) p.released.push_back(net);
+        continue;
+      }
+      p.hold.push_back({net, static_cast<std::uint8_t>(kStored | (kept > 0 ? kFixed : 0) | (whole ? kWhole : 0) | (whole && kept == shapes ? kAll : 0))});
+      stores[b].begin_net(net, s.routed ? s.place[n] : s.stored->nets()[s.stored->find(net)].place);
+      for (std::size_t i = 0; i < w.size(); ++i)
+        if (whole || wire_kept(w[i])) stores[b].add(shape_of(r.wires[i], from), w[i]);
+      for (std::size_t i = 0; i < v.size(); ++i)
+        if (whole || wire_kept(v[i])) stores[b].add(shape_of(r.vias[i], from), v[i]);
     }
   });
-  for (std::size_t n = 0; n < nn; ++n)
+  std::vector<Id> released;
+  bool any = false;
+  for (const Part& p : parts) {
+    total.nets += p.c.nets, total.wires += p.c.wires, total.vias += p.c.vias;
+    total.same += p.c.same, total.no_wires += p.c.no_wires, total.no_layers += p.c.no_layers, total.released += p.c.released;
+    for (const auto& [n, h] : p.hold) {
+      const auto i = static_cast<std::size_t>(n);
+      any = true;
+      // Joined to kept wires until now, and those need no wire any more: a new route.
+      if (h == 0 && s.held.count(n) > 0) s.key[i] = 0;
+      s.held.erase(n);
+      if (s.hold.empty()) s.hold.assign(std::max(s.edges.size(), s.hold.size()), 0);
+      s.hold[i] = h;
+    }
+    released.insert(released.end(), p.released.begin(), p.released.end());
+  }
+  if (!any) return total;
+  s.stored = StoredWires::merge(s.stored.get(), [&](Id n) { return s.hold_of(n) == 0 ? 0 : 2; }, stores);
+  if (!s.stored) s.hold.clear();
+  if (!released.empty()) {
+    // Their wires follow the pins again; update() reroutes them if those are in other GCells.
+    std::vector<std::uint64_t> place(released.size());
+    for (std::size_t k = 0; k < released.size(); ++k) place[k] = s.place[static_cast<std::size_t>(released[k])];
+    measure_nets(s, design, released);
+    for (std::size_t k = 0; k < released.size(); ++k) {
+      std::uint64_t& at = s.place[static_cast<std::size_t>(released[k])];
+      if (((at ^ place[k]) & kRangeBits) != 0) at = place[k];
+    }
+  }
+  for (const Part& p : parts)
+    for (const auto& [n, h] : p.hold) {
+      if (!s.routed) continue;
+      s.dirty.mark(n);
+      total.outdated += (h & kAll) == 0 && !route_is_current(design, n);
+    }
+  return total;
+}
+
+namespace {
+/// Which wires of a net touch `area`, and which vias are inside: f(is a via,
+/// index) until it returns false.
+template <class F>
+void each_in(const Design& d, const GlobalRouter::State& s, Id net, const Rect& area, F&& f) {
+  const Id rule = d.net(net).rule;
+  const LocalRoute& r = real_route(d, s, net);
+  for (std::size_t i = 0; i < r.wires.size(); ++i) {
+    const WireSegment& w = r.wires[i];
+    const Dbu h = static_cast<Dbu>(s.stack().wire_width(w.layer, rule)) / 2;
+    const bool vertical = w.a.x == w.b.x;
+    const Dbu dx = vertical ? h : 0, dy = vertical ? 0 : h;
+    if (w.a.x - dx <= area.xhi && w.b.x + dx >= area.xlo && w.a.y - dy <= area.yhi && w.b.y + dy >= area.ylo && !f(false, static_cast<std::uint32_t>(i))) return;
+  }
+  for (std::size_t i = 0; i < r.vias.size(); ++i)
+    if (const Point p = r.vias[i].at; p.x >= area.xlo && p.x <= area.xhi && p.y >= area.ylo && p.y <= area.yhi && !f(true, static_cast<std::uint32_t>(i))) return;
+}
+/// f(net) for all nets that may have wires in `area`, in parallel.
+template <class F>
+void each_net_near(const Design& d, const GlobalRouter::State& s, const Rect& area, F&& f) {
+  if (!s.routed) {
+    if (!s.stored) return;
+    const auto all = s.stored->nets();
+    par::parallel_for(0, all.size(), 256, [&](std::size_t lo, std::size_t hi) {
+      for (std::size_t k = lo; k < hi; ++k)
+        if (net_live(d, all[k].net)) f(all[k].net);
+    });
+    return;
+  }
+  const GBox F_ = s.gbox(area).intersect(s.full());
+  // The boxes leave out directly joined pins: those are this close.
+  const int margin = 1 + (s.direct.on() ? 2 + static_cast<int>(s.direct.length() / std::max<Dbu>(1, std::min(s.g.grid().bin_width(), s.g.grid().bin_height()))) : 0);
+  par::parallel_for(0, std::min(s.edges.size(), d.num_nets()), 1024, [&](std::size_t lo, std::size_t hi) {
+    for (std::size_t n = lo; n < hi; ++n)
+      if (has_route(s, n) && net_live(d, static_cast<Id>(n)) && s.box[n].expanded(margin, s.g.nx(), s.g.ny()).overlaps(F_)) f(static_cast<Id>(n));
+  });
+}
+}  // namespace
+
+std::vector<Id> GlobalRouter::nets_through(const Design& design, const Rect& area) const {
+  std::vector<std::uint8_t> hit(design.num_nets(), 0);
+  each_net_near(design, *st_, area, [&](Id n) {
+    each_in(design, *st_, n, area, [&](bool via, std::uint32_t) {
+      if (!via) hit[static_cast<std::size_t>(n)] = 1;
+      return via;
+    });
+  });
+  std::vector<Id> out;
+  for (std::size_t n = 0; n < hit.size(); ++n)
     if (hit[n]) out.push_back(static_cast<Id>(n));
+  return out;
+}
+
+std::vector<GlobalRouter::WirePick> GlobalRouter::wires_in(const Design& design, const Rect& area) const {
+  std::vector<WirePick> out;
+  std::mutex lock;
+  each_net_near(design, *st_, area, [&](Id n) {
+    WirePick p{n, false, {}, {}};
+    each_in(design, *st_, n, area, [&](bool via, std::uint32_t i) {
+      (via ? p.vias : p.wires).push_back(i);
+      return true;
+    });
+    if (p.wires.empty() && p.vias.empty()) return;
+    const std::lock_guard g(lock);
+    out.push_back(std::move(p));
+  });
+  std::sort(out.begin(), out.end(), [](const WirePick& a, const WirePick& b) { return a.net < b.net; });
   return out;
 }
 
@@ -5420,7 +6167,7 @@ double GlobalRouter::overflow_in(const Rect& area) const {
 void GlobalRouter::net_shapes(const Design& design, Id net, std::vector<WireSegment>& wires,
                               std::vector<ViaShape>* vias) const {
   const State& s = *st_;
-  if (!s.kept_wires(net) && (!s.routed || static_cast<std::size_t>(net) >= s.edges.size())) return;
+  if (net < 0 || (s.hold_of(net) == 0 && (!s.routed || static_cast<std::size_t>(net) >= s.edges.size()))) return;
   const LocalRoute& r = real_route(design, s, net);
   const Id rule = design.net(net).rule;
   for (WireSegment w : r.wires) {
@@ -5443,17 +6190,17 @@ void GlobalRouter::net_gcell_shapes(const Design& design, Id net, std::vector<Wi
 
 std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) const {
   const State& s = *st_;
-  if (!s.routed && s.kept.empty()) return nullptr;
+  if (!s.routed && !s.stored) return nullptr;
   const LayerStack& stack = s.stack();
   const BinGrid& grid = s.grid();
   // Coordinates are 32 bits wide.
   if (grid.region().width() > INT32_MAX / 2 || grid.region().height() > INT32_MAX / 2) return nullptr;
-  const std::size_t nn = s.routed ? s.edges.size() : s.status.size();
+  const std::size_t nn = s.routed ? s.edges.size() : s.hold.size();
   // Blocks of nets in parallel, joined in order.
   constexpr std::size_t kBlock = 4096;
   struct Part {
-    std::vector<RouteShapes::Wire> wires;
-    std::vector<RouteShapes::Via> vias;
+    std::vector<PackedWire> wires;
+    std::vector<ViaStack> vias;
     std::vector<std::size_t> per_layer;
     bool unassigned = false;
   };
@@ -5462,6 +6209,7 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
   auto out = std::make_shared<RouteShapes>();
   out->stack_ = stack;
   out->grid_ = grid;
+  out->vertical_ = directions(stack);
   out->wire_begin_.assign(nn + 1, 0);
   out->via_begin_.assign(nn + 1, 0);
   const Point o{grid.region().xlo, grid.region().ylo};
@@ -5469,15 +6217,15 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
     Part& p = parts[b];
     p.per_layer.assign(static_cast<std::size_t>(stack.num_layers()), 0);
     for (std::size_t n = b * kBlock; n < std::min(nn, (b + 1) * kBlock); ++n) {
-      if (!s.routed && !s.is_kept(static_cast<Id>(n))) continue;
+      if (!s.routed && s.hold_of(static_cast<Id>(n)) == 0) continue;
       const std::size_t w0 = p.wires.size(), v0 = p.vias.size();
       if (s.routed) p.unassigned |= std::find(s.layers[n].begin(), s.layers[n].end(), kNoLayer) != s.layers[n].end();
       const LocalRoute& r = real_route(design, s, static_cast<Id>(n));
       for (const WireSegment& w : r.wires) {
-        p.wires.push_back(packed_wire(w, o));
+        pack_wire(shape_of(w, o), out->vertical_, [&](const PackedWire& q) { p.wires.push_back(q); });
         ++p.per_layer[static_cast<std::size_t>(w.layer)];
       }
-      for (const ViaShape& v : r.vias) p.vias.push_back(packed_via(v, o));
+      for (const ViaShape& v : r.vias) p.vias.push_back(shape_of(v, o));
       out->wire_begin_[n + 1] = static_cast<std::uint32_t>(p.wires.size() - w0);
       out->via_begin_[n + 1] = static_cast<std::uint32_t>(p.vias.size() - v0);
     }
@@ -5487,6 +6235,7 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
     if (p.unassigned) return nullptr;
     for (std::size_t l = 0; l < p.per_layer.size(); ++l) out->per_layer_[l] += p.per_layer[l];
   }
+  for (std::size_t q : out->per_layer_) out->num_wires_ += q;
   for (std::size_t n = 0; n < nn; ++n) {
     out->wire_begin_[n + 1] += out->wire_begin_[n];
     out->via_begin_[n + 1] += out->via_begin_[n];

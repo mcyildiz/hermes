@@ -5,6 +5,7 @@
 // is a named command with help text and a flag saying whether it changes
 // the design (refused while a job runs, so the GUI stays consistent).
 
+#include <utility>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -51,6 +52,8 @@ class ViewApi {
   }
   /// What is selected (null = nothing). Ids are those of the session's design.
   virtual std::shared_ptr<const SelectionSet> selected() const { return nullptr; }
+  /// The wire that was clicked: its net, and its place among the net's wires in Session::routes().
+  virtual std::optional<std::pair<Id, std::uint32_t>> clicked() const { return std::nullopt; }
   virtual bool set_heatmap(std::string_view name, std::string* why) = 0;
   virtual std::string heatmap_list() const = 0;
   virtual bool screenshot(const std::string& path, std::string* why) = 0;

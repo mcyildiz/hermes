@@ -553,6 +553,11 @@ std::optional<ViewApi::SelectionReply> App::selection_reply(std::uint64_t ticket
   return r;
 }
 
+std::optional<std::pair<Id, std::uint32_t>> App::clicked() const {
+  if (!clicked_wire || clicked_index < 0 || selection.kind != PickResult::Kind::Net) return std::nullopt;
+  return std::pair(selection.id, static_cast<std::uint32_t>(clicked_index));
+}
+
 std::shared_ptr<const SelectionSet> App::selected() const {
   const auto snap = session.snapshot();
   if (!snap || (selection.empty() && !several)) return nullptr;
@@ -656,7 +661,11 @@ void App::click(Point p, bool add) {
     return toggle(click_target(r));
   }
   select(click_target(r));
-  if (d && r.wire >= 0) clicked_wire = d->wires[static_cast<std::size_t>(r.wire)];
+  if (d && r.wire >= 0) {
+    clicked_wire = d->wires[static_cast<std::size_t>(r.wire)];
+    const auto routes = session.routes();
+    clicked_index = routes && selection.kind == PickResult::Kind::Net ? wire_index(*routes, selection.id, *scene_, *clicked_wire) : -1;
+  }
   sel_version_ = ~std::uint64_t{0};  // the clicked segment may differ on the same net
 }
 
@@ -865,7 +874,7 @@ std::string App::describe(const Selection& sel) const {
       const PgNetwork& P = *tech->pg;
       const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
       return i < nw ? std::format("{}: wire {}", pg_net_text(sel), on)
-                    : std::format("{}: via {} {}", pg_net_text(sel), P.via_defs[static_cast<std::size_t>(P.vias[i - nw].def)].name, on);
+                    : std::format("{}: via {} {}", pg_net_text(sel), (*tech->via_types)[P.vias[i - nw].type].name, on);
     }
     default:
       return {};
@@ -983,9 +992,9 @@ void App::request_detail_if_needed() {
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
   const Rect vis{static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
                  static_cast<Dbu>(view_.cy + hh)};
-  const std::uint64_t key = (pins ? 1 : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) | (pg ? 16 : 0) |
-                            (obs ? 32 : 0) | (obs && close ? 64 : 0) |
-                            (wires || pg || obs ? static_cast<std::uint64_t>(layers.visible_mask()) << 8 : 0);
+  const std::pair key((pins ? 1u : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) | (pg ? 16 : 0) |
+                            (obs ? 32 : 0) | (obs && close ? 64 : 0),
+                      wires || pg || obs ? layers.visible_mask() : LayerSet::Mask());
   const auto want_routes = wires || vias ? routes : nullptr;
   auto covers = [&](const Rect& w) {
     return w.xlo <= vis.xlo && w.ylo <= vis.ylo && w.xhi >= vis.xhi && w.yhi >= vis.yhi;
@@ -1007,6 +1016,7 @@ void App::request_detail_if_needed() {
   o.layer_mask = layers.visible_mask();
   o.routes = want_routes;
   o.pg = pg;
+  o.via_types = tech ? tech->via_types : nullptr;
   o.obs = obs;
   o.cell_obs = close;
   pending_detail_ = o;
@@ -1203,7 +1213,7 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
     const void* src = nullptr;
     ScalarImage tmp;
     std::shared_ptr<const QorReport> q;
-    std::uint32_t metals = 0;
+    LayerMask metals;
     if (h.key == "density") {
       img = &scene_->density;
       src = scene_.get();
@@ -1218,7 +1228,7 @@ void App::update(int fb_w, int fb_h, float fb_scale) {
       const auto u = session.usage();
       metals = visible_metals();
       src = u.get();
-      if (!u || !metals) heat_idx_ = -2;  // Nothing to show.
+      if (!u || metals.none()) heat_idx_ = -2;  // Nothing to show.
       else if (src != heat_src_ || heatmap != heat_idx_ || metals != heat_metals_) {
         tmp = overflow_image(*u, metals);
         img = &tmp;
@@ -1273,6 +1283,7 @@ void App::render() {
   if (scene_) {
     DrawStyle st;
     for (int i = 0; i < layers.size() && i < LayerSet::kMaxLayers; ++i) st.palette[static_cast<std::size_t>(i)] = layers[i].color;
+    st.layers = std::min(layers.size(), LayerSet::kMaxLayers);
     st.visible_mask = layers.visible_mask();
     const double row_px = scene_->snap->row_height() * view_.scale;
     const double cell_w_px = scene_->avg_cell_w * view_.scale;
@@ -1410,7 +1421,7 @@ void App::render() {
                                style::make(LayerSet::kStdCells)}};
       r.upload(BufferId::Region, box);
       DrawStyle s = st;
-      s.visible_mask = 0xffffffffu;
+      s.visible_mask.set();
       s.override_color = true;
       s.color = kRegion;
       s.outline_only = true;
@@ -1436,7 +1447,7 @@ void App::render() {
         r.draw_image(ImageId::Selected, is);
       }
       DrawStyle s = st;
-      s.visible_mask = 0xffffffffu;
+      s.visible_mask.set();
       s.override_color = true;
       s.line_px = 2.0f * std::max(1.0f, ui_scale * 0.75f);
       const std::size_t nw = r.size(BufferId::SelWires);
@@ -1486,7 +1497,7 @@ void App::render() {
       if (!ghost.empty()) {
         r.upload(BufferId::Ghost, ghost);
         DrawStyle s = st;
-        s.visible_mask = 0xffffffffu;
+        s.visible_mask.set();
         s.override_color = true;
         s.color = kHover;
         s.outline_only = true;

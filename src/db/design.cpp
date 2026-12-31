@@ -77,6 +77,7 @@ Design::Design(const Design& o)
       routing_blockages_(o.routing_blockages_),
       route_rules_(o.route_rules_),
       cell_edge_rules_(o.cell_edge_rules_),
+      via_types_(o.via_types_),
       pg_(o.pg_),
       master_shapes_(o.master_shapes_),
       pin_shapes_(o.pin_shapes_),
@@ -123,6 +124,7 @@ Design::Design(Design&& o) noexcept
       routing_blockages_(std::move(o.routing_blockages_)),
       route_rules_(std::move(o.route_rules_)),
       cell_edge_rules_(std::move(o.cell_edge_rules_)),
+      via_types_(std::move(o.via_types_)),
       pg_(std::move(o.pg_)),
       master_shapes_(std::move(o.master_shapes_)),
       pin_shapes_(std::move(o.pin_shapes_)),
@@ -166,6 +168,7 @@ Design& Design::operator=(Design&& o) noexcept {
   routing_blockages_ = std::move(o.routing_blockages_);
   route_rules_ = std::move(o.route_rules_);
   cell_edge_rules_ = std::move(o.cell_edge_rules_);
+  via_types_ = std::move(o.via_types_);
   pg_ = std::move(o.pg_);
   master_shapes_ = std::move(o.master_shapes_);
   pin_shapes_ = std::move(o.pin_shapes_);
@@ -236,11 +239,13 @@ void Design::set_rows(std::vector<Row> rows) {
 }
 
 void Design::set_route_grid(RouteGrid g) {
+  check_layer_count(g.num_layers);
   route_grid_ = std::move(g);
   pending_.floorplan = true;
 }
 
 void Design::set_routing_layers(std::vector<RoutingLayer> layers) {
+  check_layer_count(static_cast<long long>(layers.size()));
   routing_layers_ = std::move(layers);
   pending_.floorplan = true;
 }
@@ -302,16 +307,33 @@ void Design::set_pin_shape(Id pin, std::int32_t shape) {
   pending_.floorplan = true;
 }
 
+void Design::set_via_types(std::shared_ptr<const ViaTypes> types) {
+  if (types && types->empty()) types.reset();
+  if (types) types->check(routing_layers_.size());
+  if (pg_)
+    for (const auto& v : pg_->vias)
+      if (!types || static_cast<std::size_t>(v.type) >= types->size()) throw std::invalid_argument("Design: a via type in use is missing");
+  via_types_ = std::move(types);
+  pending_.floorplan = true;
+}
+
+std::int32_t Design::add_via_types(std::vector<ViaType> types) {
+  auto t = via_types_ ? std::make_shared<ViaTypes>(*via_types_) : std::make_shared<ViaTypes>();
+  const auto first = static_cast<std::int32_t>(t->size());
+  for (ViaType& v : types) t->add(std::move(v));
+  t->check(routing_layers_.size());
+  via_types_ = std::move(t);  // Nothing that is placed changes, so there is nothing to flush.
+  return first;
+}
+
 void Design::set_pg(std::shared_ptr<const PgNetwork> pg) {
   if (pg && pg->empty()) pg.reset();
   if (pg) {
     const auto in = [](std::int32_t i, std::size_t n) { return i >= 0 && static_cast<std::size_t>(i) < n; };
-    const std::size_t nl = routing_layers_.size(), nn = pg->nets.size(), nv = pg->via_defs.size();
+    const std::size_t nl = routing_layers_.size(), nn = pg->nets.size(), nv = via_types_ ? via_types_->size() : 0;
     bool ok = true;
     for (const auto& w : pg->wires) ok = ok && in(w.layer, nl) && in(w.net, nn);
-    for (const auto& v : pg->vias) ok = ok && in(v.def, nv) && in(v.net, nn);
-    for (const auto& v : pg->via_defs)
-      for (const auto& p : v.pads) ok = ok && in(p.layer, nl);
+    for (const auto& v : pg->vias) ok = ok && in(v.type, nv) && in(v.net, nn);
     for (const auto& t : pg->spacing) ok = ok && t.spacing.size() == t.widths.size() * t.lengths.size();
     if (!ok) throw std::invalid_argument("Design: inconsistent power/ground shapes");
   }
@@ -605,7 +627,7 @@ void Design::set_net_rule(Id net, Id rule) {
 
 void Design::set_net_layers(Id net, int min_layer, int max_layer, LayersBy by) {
   check_net(net);
-  const int n = static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(routing_layers_.size(), static_cast<std::size_t>(std::max(0, route_grid_.num_layers))), 127));
+  const int n = static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(routing_layers_.size(), static_cast<std::size_t>(std::max(0, route_grid_.num_layers))), kMaxRoutingLayers));
   if (min_layer < -1 || max_layer < -1 || min_layer >= n || max_layer >= n || (max_layer >= 0 && min_layer > max_layer))
     throw std::invalid_argument("set_net_layers: no such layers");
   const Net& now = nets_[static_cast<std::size_t>(net)];
@@ -615,8 +637,8 @@ void Design::set_net_layers(Id net, int min_layer, int max_layer, LayersBy by) {
   if (now.min_layer == min_layer && now.max_layer == max_layer && now.layers_by == by) return;
   record(kNetLayers, net, static_cast<Id>(now.layers_by), now.min_layer, now.max_layer);
   Net& e = edit_nets()[static_cast<std::size_t>(net)];
-  e.min_layer = static_cast<std::int8_t>(min_layer);
-  e.max_layer = static_cast<std::int8_t>(max_layer);
+  e.min_layer = min_layer;
+  e.max_layer = max_layer;
   e.layers_by = by;
   pending_.net_records = true;
   if (tracking_active()) {
@@ -667,7 +689,7 @@ std::size_t Design::memory_bytes() const {
          pins_.capacity() * sizeof(Pin) + net_pins_.memory_bytes() + cell_pins_.memory_bytes() +
          io_pins_.capacity() * sizeof(Id) + name_memory_bytes() + pending_.cells.memory_bytes() +
          pending_.nets.memory_bytes() + pending_.pins.memory_bytes() +
-         undo_.capacity() * sizeof(UndoRecord) + (pg_ ? pg_->memory_bytes() : 0) +
+         undo_.capacity() * sizeof(UndoRecord) + (pg_ ? pg_->memory_bytes() : 0) + (via_types_ ? via_types_->memory_bytes() : 0) +
          (pin_shapes_ ? pin_shapes_->memory_bytes() : 0);
 }
 
@@ -815,8 +837,8 @@ void Design::undo_one(const UndoRecord& r) {
       }
       break;
     case kNetLayers:
-      edit_nets()[r.id].min_layer = static_cast<std::int8_t>(r.a);
-      edit_nets()[r.id].max_layer = static_cast<std::int8_t>(r.b);
+      edit_nets()[r.id].min_layer = static_cast<int>(r.a);
+      edit_nets()[r.id].max_layer = static_cast<int>(r.b);
       edit_nets()[r.id].layers_by = static_cast<LayersBy>(r.aux);
       pending_.net_records = true;
       if (track) {

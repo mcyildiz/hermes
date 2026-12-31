@@ -46,7 +46,7 @@ The main step commands (`help` lists all, `help <cmd>` explains one):
 | `incremental_place [cells=NAME,...\|selected] [wirelength=0] [region=x0,y0,x1,y1]` | Legal places near where they are for the listed cells and for every std cell that is not legal now (moved, resized, new, under a macro); only cells near them move |
 | `fix_dense_spots [region=x0,y0,x1,y1]` | Take cells out of places that more nets must leave than there are tracks; `place` and `flow` do this after legalization (`spots=0`: not) |
 | `delete routes\|insts\|nets <name>... \| selected \| region=x0,y0,x1,y1 \| all [fixed=yes]` | Delete the wires of nets, cells, or nets with their wires (see [Deleting](#deleting)); `undo` brings them back |
-| `wire_status [global\|detailed\|fixed] [<net>... \| selected \| region=x0,y0,x1,y1 \| all]` | Set the status of nets' wires, or show it; fixed wires stay as they are (see [Wire status](#wire-status)) |
+| `wire_status [global\|detailed\|fixed] [<net>... \| selected \| clicked \| region=x0,y0,x1,y1 \| all]` | Set the status of wires, or show it; fixed wires stay as they are (see [Wire status](#wire-status)) |
 | `global_route [mode=auto\|full\|incremental] [region=...]` | Route the current placement, any placed design (e.g. straight from DEF). `auto`: incremental when routes exist, so after a small edit only the affected nets are rerouted. `pg_mar_factor=K` (default 2) and `pg_reserve=P[,P...]` set how power/ground metal is counted, `stacked_via_tracks=0` leaves out vias on layers they only pass through (see Congestion) |
 | `global_route steiner\|pattern\|ripup_reroute\|layer_assign` | One routing step alone. `pattern` makes new L and Z routes, `ripup_reroute` resolves overflow from the current routes (repeat it for more), `layer_assign` puts them on layers, which the GUI needs to draw them. `steiner` makes Steiner trees for the next `pattern`; it is not part of `global_route`, which uses spanning trees (see [Net trees](#net-trees)) |
 | `timing [engine=none\|wire\|graph] [hold=1] [paths=N]` | Static timing on the current placement, on the global routes if they are up to date: worst slack, TNS, failing endpoints and the worst paths (see [Timing](#timing)) |
@@ -112,7 +112,7 @@ the private ones too; an existing file is never overwritten).
 
 A name is `<area>.<level>.<option>`. The area is the tool or topic: `pl`
 placement, `gr` global router, `dr` detailed router (no options yet),
-`db.model` design modeling, `sta`, `flow`, `qor`, `gui`, `log`, `track` run
+`db.model` design modeling, `via` via types, `sta`, `flow`, `qor`, `gui`, `log`, `track` run
 tracking, `io` readers and writers, `run` threads. The level says who it is for:
 
 | Level | |
@@ -171,6 +171,8 @@ include/hermes/
   db/id_list_pool.hpp       Flat pool of per-net/per-cell pin lists
   db/name_table.hpp         Compact id <-> name tables (names kept out of hot structs)
   db/floorplan.hpp          Rows and the Bookshelf .route grid (floorplan data in the Design)
+  db/cut_rules.hpp          Design rules of cut layers, VIARULE GENERATE
+  db/via_types.hpp          Cut layers and via types: one table for signal and power/ground vias
   db/design_access.hpp      Bulk-load access for readers (not for algorithms)
   db/synthetic.hpp          Synthetic mixed-size designs (benchmarks, demos, GUI tests)
   io/big_design.hpp         Synthetic LEF/DEF of up to 500M instances, streamed to disk
@@ -625,6 +627,57 @@ The native save/restore format (`hermes info x.hdb` shows its sections):
 Bookshelf and DEF are the interchange formats; `.hdb` is the fast,
 lossless one (names, masters, removed objects, weights, rows and route grid
 included).
+
+### Via types
+
+A design has one table of via types (`Design::via_types()`, `db/via_types.hpp`),
+for signal and power/ground vias alike. A type is the cuts on one cut layer and the
+metal on the layers below and above, with its name, resistance and source.
+
+* **From the LEF:** `LAYER ... TYPE CUT` and `VIA`. **From the DEF:** `VIAS`; a DEF
+  via replaces a LEF via of the same name. A special net's via that is placed turned
+  gets a type of its own. Vias made from parameters (`CUTSIZE`, `ROWCOL`, ...) get all
+  cuts of their array; a `PATTERN` that leaves some out is not applied (warning).
+* **A placed via** is a point and the number of its type. New types are added at
+  the end, so numbers stay. Types that nothing uses are kept.
+* **The global router** still makes stacks without a type: a point, the lowest and the
+  highest layer. The same 12 bytes also hold the type of a via that has one
+  (`ViaStack::type()`, up to 262,143 types with 7 layer bits).
+* **In a design file** the table is the section `via.types`. Older files load: their
+  power/ground via types come without cuts and with the source "unknown". Older
+  versions of hermes can read new files.
+
+`via_types` lists them, `via_types Via3` those of a cut layer, `via_types VIA34` the
+shapes of one.
+
+### Vias from the design rules
+
+`generate_vias` makes via types from the rules of the LEF. It needs no routes and no
+placement. It also runs when a design is loaded; `via.user.generate_at_load = false`
+turns that off. `db/cut_rules.hpp` has the rules, kept with the cut layers and apart
+from the types; `route/via_generator.hpp` makes types (`generate_vias()`) and checks one
+against the rules (`check_via()`). The detailed router is meant to call the same code.
+
+* **Rules used.** Cut layers: `WIDTH`, `SPACING` (also `CENTERTOCENTER`, `SAMENET`,
+  `ADJACENTCUTS`, `AREA`), `ENCLOSURE`, `LEF58_CUTCLASS`, `LEF58_SPACINGTABLE` by cut
+  class, `LEF58_ENCLOSURE`, `LEF58_EOLENCLOSURE`. Routing layers: `MINWIDTH`, `MAXWIDTH`,
+  `LEF58_WIDTHTABLE`, `MINIMUMCUT`, layers that allow only one direction. Also
+  `VIARULE ... GENERATE` and `MANUFACTURINGGRID`. A rule that is read but not applied,
+  such as `ARRAYSPACING`, is named in the report.
+* **What is tried.** Each cut size, in arrays of up to `via.user.max_cuts` cuts (2), with
+  each enclosure and the metal along x or y on both layers. Metal is at least as wide as
+  a default wire. Where the LEF has no enclosure rule (ISPD 2019), the enclosures of its
+  own vias are used, and their cut size if none has the layer's `WIDTH`.
+* **What is kept.** Shapes that keep all rules, unless another one has the same cuts and
+  less metal. A shape that the design already has is not made again.
+* **Report.** Per cut layer: the types made, how many shapes each rule rejected, with an
+  example, and which vias of the input break a rule. `generate_vias Via3` or
+  `generate_vias class=Vx` takes one layer or cut class and lists every shape tried with
+  its reason.
+* **Not made:** vias for wires wider than the default, and large arrays. Distances to
+  other vias and wires are not checked here.
+* **In a design file:** the section `via.rules`. A file without it has no rules, so
+  nothing is made from it; read the LEF/DEF again for that.
 
 ### Speed
 
@@ -1384,6 +1437,9 @@ run) are refused with a message. Cancel stops the job at its next safe point.
 
 ### Layer rules, tracks and overflow
 
+`via_types [cut layer|type]` lists the via types of the design (see [Via types](#via-types)).
+`generate_vias [cut layer] [class=C] [max_cuts=N]` makes more of them (see
+[Vias from the design rules](#vias-from-the-design-rules)).
 `layer_info [layer]` lists each routing layer's default width, spacing, pitch
 (when it is more than width + spacing), sheet resistance, area and edge
 capacitance, and tracks. They come from the technology LEF (or a Bookshelf
@@ -1477,27 +1533,39 @@ New kinds of objects: `hermes/flow/delete.hpp`.
 
 ### Wire status
 
-The wires and vias of a net have one status together. The net inspector shows it.
+Every wire and every via has its own status. The net inspector counts them, and shows
+that of the wire that was clicked with a button to fix or free it.
 
 | Status | |
 |---|---|
 | `global` | made by the global router, which may change them (every new route) |
-| `detailed` | for wires of a detailed router. There is none yet, so only `wire_status` sets it. The global router may replace them, and they are `global` again then |
+| `detailed` | for wires of a detailed router. There is none yet, so only `wire_status` sets it. The global router may replace them, and new ones are `global` again |
 | `fixed` | stay as they are |
 
-`wire_status fixed clk` fixes the wires of a net, `wire_status global clk` frees them,
-`wire_status` alone counts the nets of each status. Fixed wires:
+`wire_status fixed clk` fixes all wires of a net, `wire_status fixed clicked` the one that
+was clicked, `wire_status fixed region=10,10,20,20` those that touch the area and the vias
+inside. `wire_status global ...` frees them, and `wire_status` alone counts them. Fixed wires:
 
-* stay through `place`, a full `global_route` and `delete` (without `fixed=yes`); other
-  nets see their tracks as used. The congestion estimate inside `place` does not.
-* do not follow cells that move. Pins that are no longer on the wires stay unconnected;
-  `global_route` and `wire_status` say how many nets have such pins. Free the net and run
-  `global_route` to connect them.
+* stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), which take
+  the other wires of the net. Other nets see their tracks as used. The congestion
+  estimate inside `place` does not.
+* are part of the net's route: the router makes the rest, joined to them. If cells
+  move, they stay, and `global_route` joins the pins to them with new wires.
 * keep their net as it is in `optimize`: no buffers in it, no other layers.
 
-`undo` does not take back `wire_status`, and no file stores it. It costs one byte per net
-once a net is not `global`, and about 270 bytes for each fixed net.
+A pin is connected to a fixed wire if the middle of the wire, or a via, on the layer of one
+of the pin's shapes is half a wire width or more inside it; a pin without shapes is a point
+on the lowest metal. Wires are joined where they touch on a layer, and through vias. This is checked only for
+nets with fixed wires whose pins or wires changed. `wire_status` says how many nets are open.
+
+`undo` does not take back `wire_status`, and no file stores it. Designs with only `global`
+wires need no memory for it. Else it is one byte per net, and for each net with other wires
+24 bytes and 13 per wire and via (about 130 per net).
 New statuses: one value in `hermes/route/wire_status.hpp`, one line in `wire_status.cpp`.
+
+hermes takes up to 127 routing layers; a design with more is an error. `kLayerBits` in
+`hermes/db/layer_limits.hpp` sets the limit for all of hermes. A wire takes 12 bytes in the
+copy of the routes for the GUI, one longer than 8,388,607 DBU another 12 for each such length.
 
 ### Selecting several objects
 
@@ -1550,7 +1618,7 @@ One command registry serves the console, `-c`/`--script`, `hermes shell`,
 Python (`hermes.Console`) and the AI assistant's tools. `help` lists commands: the steps
 (`place global_place legalize global_route timing qor flow`), `open synth
 cancel wait settle report results save write source select selection find clear zoom
-zoomfrac click select_box ndr layer layers layer_info heatmap heatmaps move delete undo info threads screenshot panel
+zoomfrac click select_box ndr layer layers layer_info via_types generate_vias heatmap heatmaps move delete undo info threads screenshot panel
 frames sleep bench_frames bench_report echo quit`. One `ScriptRunner`
 (`gui/scene/commands.hpp`) runs startup commands, command files, queued
 console input and the headless modes the same way: a step waits for the

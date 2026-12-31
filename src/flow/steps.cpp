@@ -376,8 +376,8 @@ namespace {
 /// For the result of a routing step: the nets it left alone.
 GlobalRouter::KeptNets report_kept(const Design& design, const GlobalRouter& router) {
   const GlobalRouter::KeptNets k = router.kept_nets(design);
-  if (k.moved > 0)
-    HLOG_WARN(log_step, "{} of {} nets with fixed wires have pins that moved or changed since: the wires stayed, so these pins may be unconnected", k.moved, k.nets);
+  if (k.open > 0)
+    HLOG_WARN(log_step, "{} of {} nets with fixed wires are not connected ({} pins without a wire): their pins moved or changed, or their other wires are gone", k.open, k.nets, k.open_pins);
   return k;
 }
 }  // namespace
@@ -453,46 +453,53 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
 
 WireStatusResult wire_status_design(const Design& design, FlowEngines& eng, const WireStatusRequest& req) {
   WireStatusResult r;
+  GlobalRouter& router = eng.router;
   std::vector<Id> nets = req.nets;
-  if (req.all) {
-    nets.clear();
+  std::vector<GlobalRouter::WirePick> wires;
+  if (nets.empty() && !req.wires.empty()) {
+    wires = req.wires;
+  } else if (nets.empty() && req.area) {
+    wires = router.wires_in(design, *req.area);
+  } else if (nets.empty() && req.all) {
     for (std::size_t n = 0; n < design.num_nets(); ++n)
-      if (eng.router.wire_status(static_cast<Id>(n))) nets.push_back(static_cast<Id>(n));
-  } else if (req.area) {
-    nets = eng.router.nets_through(design, *req.area);
+      if (router.has_wires(static_cast<Id>(n))) nets.push_back(static_cast<Id>(n));
   }
   std::sort(nets.begin(), nets.end());
   nets.erase(std::unique(nets.begin(), nets.end()), nets.end());
-  const auto count = [](std::size_t n) { return std::format("{} net{}", n, n == 1 ? "" : "s"); };
+  const auto count = [](std::size_t n, const char* what) { return std::format("{} {}{}", n, what, n == 1 ? "" : "s"); };
   if (req.set) {
-    r.change = eng.router.set_wire_status(design, nets, *req.set);
-    const bool routed = eng.router.routed();
-    if (r.change.released > 0) eng.routes_changed();
-    if (r.change.outdated > 0) eng.routed_version = 0;
-    r.text = std::format("wires of {} now {}", count(r.change.changed), wire_status_name(*req.set));
-    if (r.change.same > 0) r.text += std::format(", {} already were", r.change.same);
-    if (r.change.no_wires > 0) r.text += std::format("; {} without wires, which have no status", count(r.change.no_wires));
-    if (r.change.no_layers > 0) r.text += std::format("; {} left as they were: their wires have no layers yet (global_route layer_assign)", count(r.change.no_layers));
-    if (r.change.released > 0 && !routed) r.text += "; there are no other routes, so the next global_route makes these wires new";
-    else if (r.change.outdated > 0) r.text += std::format("; {} changed meanwhile and will be rerouted by the next global_route", count(r.change.outdated));
+    r.change = wires.empty() ? router.set_wire_status(design, nets, *req.set) : router.set_wire_status(design, wires, *req.set);
+    const auto& c = r.change;
+    const bool routed = router.routed();
+    if (c.released > 0) eng.routes_changed();
+    if (c.outdated > 0) eng.routed_version = 0;
+    r.text = std::format("{} and {} of {} now {}", count(c.wires, "wire"), count(c.vias, "via"), count(c.nets, "net"), wire_status_name(*req.set));
+    if (c.same > 0) r.text += std::format(", those of {} already were", count(c.same, "net"));
+    if (c.no_wires > 0) r.text += std::format("; {} without wires, which have no status", count(c.no_wires, "net"));
+    if (c.no_layers > 0) r.text += std::format("; {} left as they were: their wires have no layers yet (global_route layer_assign)", count(c.no_layers, "net"));
+    if (c.released > 0 && !routed) r.text += "; there are no other routes, so the next global_route makes these wires new";
+    else if (c.outdated > 0) r.text += std::format("; {} changed meanwhile and will be rerouted by the next global_route", count(c.outdated, "net"));
   }
-  r.nets.assign(wire_statuses().size(), 0);
-  for (Id n : nets) {
-    if (const auto s = eng.router.wire_status(n)) ++r.nets[static_cast<std::size_t>(*s)];
-    else ++r.no_wires;
-  }
-  r.kept = eng.router.kept_nets(design);
+  r.count = wires.empty() ? router.count_statuses(design, nets) : router.count_statuses(design, wires);
+  r.no_wires = (wires.empty() ? nets.size() : wires.size()) - r.count.nets;
+  r.kept = router.kept_nets(design);
   if (!req.set) {
-    if (nets.size() == 1) {
-      const auto s = eng.router.wire_status(nets[0]);
-      r.text = std::format("net {}: {}", design.net_name(nets[0]), s ? std::string(wire_status_name(*s)) : "no wires");
+    if (wires.empty() && nets.size() == 1) r.text = std::format("net {}:", design.net_name(nets[0]));
+    else r.text = std::format("wire status of {}:", count(r.count.nets, "net"));
+    if (r.count.nets == 0) {
+      r.text += " no wires";
     } else {
-      r.text = "wire status:";
-      for (const WireStatusInfo& i : wire_statuses()) r.text += std::format("{} {} {}", i.status == WireStatus{} ? "" : ",", r.nets[static_cast<std::size_t>(i.status)], i.name);
-      r.text += " (nets)";
-      if (r.no_wires > 0) r.text += std::format("; {} without wires", r.no_wires);
+      bool first = true;
+      for (const WireStatusInfo& i : wire_statuses()) {
+        const std::size_t w = r.count.wires[static_cast<std::size_t>(i.status)], v = r.count.vias[static_cast<std::size_t>(i.status)];
+        if (w + v == 0) continue;
+        r.text += std::format("{} {} {} and {}", first ? "" : ",", i.name, count(w, "wire"), count(v, "via"));
+        first = false;
+      }
+      if (nets.size() != 1 && r.count.nets_kept > 0) r.text += std::format("; {} with fixed wires", count(r.count.nets_kept, "net"));
+      if (r.no_wires > 0) r.text += std::format("; {} without wires", count(r.no_wires, "net"));
     }
-    if (r.kept.moved > 0) r.text += std::format("; in the design, {} with fixed wires have pins that moved or changed since", count(r.kept.moved));
+    if (r.kept.open > 0) r.text += std::format("; in the design, {} with fixed wires not connected ({} without a wire)", count(r.kept.open, "net"), count(r.kept.open_pins, "pin"));
   }
   return r;
 }
@@ -524,10 +531,7 @@ OptResult optimize_design(Design& design, FlowEngines& eng, const OptOptions& op
     const TimingModel* const model = sta ? sta->model() : nullptr;
     return std::make_shared<RouteUsage3D>(eng.router.route_usage(design, [model](Id net) { return model && model->on_clock(net); }));
   };
-  h.fixed_wires = [&](Id net) {
-    const auto s = eng.router.wire_status(net);
-    return s && wire_kept(*s);
-  };
+  h.fixed_wires = [&](Id net) { return eng.router.has_kept(net); };
   h.adherence = [&]() -> std::shared_ptr<const LayerAdherence> { return eng.router.complete() ? eng.adherence(design) : nullptr; };
   return optimize(design, opts, h, ctl);
 }

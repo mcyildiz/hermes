@@ -227,7 +227,7 @@ std::string picture(const Design& d) {
   for (std::size_t n = 0; n < d.num_nets(); ++n) {
     const Net& x = d.nets()[n];
     if (x.removed) continue;
-    s += std::format("{} {} {}:", d.net_name(static_cast<Id>(n)), x.min_layer, x.max_layer);
+    s += std::format("{} {} {}:", d.net_name(static_cast<Id>(n)), int{x.min_layer}, int{x.max_layer});
     for (Id p : d.net_pins(static_cast<Id>(n))) s += std::format(" {}", p);
     s += '\n';
   }
@@ -576,7 +576,7 @@ void test_layers_need_room() {
 /// Nets with fixed wires get no buffers and no layers; the same design without fixed wires gets both.
 void test_fixed_wires_stay() {
   for (const bool fixed : {false, true}) {
-    Bench b(150);
+    Bench b(300);
     global_route_design(b.d, b.eng, RouteMode::Full, nullptr);
     WireStatusRequest q;
     q.all = true;

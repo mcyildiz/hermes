@@ -1,5 +1,6 @@
 #include "hermes/io/ispd_gr.hpp"
 
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -67,7 +68,8 @@ Design read_ispd_gr(const std::string& path, const Options& opts, GrReport* repo
   t.expect("grid");
   g.nx = static_cast<std::int32_t>(t.integer(1, 65535));
   g.ny = static_cast<std::int32_t>(t.integer(1, 65535));
-  g.num_layers = static_cast<std::int32_t>(t.integer(1, 64));
+  g.num_layers = static_cast<std::int32_t>(t.integer(1, std::numeric_limits<std::int32_t>::max()));
+  check_layer_count(g.num_layers);
   auto per_layer = [&](std::string_view a, std::string_view b, std::vector<double>& v) {
     t.expect(a);
     t.expect(b);

@@ -16,6 +16,7 @@
 
 #include "hermes/core/types.hpp"
 #include "hermes/db/bin_grid.hpp"
+#include "hermes/route/packed_wire.hpp"
 #include "hermes/route/route_usage.hpp"
 
 namespace hermes {
@@ -30,6 +31,7 @@ static_assert(sizeof(WireSegment) == 40);  // width sits in what was padding
 struct ViaShape {
   Point at;
   int from = 0, to = 0;  ///< Layers (from < to): one via per cut in between.
+  std::int32_t type = -1;  ///< Index into Design::via_types(); -1: not chosen.
 };
 
 /// How full the tracks of each layer are.
@@ -44,36 +46,24 @@ struct TrackFill {
 
 class RouteShapes {
  public:
-  /// A straight wire, in DBU from the lower left corner of grid().region().
-  struct Wire {
-    std::int32_t x, y;        ///< Its left or lower end.
-    std::int32_t length;      ///< Upwards if vertical, else to the right.
-    std::uint16_t layer;      ///< Index into stack().layers.
-    std::uint16_t vertical;
-    std::int32_t x1() const { return vertical ? x : x + length; }
-    std::int32_t y1() const { return vertical ? y + length : y; }
-  };
-  /// Vias at (x, y) from layer lo up to layer hi.
-  struct Via {
-    std::int32_t x, y;
-    std::uint16_t lo, hi;
-  };
-  static_assert(sizeof(Wire) == 16 && sizeof(Via) == 12);
+  /// In DBU from the lower left corner of grid().region().
+  using Wire = WireShape;
+  using Via = ViaStack;
 
   const LayerStack& stack() const { return stack_; }
   const BinGrid& grid() const { return grid_; }
   std::size_t num_nets() const { return wire_begin_.empty() ? 0 : wire_begin_.size() - 1; }
-  std::size_t num_wires() const { return wires_.size(); }
+  std::size_t num_wires() const { return num_wires_; }
   std::size_t num_vias() const { return vias_.size(); }
   /// Wires of the whole design on one layer.
   std::size_t wires_on(int layer) const { return per_layer_[static_cast<std::size_t>(layer)]; }
 
   /// Empty for a net without a route.
-  std::span<const Wire> wires(Id net) const { return slice(wires_, wire_begin_, net); }
+  WireRange wires(Id net) const { return {slice(wires_, wire_begin_, net), vertical_}; }
   std::span<const Via> vias(Id net) const { return slice(vias_, via_begin_, net); }
 
   std::size_t memory_bytes() const {
-    return wires_.capacity() * sizeof(Wire) + vias_.capacity() * sizeof(Via) +
+    return wires_.capacity() * sizeof(PackedWire) + vias_.capacity() * sizeof(Via) +
            (wire_begin_.capacity() + via_begin_.capacity()) * sizeof(std::uint32_t);
   }
 
@@ -89,7 +79,9 @@ class RouteShapes {
   LayerStack stack_;
   BinGrid grid_;
   std::vector<std::uint32_t> wire_begin_, via_begin_;  // num nets + 1
-  std::vector<Wire> wires_;
+  LayerDirections vertical_;
+  std::vector<PackedWire> wires_;
+  std::size_t num_wires_ = 0;
   std::vector<Via> vias_;
   std::vector<std::size_t> per_layer_;
 };

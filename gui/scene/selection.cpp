@@ -150,17 +150,17 @@ std::optional<SelectionSet> change_selection(const DesignSnapshot& s, const Rout
     if (L.pickable(LayerSet::kIoPins))
       for (Id p : s.io_pins())
         if (box.contains(s.pin_location(p))) found.pins.push_back(p);
-    std::uint32_t metals = 0;
+    LayerMask metals;
     for (int l = LayerSet::kFirstMetal; l < L.size(); ++l)
-      if (L.wires_on() && L.pickable(l)) metals |= 1u << (l - LayerSet::kFirstMetal);
-    if (routes && metals) {
+      if (L.wires_on() && L.pickable(l)) metals.set(static_cast<std::size_t>(l - LayerSet::kFirstMetal));
+    if (routes && metals.any()) {
       const Point o{routes->grid().region().xlo, routes->grid().region().ylo};
       for (std::size_t i = 0; i < s.num_nets(); ++i) {
         if (stop()) return std::nullopt;
         const Id n = static_cast<Id>(i);
         if (s.net(n).removed || (r.box->only_ndr && s.net(n).rule == kInvalidId)) continue;
         for (const RouteShapes::Wire& w : routes->wires(n))
-          if ((metals >> w.layer & 1u) && inside({o.x + w.x, o.y + w.y, o.x + w.x1(), o.y + w.y1()}, box)) {
+          if (metals[w.layer] && inside({o.x + w.x, o.y + w.y, o.x + w.x1(), o.y + w.y1()}, box)) {
             found.nets.push_back(n);
             break;
           }
@@ -272,7 +272,7 @@ SelectionTotals selection_totals(const DesignSnapshot& s, const RouteShapes* rou
       t.hpwl += static_cast<double>(b.width() + b.height());
       cover(b);
     }
-    const auto ws = routes ? routes->wires(n) : std::span<const RouteShapes::Wire>{};
+    const auto ws = routes ? routes->wires(n) : WireRange{};
     for (const RouteShapes::Wire& w : ws) t.wirelength += w.length;
     t.routed_nets += !ws.empty() || (routes && !routes->vias(n).empty());
   }

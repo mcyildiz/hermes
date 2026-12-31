@@ -38,6 +38,7 @@
 #include "hermes/log/sinks.hpp"
 #include "hermes/par/job.hpp"
 #include "hermes/qor/qor.hpp"
+#include "hermes/route/via_generator.hpp"
 #include "hermes/timing/sta.hpp"
 
 namespace hermes::gui {
@@ -74,9 +75,10 @@ struct TaskOutput {
   std::shared_ptr<const RouteShapes> routes;
   std::shared_ptr<const RouteUsage3D> usage;
   std::uint64_t routes_version = 0;
-  std::shared_ptr<const WireStatuses> statuses;  ///< As routes, after every task. Null: all global.
+  std::shared_ptr<const StoredWires> statuses;  ///< As routes, after every task. Null: all global.
   /// How to take back what the task did (start_undoable()).
   std::shared_ptr<UndoStep> undo;
+  bool via_types_changed = false;  ///< tech() gets the design's new table.
   /// Logged (channel "cmd") and shown in the console when the task ends.
   std::string summary;
 };
@@ -150,6 +152,8 @@ class Session {
   bool start_delete(DeleteKind kind, DeleteTarget target, std::string* why = nullptr);
   /// Sets or reports the status of wires (wire_status_design()).
   bool start_wire_status(WireStatusRequest req, std::string* why = nullptr);
+  /// Makes via types from the design rules (generate_vias()).
+  bool start_generate_vias(ViaGenerateRequest req, std::string* why = nullptr);
   /// The full flow (place, route, timing, QoR) on the session's engines.
   bool start_flow(const FlowOptions& opts, std::string* why = nullptr);
   /// The QoR report, with the options in config().
@@ -178,8 +182,16 @@ class Session {
   /// The global router's routes as of the last finished task. Null without
   /// routes, and while a task that moves cells runs.
   std::shared_ptr<const RouteShapes> routes() const { return busy() && job_edits_ ? nullptr : routes_; }
-  /// Status of the wires of a net in routes(); none without wires.
-  std::optional<WireStatus> wire_status(Id net) const;
+  /// How many wires and vias of a net in routes() have each WireStatus; empty
+  /// without wires.
+  struct WireStatusCount {
+    std::vector<std::size_t> wires, vias;
+    bool empty() const { return wires.empty(); }
+    std::string text(WireStatus s) const;  ///< "12, 3 vias"; empty: none of this status
+  };
+  WireStatusCount wire_status(Id net) const;
+  /// Status of wire k of the net, as routes() counts them.
+  WireStatus wire_status(Id net, std::size_t k) const { return statuses_ ? statuses_->of_wire(net, k) : WireStatus::Global; }
   /// Track demand and capacity of those routes, per layer and GCell.
   std::shared_ptr<const RouteUsage3D> usage() const { return busy() && job_edits_ ? nullptr : usage_; }
   /// The design changed after the last global route.
@@ -235,7 +247,7 @@ class Session {
   std::shared_ptr<const TimingStepResult> timing_;
   std::shared_ptr<const RouteShapes> routes_;
   std::shared_ptr<const RouteUsage3D> usage_;
-  std::shared_ptr<const WireStatuses> statuses_;
+  std::shared_ptr<const StoredWires> statuses_;
   std::uint64_t routes_version_ = 0;
   int job_threads_ = 0;
   // Job outputs, filled on the job thread, picked up by poll().

@@ -21,6 +21,7 @@
 
 #include "gui/scene/commands.hpp"
 #include "gui/scene/layer_info.hpp"
+#include "gui/scene/via_info.hpp"
 #include "gui/scene/layer_usage.hpp"
 #include "gui/scene/line_reader.hpp"
 #include "gui/scene/scene.hpp"
@@ -217,10 +218,10 @@ void test_detail_window() {
   int top = R.stack().num_layers() - 1;
   while (top > 0 && R.wires_on(top) == 0) --top;
   for (int l : {1, top}) {
-    o.layer_mask = 1u << (LayerSet::kFirstMetal + l);
+    o.layer_mask.reset().set(static_cast<std::size_t>(LayerSet::kFirstMetal + l));
     CHECK(build_detail(*sc, o)->wires.size() == R.wires_on(l) && R.wires_on(l) > 0);
   }
-  o.layer_mask = ~0u;
+  o.layer_mask.set();
   // Budget.
   o.max_segments = 10;
   auto small_det = build_detail(*sc, o);
@@ -247,7 +248,10 @@ void test_pg_layer() {
   const Rect die = d.die();
   auto pg = std::make_shared<PgNetwork>();
   pg->nets.push_back({"VDD", PgNetwork::Use::Power});
-  pg->via_defs.push_back({"v", {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}}});
+  ViaType vt;
+  vt.name = "v";
+  vt.pads = {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}};
+  CHECK(d.add_via_types({vt}) == 0);
   pg->wires.push_back({{die.xlo, die.ylo, die.xhi, die.ylo + 400}, 0, 0});
   pg->vias.push_back({{die.xlo + 1000, die.ylo + 200}, 0, 0});
   d.set_pg(pg);
@@ -256,10 +260,11 @@ void test_pg_layer() {
   DetailOptions o;
   o.window = die;
   o.pg = make_tech_info(d)->pg;
+  o.via_types = make_tech_info(d)->via_types;
   CHECK(o.pg == d.pg());
-  o.layer_mask = ~0u;
+  o.layer_mask.set();
   CHECK(build_detail(*sc, o)->pg.size() == 3);
-  o.layer_mask = 1u << (LayerSet::kFirstMetal + 1);
+  o.layer_mask.reset().set(LayerSet::kFirstMetal + 1);
   CHECK(build_detail(*sc, o)->pg.size() == 1);
   o.pg = nullptr;
   CHECK(build_detail(*sc, o)->pg.empty());
@@ -296,7 +301,10 @@ void test_obstruction_layer() {
   d.set_master_shapes(ms);
   auto pg = std::make_shared<PgNetwork>();
   pg->nets.push_back({"VDD", PgNetwork::Use::Power});
-  pg->via_defs.push_back({"v", {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}}});
+  ViaType vt;
+  vt.name = "v";
+  vt.pads = {{0, {-50, -50, 50, 50}}, {1, {-60, -40, 60, 40}}};
+  CHECK(d.add_via_types({vt}) == 0);
   pg->wires.push_back({{0, 0, 20000, 400}, 0, 0});
   pg->vias.push_back({{1000, 200}, 0, 0});
   d.set_pg(pg);
@@ -309,6 +317,7 @@ void test_obstruction_layer() {
   o.window = d.die();
   o.obs = tech->obs;
   o.pg = tech->pg;
+  o.via_types = tech->via_types;
   auto det = build_detail(*sc, o);
   CHECK(det->obs.size() == 3 && det->obs_begin[LayerSet::kFirstMetal + 1] == 2);
   const Instance& turned = det->obs.back();  // M2, orientation S: the opposite corner
@@ -381,6 +390,28 @@ void test_layer_info() {
   visible_tracks(*t, 1, die, {0, 0}, 1.0, 5.0, v);
   CHECK(!v.empty());
   for (const Instance& i : v) CHECK(static_cast<Dbu>(i.x0) % 250 == 50 && i.x0 == i.x1);
+}
+
+void test_via_types_report() {
+  Design d = small(300);
+  CHECK(via_type_report(*make_tech_info(d), 1.0).starts_with("The design has no via types") && via_type_report(*make_tech_info(d), 1.0, "V1").empty());
+  RoutingLayer a, b;
+  a.name = "A", b.name = "B", b.dir = LayerDir::Vertical;
+  d.set_routing_layers({a, b});
+  auto types = std::make_shared<ViaTypes>();
+  types->set_cut_layers({{"V1", 0, 1, 6.0}});
+  ViaType v;
+  v.name = "pair", v.source = ViaSource::Def, v.cut_layer = 0;
+  v.cuts = {{-150, -50, -50, 50}, {50, -50, 150, 50}};
+  v.pads = {{0, {-170, -50, 170, 50}}, {1, {-150, -80, 150, 90}}};
+  types->add(v);
+  d.set_via_types(types);
+  const auto t = make_tech_info(d);
+  CHECK(via_cuts_text(*t->via_types, 0, 1000.0) == "2 cuts of 0.1 x 0.1 um on V1");
+  const auto has = [](const std::string& s, const char* w) { return s.find(w) != std::string::npos; };
+  const std::string all = via_type_report(*t, 1000.0, "V1");
+  CHECK(all == via_type_report(*t, 1000.0) && has(all, "0.02 0 ") && has(all, "0 0.03") && has(all, "DEF") && has(all, " 3\n"));
+  CHECK(has(via_type_report(*t, 1000.0, "pair"), "-0.15 -0.05  -0.05 0.05") && via_type_report(*t, 1000.0, "nosuch").empty());
 }
 
 void test_pick() {
@@ -1303,9 +1334,89 @@ void test_delete() {
 
 // The status of wires: shown and set by name and region; delete, place and
 // global_route leave fixed wires.
+// The last of as many routing layers as hermes takes: its switch, its style and
+// its wires.
+void test_most_layers() {
+  LayerStack st;
+  for (int i = 0; i < kMaxRoutingLayers; ++i) {
+    LayerInfo l;
+    l.name = "M" + std::to_string(i + 1);
+    l.dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+    st.layers.push_back(l);
+  }
+  LayerSet ls;
+  ls.set_metals(st);
+  const int top = ls.find("M" + std::to_string(kMaxRoutingLayers));
+  CHECK(ls.size() == LayerSet::kMaxLayers && top == LayerSet::kMaxLayers - 1 && ls.visible_metals().none());
+  ls[top].visible = true;
+  CHECK(ls.visible_mask()[static_cast<std::size_t>(top)] && ls.visible_metals().count() == 1 && ls.visible_metals()[kMaxRoutingLayers - 1]);
+  const std::uint32_t w = style::make_wire(top, 140.0, true);
+  CHECK(style::layer_of(w) == top && style::width_of(w) == 140.0 && style::is_ndr(w) && (w & (style::kMarker | style::kFixed | style::kUnplaced)) == 0);
+}
+
+/// A view where a wire was clicked.
+struct ClickView : StubView {
+  std::optional<std::pair<Id, std::uint32_t>> wire;
+  std::optional<std::pair<Id, std::uint32_t>> clicked() const override { return wire; }
+};
+
+// Made at load, by command, and not at all.
+void test_generate_vias() {
+  const auto dir = std::filesystem::temp_directory_path() / ("hermes_gui_vias_" + std::to_string(getpid()));
+  std::filesystem::create_directories(dir);
+  const std::string path = (dir / "t.hdb").string();
+  {
+    Design d = small(300);
+    RoutingLayer a, b;
+    a.name = "A", b.name = "B", b.dir = LayerDir::Vertical;
+    a.width = b.width = 100;
+    d.set_routing_layers({a, b});
+    auto types = std::make_shared<ViaTypes>();
+    CutLayer c{"V1", 0, 1, 6.0, {}};
+    c.rules.width = 100;
+    c.rules.spacings.push_back({.spacing = 120});
+    c.rules.enclosures.push_back({.a = 20});
+    types->set_cut_layers({c});
+    d.set_via_types(types);
+    io::save_design(d, path);
+  }
+  Session s;
+  ClickView v;
+  CommandContext ctx{s, v};
+  CommandRegistry reg;
+  const auto run = [&](std::vector<std::string> lines) {
+    ScriptRunner sr;
+    sr.add(lines);
+    run_script(sr, ctx, reg);
+    return !sr.failed();
+  };
+  log::set_level("", log::Level::Info);
+  const auto count = [&] { return s.tech()->via_types->size(); };
+  Config off = s.config();
+  off.set("via.user.generate_at_load", "false", "test");
+  s.set_config(off);
+  CHECK(s.open(path));
+  s.wait();
+  CHECK(count() == 0);
+  const auto before = s.tech();
+  CHECK(run({"generate_vias V1 max_cuts=1"}) && count() == 4 && before->via_types->size() == 0);
+  CHECK(run({"generate_vias"}) && count() == 12);  // 1x1, 2x1 and 1x2, two ways on both layers
+  bool told = false;
+  for (const LogLine& l : s.log_lines()) told |= l.text.starts_with("8 via types made now, 4 made before");
+  CHECK(told);
+  for (const char* bad : {"generate_vias V2", "generate_vias class=X", "generate_vias max_cuts=0", "generate_vias grid=3"}) CHECK(!run({bad}));
+  CHECK(count() == 12);
+  off.set("via.user.generate_at_load", "true", "test");
+  s.set_config(off);
+  CHECK(s.open(path));
+  s.wait();
+  CHECK(count() == 12);
+  std::filesystem::remove_all(dir);
+}
+
 void test_wire_status() {
   Session s;
-  StubView v;
+  ClickView v;
   CommandContext ctx{s, v};
   CommandRegistry reg;
   const auto run = [&](std::vector<std::string> lines) {
@@ -1328,23 +1439,34 @@ void test_wire_status() {
     const auto it = std::find_if(l.rbegin(), l.rend(), [](const LogLine& x) { return x.channel == "cmd"; });
     return it == l.rend() ? std::string() : it->text;
   };
+  const auto is = [&](Id n, WireStatus want) {  // all of them
+    const auto c = s.wire_status(n);
+    if (c.empty()) return false;
+    for (const WireStatusInfo& i : wire_statuses())
+      if (i.status != want && c.wires[static_cast<std::size_t>(i.status)] + c.vias[static_cast<std::size_t>(i.status)] > 0) return false;
+    return true;
+  };
   run({"wire_status"});
-  CHECK(!s.wire_status(0));
+  CHECK(s.wire_status(0).empty());
   run({"global_route"});
   Id a = 0;
   while (wires(a).size() < 12) ++a;
   Id b = a + 1;
   while (wires(b).size() < 12) ++b;
   const std::string A(s.snapshot()->net_name(a)), B(s.snapshot()->net_name(b));
-  CHECK(s.wire_status(a) == WireStatus::Global);
+  CHECK(is(a, WireStatus::Global));
   for (const char* bad : {"wire_status fixed", "wire_status nosuchnet", "wire_status fixed nosuchnet", "wire_status fixed all n1", "wire_status fixed region=1,2"})
     CHECK(!reg.run(ctx, bad).ok && !s.busy());
   const auto before = s.routes();
   run({"wire_status fixed " + A});
-  CHECK(s.wire_status(a) == WireStatus::Fixed && s.wire_status(b) == WireStatus::Global && s.routes() == before && !s.routes_stale());
+  CHECK(is(a, WireStatus::Fixed) && is(b, WireStatus::Global) && s.routes() == before && !s.routes_stale());
   run({"wire_status " + A});
   CHECK(last().find("fixed") != std::string::npos);
   const auto w = wires(a);
+  const auto starts = [&](Id n) {
+    const auto x = wires(n);
+    return x.size() >= w.size() && std::equal(w.begin(), w.end(), x.begin());
+  };
 
   // Deleting.
   run({"delete routes " + A});
@@ -1352,34 +1474,59 @@ void test_wire_status() {
   run({"delete nets " + A + "," + B});
   CHECK(!s.snapshot()->net(a).removed && s.snapshot()->net(b).removed && wires(a) == w);
   run({"undo", "delete routes all"});
-  CHECK(wires(a) == w && wires(b).empty() && s.wire_status(a) == WireStatus::Fixed && !s.usage());
+  CHECK(wires(a) == w && wires(b).empty() && is(a, WireStatus::Fixed) && !s.usage());
   run({"global_route"});
-  CHECK(!s.last_route()->incremental && wires(a) == w && !wires(b).empty() && s.last_route()->kept.nets == 1 && s.last_route()->kept.moved == 0);
+  CHECK(!s.last_route()->incremental && wires(a) == w && !wires(b).empty() && s.last_route()->kept.nets == 1 && s.last_route()->kept.open == 0);
   run({"delete routes fixed=yes " + A});
-  CHECK(wires(a).empty() && !s.wire_status(a));
+  CHECK(wires(a).empty() && s.wire_status(a).empty());
   run({"undo"});
-  CHECK(wires(a) == w && s.wire_status(a) == WireStatus::Fixed);
+  CHECK(wires(a) == w && is(a, WireStatus::Fixed));
   run({"delete routes all fixed=yes"});
   CHECK(!s.routes());
   run({"undo", "delete nets all fixed=yes", "undo"});
-  CHECK(wires(a) == w && s.wire_status(a) == WireStatus::Fixed);
+  CHECK(wires(a) == w && is(a, WireStatus::Fixed));
   run({"delete insts all fixed=yes"});  // the nets have no pins now
   CHECK(wires(a) == w && wires(b).empty());
   run({"undo"});
 
   // Placement moves the cells away; the wires stay, also on screen.
   run({"place"});
-  CHECK(wires(a) == w && wires(b).empty() && s.wire_status(a) == WireStatus::Fixed && !s.usage());
+  CHECK(wires(a) == w && wires(b).empty() && is(a, WireStatus::Fixed) && !s.usage());
   run({"timing engine=wire", "global_route", "timing"});
-  CHECK(wires(a) == w && !wires(b).empty() && s.last_route()->kept.moved == 1);
+  CHECK(starts(a) && wires(a).size() > w.size() && !wires(b).empty() && s.last_route()->kept.open == 0);  // joined to the pins
   run({"wire_status global " + A});
-  CHECK(s.routes_stale() && s.wire_status(a) == WireStatus::Global);
+  CHECK(s.routes_stale() && is(a, WireStatus::Global));
   run({"global_route"});
   CHECK(!s.routes_stale() && wires(a) != w && s.last_route()->kept.nets == 0);
   run({"wire_status fixed region=5,5,15,15", "wire_status"});
-  CHECK(last().find(" 0 fixed") == std::string::npos);
+  CHECK(last().find(" fixed ") != std::string::npos);
   run({"wire_status fixed all", "delete routes all"});
   CHECK(!wires(a).empty() && !wires(b).empty());
+  log::set_level("", log::Level::Warn);
+
+  // One wire, as after a click, and those in an area.
+  log::set_level("", log::Level::Info);
+  run({"wire_status global all", "global_route mode=full"});
+  CHECK(s.wire_status(a).text(WireStatus::Fixed).empty() && !reg.run(ctx, "wire_status fixed clicked").ok);
+  v.wire = {a, 2};
+  run({"wire_status fixed clicked"});
+  CHECK(s.wire_status(a).wires[2] == 1 && s.wire_status(a).vias[2] == 0 && s.wire_status(a, 2) == WireStatus::Fixed && s.wire_status(a, 1) == WireStatus::Global);
+  CHECK(last().starts_with("1 wire and 0 vias of 1 net now fixed") && is(b, WireStatus::Global));
+  const auto all = wires(a);
+  const std::vector<int> third(all.begin() + 8, all.begin() + 12);
+  run({"delete routes all"});
+  CHECK(wires(a) == third && wires(b).empty() && is(a, WireStatus::Fixed));
+  run({"undo"});
+  CHECK(wires(a) == all);
+  run({"place", "global_route"});
+  CHECK(std::equal(third.begin(), third.end(), wires(a).begin()) && wires(a).size() > 4 && s.wire_status(a, 0) == WireStatus::Fixed && s.last_route()->kept.open == 0);
+  run({"wire_status global clicked", "wire_status global all", "global_route"});
+  CHECK(is(a, WireStatus::Global));
+  run({"wire_status fixed region=5,5,15,15"});
+  std::size_t part = 0;
+  for (Id n = 0; n < static_cast<Id>(s.snapshot()->num_nets()); ++n)
+    if (const auto c = s.wire_status(n); !c.empty()) part += c.wires[2] > 0 && c.wires[0] > 0;
+  CHECK(part > 0);  // only the wires there, not their nets
   log::set_level("", log::Level::Warn);
 }
 
@@ -1424,18 +1571,18 @@ void test_overflow_view() {
   CHECK(q.congestion.total_overflow > 0);
   const int L = t.num_layers();
   for (int l = 0; l < L; ++l) {
-    const ScalarImage img = overflow_image(t, 1u << l);
+    const ScalarImage img = overflow_image(t, LayerMask().set(static_cast<std::size_t>(l)));
     double over = 0;
     for (const float x : img.values) over += x > 0 ? x : 0;
     CHECK(std::abs(over - q.congestion.layers[static_cast<std::size_t>(l)].overflow) <= 1e-4 * (1 + over));
   }
-  std::uint32_t dir[2] = {0, 0};
-  for (int l = 0; l < L; ++l) dir[t.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical] |= 1u << l;
+  LayerMask dir[2];
+  for (int l = 0; l < L; ++l) dir[t.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical].set(static_cast<std::size_t>(l));
   const ScalarImage h = overflow_image(t, dir[0]), w = overflow_image(t, dir[1]), both = overflow_image(t, dir[0] | dir[1]);
   for (std::size_t k = 0; k < both.values.size(); ++k) {
     float sum = 0;
     for (int l = 0; l < L; ++l)
-      if ((dir[0] >> l) & 1u) sum += t.demand[static_cast<std::size_t>(l)][k] - t.capacity[static_cast<std::size_t>(l)][k];
+      if (dir[0][static_cast<std::size_t>(l)]) sum += t.demand[static_cast<std::size_t>(l)][k] - t.capacity[static_cast<std::size_t>(l)][k];
     CHECK(h.values[k] == kNoTracks || std::abs(h.values[k] - sum) < 1e-2f);
     CHECK(both.values[k] == std::max(h.values[k], w.values[k]));
   }
@@ -1502,6 +1649,8 @@ int main() {
       {"pg_layer", test_pg_layer},
       {"obstruction_layer", test_obstruction_layer},
       {"layer_info", test_layer_info},
+      {"via_types_report", test_via_types_report},
+      {"generate_vias", test_generate_vias},
       {"fractional_width", test_fractional_width},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},
@@ -1517,6 +1666,7 @@ int main() {
       {"step_commands", test_step_commands},
       {"region_commands", test_region_commands},
       {"delete", test_delete},
+      {"most_layers", test_most_layers},
       {"wire_status", test_wire_status},
       {"route_standalone", test_route_standalone},
       {"overflow_view", test_overflow_view},

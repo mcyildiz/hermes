@@ -22,7 +22,7 @@ GUI_ONLY = {
 }
 GROUPS = {
     "Steps": "place global_place legalize incremental_place fix_dense_spots global_route timing optimize layer_adherence qor flow run region",
-    "Design and files": "open synth save write save_routes report results info layer_info",
+    "Design and files": "open synth save write save_routes report results info layer_info via_types generate_vias",
     "Select and edit": "select selection find clear move delete wire_status undo",
     "View": "zoom layer layers heatmap heatmaps ndr panel select_box click screenshot settle",
     "Options": "options set reset read_options write_options",

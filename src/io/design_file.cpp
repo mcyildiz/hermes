@@ -355,7 +355,8 @@ CellEdgeRules parse_edge_rules_blob(const std::uint8_t* p, std::size_t n) {
 
 // Power/ground: nets, via types and spacing tables in one blob; the shapes
 // themselves are the column sections pg.wire.* and pg.via.*.
-std::vector<std::uint8_t> pg_blob(const PgNetwork& pg) {
+// The via types here are only for hermes versions before via.types.
+std::vector<std::uint8_t> pg_blob(const PgNetwork& pg, const ViaTypes* types) {
   BlobWriter w;
   const auto text = [&](const std::string& s) { w.vec(std::vector<char>(s.begin(), s.end())); };
   w.put<std::uint64_t>(pg.nets.size());
@@ -363,8 +364,9 @@ std::vector<std::uint8_t> pg_blob(const PgNetwork& pg) {
     w.put(static_cast<std::uint8_t>(n.use));
     text(n.name);
   }
-  w.put<std::uint64_t>(pg.via_defs.size());
-  for (const auto& v : pg.via_defs) {
+  const auto all = types ? types->all() : std::span<const ViaType>();
+  w.put<std::uint64_t>(all.size());
+  for (const ViaType& v : all) {
     text(v.name);
     w.put<std::uint64_t>(v.pads.size());
     for (const auto& p : v.pads) {
@@ -384,7 +386,8 @@ std::vector<std::uint8_t> pg_blob(const PgNetwork& pg) {
   return std::move(w.b);
 }
 
-PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n) {
+/// `types`: the via types of a file without a section of their own.
+PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n, ViaTypes& types) {
   BlobReader r{p, n};
   PgNetwork pg;
   const auto count = [&] {
@@ -402,8 +405,8 @@ PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n) {
     u.use = static_cast<PgNetwork::Use>(std::min<int>(r.get<std::uint8_t>(), 2));
     text(u.name);
   }
-  pg.via_defs.resize(count());
-  for (auto& v : pg.via_defs) {
+  for (std::size_t k = count(); k > 0; --k) {
+    ViaType v;
     text(v.name);
     v.pads.resize(count());
     for (auto& q : v.pads) {
@@ -413,6 +416,7 @@ PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n) {
       q.box.xhi = r.get<Dbu>();
       q.box.yhi = r.get<Dbu>();
     }
+    types.add(std::move(v));
   }
   pg.spacing.resize(count());
   for (auto& t : pg.spacing) {
@@ -421,6 +425,183 @@ PgNetwork parse_pg_blob(const std::uint8_t* p, std::size_t n) {
     r.vec(t.spacing);
   }
   return pg;
+}
+
+// Via types: version, cut layers, then the types.
+constexpr std::uint32_t kViaTypesVersion = 1;
+
+std::vector<std::uint8_t> via_types_blob(const ViaTypes& types) {
+  BlobWriter w;
+  const auto text = [&](const std::string& s) { w.vec(std::vector<char>(s.begin(), s.end())); };
+  w.put(kViaTypesVersion);
+  w.put<std::uint64_t>(types.cut_layers().size());
+  for (const CutLayer& c : types.cut_layers()) {
+    text(c.name);
+    w.put(c.below);
+    w.put(c.above);
+    w.put(c.resistance);
+  }
+  w.put<std::uint64_t>(types.size());
+  for (const ViaType& t : types.all()) {
+    text(t.name);
+    w.put(static_cast<std::uint8_t>(t.source));
+    w.put(static_cast<std::uint8_t>(t.orient));
+    w.put(static_cast<std::uint8_t>(t.is_default));
+    w.put(t.cut_layer);
+    w.put(t.resistance);
+    text(t.rule);
+    w.vec(t.cuts);
+    w.put<std::uint64_t>(t.pads.size());
+    for (const ViaType::Pad& p : t.pads) {
+      w.put(p.layer);
+      w.put(p.box);
+    }
+  }
+  return std::move(w.b);
+}
+
+ViaTypes parse_via_types_blob(const std::uint8_t* p, std::size_t n) {
+  BlobReader r{p, n};
+  const auto count = [&] {
+    const std::uint64_t k = r.get<std::uint64_t>();
+    if (k > n) throw ParseError("design file: bad via.types section");
+    return static_cast<std::size_t>(k);
+  };
+  const auto text = [&] {
+    std::vector<char> v;
+    r.vec(v);
+    return std::string(v.begin(), v.end());
+  };
+  if (r.get<std::uint32_t>() != kViaTypesVersion) throw ParseError("design file: via types of a newer hermes");
+  ViaTypes out;
+  std::vector<CutLayer> cuts(count());
+  for (CutLayer& c : cuts) {
+    c.name = text();
+    c.below = r.get<std::int32_t>();
+    c.above = r.get<std::int32_t>();
+    c.resistance = r.get<double>();
+  }
+  out.set_cut_layers(std::move(cuts));
+  for (std::size_t k = count(); k > 0; --k) {
+    ViaType t;
+    t.name = text();
+    t.source = static_cast<ViaSource>(std::min<int>(r.get<std::uint8_t>(), static_cast<int>(ViaSource::Generated)));
+    t.orient = static_cast<Orient>(r.get<std::uint8_t>() & 7);
+    t.is_default = r.get<std::uint8_t>() != 0;
+    t.cut_layer = r.get<std::int32_t>();
+    t.resistance = r.get<double>();
+    t.rule = text();
+    r.vec(t.cuts);
+    t.pads.resize(count());
+    for (ViaType::Pad& q : t.pads) {
+      q.layer = r.get<std::int32_t>();
+      q.box = r.get<Rect>();
+    }
+    out.add(std::move(t));
+  }
+  return out;
+}
+
+// Rules for vias: version, grid, rules per cut layer (in the order of
+// via.types), VIARULEs, then the width rules of the routing layers. Written
+// and read by the same function, so the two cannot differ.
+constexpr std::uint32_t kViaRulesVersion = 1;
+
+struct ViaRuleWriter {
+  BlobWriter w;
+  template <class T>
+  void operator()(const T& v) { w.put(v); }
+  void text(const std::string& s) { w.vec(std::vector<char>(s.begin(), s.end())); }
+  template <class T, class F>
+  void list(const std::vector<T>& v, F&& f) {
+    w.put<std::uint64_t>(v.size());
+    for (const T& x : v) f(x);
+  }
+};
+
+struct ViaRuleReader {
+  BlobReader r;
+  template <class T>
+  void operator()(T& v) {
+    if constexpr (std::is_same_v<T, bool>) v = r.get<std::uint8_t>() != 0;
+    else v = r.get<T>();
+  }
+  void text(std::string& s) {
+    std::vector<char> v;
+    r.vec(v);
+    s.assign(v.begin(), v.end());
+  }
+  template <class T, class F>
+  void list(std::vector<T>& v, F&& f) {
+    const std::uint64_t k = r.get<std::uint64_t>();
+    if (k > r.n) throw ParseError("design file: bad via.rules section");
+    v.resize(k);
+    for (T& x : v) f(x);
+  }
+};
+
+template <class IO, class Rules>
+void cut_rules_io(IO& io, Rules& r) {
+  io(r.width);
+  io.list(r.classes, [&](auto& c) { io.text(c.name), io(c.width), io(c.length), io(c.cuts), io(c.turn); });
+  io.list(r.spacings, [&](auto& s) { io(s.spacing), io(s.centers), io(s.between), io(s.adjacent), io(s.within), io(s.min_area); });
+  io.list(r.tables, [&](auto& t) {
+    const auto key = [&](auto& k) { io(k.cut_class), io(k.edge); };
+    const auto value = [&](auto& v) { io(v); };
+    io(t.between), io(t.centers), io(t.prl);
+    io.list(t.cols, key), io.list(t.rows, key);
+    io.list(t.apart, value), io.list(t.facing, value);
+  });
+  io.list(r.enclosures, [&](auto& e) {
+    io(e.kind), io(e.cut_class), io(e.below), io(e.above), io(e.a), io(e.b), io(e.eol_width), io(e.min_width), io(e.min_length);
+  });
+  io.list(r.line_ends, [&](auto& e) { io(e.cut_class), io(e.below), io(e.above), io(e.width), io(e.reach); });
+  io.list(r.not_applied, [&](auto& n) { io.text(n); });
+}
+
+template <class IO, class Rule>
+void via_rule_io(IO& io, Rule& r) {
+  io.text(r.name), io(r.is_default), io(r.cut_layer), io(r.cut), io(r.pitch_x), io(r.pitch_y);
+  for (auto& m : r.metal) io(m.layer), io(m.a), io(m.b), io(m.min_width), io(m.max_width);
+}
+
+template <class IO, class Layer>
+void metal_rules_io(IO& io, Layer& l) {
+  const auto value = [&](auto& v) { io(v); };
+  io(l.min_width), io(l.max_width);
+  io.list(l.width_table, value), io.list(l.wrong_way_width_table, value);
+  io.list(l.min_cuts, [&](auto& m) { io(m.cuts), io(m.width), io(m.from_below), io(m.from_above); });
+}
+
+std::vector<std::uint8_t> via_rules_blob(const ViaTypes& types, std::span<const RoutingLayer> layers) {
+  ViaRuleWriter io;
+  io(kViaRulesVersion);
+  io(types.grid());
+  io(static_cast<std::uint64_t>(types.cut_layers().size()));
+  for (const CutLayer& c : types.cut_layers()) cut_rules_io(io, c.rules);
+  io.list(std::vector<ViaRule>(types.rules().begin(), types.rules().end()), [&](const ViaRule& r) { via_rule_io(io, r); });
+  io(static_cast<std::uint64_t>(layers.size()));
+  for (const RoutingLayer& l : layers) metal_rules_io(io, l);
+  return std::move(io.w.b);
+}
+
+/// A section of a newer hermes is skipped: the file then has no rules.
+void parse_via_rules_blob(const std::uint8_t* p, std::size_t n, ViaTypes& types, std::vector<RoutingLayer>& layers) {
+  ViaRuleReader io{{p, n}};
+  if (io.r.get<std::uint32_t>() != kViaRulesVersion) return;
+  types.set_grid(io.r.get<Dbu>());
+  std::vector<CutLayer> cuts(types.cut_layers().begin(), types.cut_layers().end());
+  const auto same = [&](std::size_t k) {
+    if (io.r.get<std::uint64_t>() != k) throw ParseError("design file: bad via.rules section");
+  };
+  same(cuts.size());
+  for (CutLayer& c : cuts) cut_rules_io(io, c.rules);
+  types.set_cut_layers(std::move(cuts));
+  std::vector<ViaRule> rules;
+  io.list(rules, [&](ViaRule& r) { via_rule_io(io, r); });
+  types.set_rules(std::move(rules));
+  same(layers.size());
+  for (RoutingLayer& l : layers) metal_rules_io(io, l);
 }
 
 std::vector<std::uint8_t> master_shapes_blob(const MasterShapes& m) {
@@ -743,13 +924,15 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
   if (d.library()) s.push_back(out_blob("cell.library", library_blob(*d.library())));
   if (std::any_of(nets.begin(), nets.end(), [](const Net& n) { return n.has_layers() || n.layers_by != LayersBy::User; })) {
-    s.push_back(out_col<std::int8_t>("net.min_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].min_layer; }));
-    s.push_back(out_col<std::int8_t>("net.max_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].max_layer; }));
+    s.push_back(out_col<std::int8_t>("net.min_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].min_layer.raw(); }));
+    s.push_back(out_col<std::int8_t>("net.max_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].max_layer.raw(); }));
     s.push_back(out_col<std::uint8_t>("net.layers_by", nets.size(), kNoFilter, [nets](std::size_t i) { return static_cast<std::uint8_t>(nets[i].layers_by); }));
   }
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
+  if (d.via_types()) s.push_back(out_blob("via.types", via_types_blob(*d.via_types())));
+  if (d.via_types()) s.push_back(out_blob("via.rules", via_rules_blob(*d.via_types(), d.routing_layers())));
   if (const PgNetwork* pg = d.pg().get()) {
-    s.push_back(out_blob("pg.info", pg_blob(*pg)));
+    s.push_back(out_blob("pg.info", pg_blob(*pg, d.via_types().get())));
     const std::span<const PgNetwork::Wire> w = pg->wires;
     s.push_back(out_col<Dbu>("pg.wire.xlo", w.size(), kDelta | kShuffle, [w](std::size_t i) { return w[i].box.xlo; }));
     s.push_back(out_col<Dbu>("pg.wire.ylo", w.size(), kDelta | kShuffle, [w](std::size_t i) { return w[i].box.ylo; }));
@@ -760,7 +943,7 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
     const std::span<const PgNetwork::Via> v = pg->vias;
     s.push_back(out_col<Dbu>("pg.via.x", v.size(), kDelta | kShuffle, [v](std::size_t i) { return v[i].at.x; }));
     s.push_back(out_col<Dbu>("pg.via.y", v.size(), kDelta | kShuffle, [v](std::size_t i) { return v[i].at.y; }));
-    s.push_back(out_col<std::int32_t>("pg.via.def", v.size(), kShuffle, [v](std::size_t i) { return v[i].def; }));
+    s.push_back(out_col<std::int32_t>("pg.via.def", v.size(), kShuffle, [v](std::size_t i) { return v[i].type; }));
     s.push_back(out_col<std::int32_t>("pg.via.net", v.size(), kShuffle, [v](std::size_t i) { return v[i].net; }));
   }
   // Only designs with non-default rules carry these two.
@@ -1225,8 +1408,8 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   });
   sinks["net.weight"] = field_sink<double>(nets, nn, "net.weight", [](Net& n, double w) { n.weight = w; });
   sinks["net.flags"] = field_sink<std::uint8_t>(nets, nn, "net.flags", [](Net& n, std::uint8_t f) { n.removed = f & 1; });
-  sinks["net.min_layer"] = field_sink<std::int8_t>(nets, nn, "net.min_layer", [](Net& n, std::int8_t l) { n.min_layer = l; }, false);
-  sinks["net.max_layer"] = field_sink<std::int8_t>(nets, nn, "net.max_layer", [](Net& n, std::int8_t l) { n.max_layer = l; }, false);
+  sinks["net.min_layer"] = field_sink<std::int8_t>(nets, nn, "net.min_layer", [](Net& n, std::int8_t l) { n.min_layer = LayerOrNone::of_raw(l); }, false);
+  sinks["net.max_layer"] = field_sink<std::int8_t>(nets, nn, "net.max_layer", [](Net& n, std::int8_t l) { n.max_layer = LayerOrNone::of_raw(l); }, false);
   sinks["net.layers_by"] = field_sink<std::uint8_t>(nets, nn, "net.layers_by", [](Net& n, std::uint8_t f) { n.layers_by = static_cast<LayersBy>(std::min<int>(f, 2)); }, false);
   sinks["net.own_layers"] = field_sink<std::uint8_t>(nets, nn, "net.own_layers", [](Net& n, std::uint8_t f) { n.layers_by = f ? LayersBy::Hermes : LayersBy::User; }, false);  // files of 2026-12-30
   sinks["net.rule"] = field_sink<Id>(nets, nn, "net.rule", [](Net& n, Id r) { n.rule = r; }, false);
@@ -1281,7 +1464,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
     sinks["pg.wire.layer"] = field_sink<std::int32_t>(pg.wires, nw, "pg.wire.layer", [](W& w, std::int32_t v) { w.layer = v; });
     sinks["pg.via.x"] = field_sink<Dbu>(pg.vias, nv, "pg.via.x", [](V& u, Dbu v) { u.at.x = v; });
     sinks["pg.via.y"] = field_sink<Dbu>(pg.vias, nv, "pg.via.y", [](V& u, Dbu v) { u.at.y = v; });
-    sinks["pg.via.def"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.def", [](V& u, std::int32_t v) { u.def = v; });
+    sinks["pg.via.def"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.def", [](V& u, std::int32_t v) { u.type = v; });
     sinks["pg.via.net"] = field_sink<std::int32_t>(pg.vias, nv, "pg.via.net", [](V& u, std::int32_t v) { u.net = v; });
   }
 
@@ -1308,7 +1491,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   par::parallel_for_each(0, prepares.size(), [&](std::size_t i) { prepares[i](); });
   for (const auto& [tag, L] : layout) {
     if (!sinks.count(tag) && tag != "meta" && tag != "route.grid" && tag != "route.layers" && tag != "route.rules" &&
-        tag != "pg.info" && tag.rfind("x.", 0) != 0) {
+        tag != "pg.info" && tag != "via.types" && tag != "via.rules" && tag.rfind("x.", 0) != 0) {
       HLOG_VERBOSE(lg_hdb, "{}: skipping unknown section '{}' (written by a newer hermes?)", path, tag);
     }
   }
@@ -1418,9 +1601,25 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
         throw ParseError(path + ": " + e.what());
       }
     }
+    if (layout.count("via.types")) {
+      const auto b = read_whole("via.types");
+      try {
+        auto types = std::make_shared<ViaTypes>(parse_via_types_blob(b.data(), b.size()));
+        if (layout.count("via.rules")) {
+          const auto b2 = read_whole("via.rules");
+          std::vector<RoutingLayer> layers(d.routing_layers().begin(), d.routing_layers().end());
+          parse_via_rules_blob(b2.data(), b2.size(), *types, layers);
+          d.set_routing_layers(std::move(layers));
+        }
+        d.set_via_types(std::move(types));
+      } catch (const std::invalid_argument& e) {
+        throw ParseError(path + ": " + e.what());
+      }
+    }
     if (layout.count("pg.info")) {
       const auto b = read_whole("pg.info");
-      PgNetwork info = parse_pg_blob(b.data(), b.size());
+      auto types = std::make_shared<ViaTypes>();
+      PgNetwork info = parse_pg_blob(b.data(), b.size(), *types);
       for (PgNetwork::Wire& w : pg.wires) {
         w.box.xhi += w.box.xlo;
         w.box.yhi += w.box.ylo;
@@ -1428,6 +1627,7 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
       info.wires = std::move(pg.wires);
       info.vias = std::move(pg.vias);
       try {
+        if (!layout.count("via.types")) d.set_via_types(std::move(types));
         d.set_pg(std::make_shared<const PgNetwork>(std::move(info)));
       } catch (const std::invalid_argument& e) {
         throw ParseError(path + ": " + e.what());

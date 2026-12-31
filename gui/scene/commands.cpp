@@ -14,6 +14,7 @@
 #include "gui/scene/layer_info.hpp"
 #include "gui/scene/selection.hpp"
 #include "gui/scene/session.hpp"
+#include "gui/scene/via_info.hpp"
 #include "hermes/config/declare.hpp"
 #include "hermes/io/ispd_gr.hpp"
 #include "hermes/log/log_options.hpp"
@@ -280,7 +281,7 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
                               g.cancelled ? " (cancelled)" : "", um_text(g.wirelength, dbu_per_um), overflow_text(g),
                               g.max_utilization, g.vias, r.seconds);
   if (r.kept.nets > 0) t += std::format("; fixed wires of {} net{} stayed", r.kept.nets, r.kept.nets == 1 ? "" : "s");
-  if (r.kept.moved > 0) t += std::format(", {} with pins that moved or changed since and may be unconnected", r.kept.moved);
+  if (r.kept.open > 0) t += std::format(", {} of these nets are not connected ({} pins without a wire)", r.kept.open, r.kept.open_pins);
   return t;
 }
 
@@ -336,7 +337,7 @@ std::string delete_args() {
 std::string wire_status_args() {
   std::string t;
   for (const WireStatusInfo& s : wire_statuses()) t += (t.empty() ? "[" : "|") + std::string(s.name);
-  return t + "] [<net>... | selected | region=x0,y0,x1,y1 | all]";
+  return t + "] [<net>... | selected | clicked | region=x0,y0,x1,y1 | all]";
 }
 
 /// Names of cells or nets in a step's argument: a,b,c; "selected" stands for
@@ -1086,6 +1087,32 @@ CommandRegistry::CommandRegistry() {
          std::string s = layer_report(*t, dbu_per_um(c.session), a.size() > 1 ? a[1] : std::string());
          return s.empty() ? fail("no routing layer named '" + a[1] + "' (see 'layer_info')") : ok(std::move(s));
        }});
+  add({"via_types", "[<cut layer>|<type>]", "Via types of the design: cuts, enclosures, resistance and source. With a cut layer: its types; with a type: all its shapes", false,
+       [](CommandContext& c, const std::vector<std::string>& a) {
+         const auto t = c.session.tech();
+         if (!t) return fail("no design loaded");
+         std::string s = via_type_report(*t, dbu_per_um(c.session), a.size() > 1 ? a[1] : std::string());
+         return s.empty() ? fail("no cut layer or via type named '" + a[1] + "' (see 'via_types')") : ok(std::move(s));
+       }});
+  add({"generate_vias", "[<cut layer>] [class=<cut class>] [max_cuts=N]",
+       "Make via types from the design rules: cut sizes, spacing, enclosures and metal widths. Shows per cut layer the types made and what each rule "
+       "rejected; with a cut layer or class: only those, and every shape tried. A shape that the design has already is not made again. "
+       "Runs by itself when a design is loaded (via.user.generate_at_load)",
+       true, [](CommandContext& c, const std::vector<std::string>& a) {
+         std::vector<std::string> rest = a;
+         ViaGenerateRequest q;
+         if (rest.size() > 1 && rest[1].find('=') == std::string::npos) {
+           q.cut_layer = rest[1];
+           rest.erase(rest.begin() + 1);
+         }
+         StepArgs st;
+         std::string why;
+         if (!parse_step(c, rest, {"max_cuts"}, {"via"}, {"class"}, st, &why)) return fail(why);
+         q.max_cuts = st.cfg.of<ViaOptions>().max_cuts;
+         if (st.has("class")) q.cut_class = st.own["class"];
+         if (!c.session.start_generate_vias(std::move(q), &why)) return fail(why);
+         return ok();
+       }});
   add({"heatmap", "<name>|off", "Show a heatmap overlay (see 'heatmaps')", false,
        [](CommandContext& c, const std::vector<std::string>& a) {
          if (a.size() < 2) return fail("usage: heatmap <name>|off");
@@ -1157,13 +1184,13 @@ CommandRegistry::CommandRegistry() {
          return ok("deleting " + std::string(type->name) + " ...");
        }});
   add({"wire_status", wire_status_args(),
-       "Set the status of the wires of nets, by name, the selected ones, by region (microns: every net with a wire that touches it) or all; "
-       "without a status, show it. " + [] {
+       "Set the status of wires: all wires and vias of nets, by name, the selected ones or all; the one wire that was clicked; or by region "
+       "(microns: the wires that touch it and the vias inside). Without a status, show how many have which. " + [] {
          std::string t;
          for (const WireStatusInfo& s : wire_statuses()) t += std::format("{}{}: {}", t.empty() ? "" : ". ", s.name, s.help);
          return t;
        }() + ". Routing goes around fixed wires, placement and global_route leave them, 'delete' too unless fixed=yes. They do not follow "
-       "cells that move",
+       "cells that move: global_route joins the pins to them with new wires",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          const std::string usage = "usage: wire_status " + wire_status_args();
          WireStatusRequest q;
@@ -1172,11 +1199,16 @@ CommandRegistry::CommandRegistry() {
          if (a.size() > 1) q.set = parse_wire_status(a[1]);
          if (q.set) ++i;
          if (i == a.size()) {
-           if (q.set) return fail("say which nets; " + usage);
+           if (q.set) return fail("say which wires; " + usage);
            q.all = true;
-         } else if (a[i] == "all" || a[i].starts_with("region=")) {
+         } else if (a[i] == "all" || a[i] == "clicked" || a[i].starts_with("region=")) {
            if (a.size() > i + 1) return fail("'" + a[i] + "' goes alone; " + usage);
            Rect r;
+           if (a[i] == "clicked") {
+             const auto w = c.view.clicked();
+             if (!w) return fail("no wire was clicked");
+             q.wires = {{w->first, false, {w->second}, {}}};
+           } else
            if (a[i] == "all") q.all = true;
            else if (!parse_region(a[i].substr(7), dbu_per_um(c.session), r, &why)) return fail(why);
            else q.area = r;

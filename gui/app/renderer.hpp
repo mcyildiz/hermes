@@ -36,7 +36,8 @@ enum class ImageId : int { Density, Heatmap, Selected, Count };
 
 struct DrawStyle {
   std::array<Color, LayerSet::kMaxLayers> palette{};
-  std::uint32_t visible_mask = 0xffffffffu;
+  int layers = LayerSet::kMaxLayers;  ///< How many of the palette are used.
+  LayerSet::Mask visible_mask = LayerSet::Mask().set();
   float fill_alpha = 0.55f;     ///< Interior alpha of rectangles big enough to have a border.
   float border_px = 1.0f;
   float min_px = 0.0f;          ///< Rectangles are drawn at least this big.

@@ -13,14 +13,14 @@ struct DirSum {
   std::vector<float> demand, capacity;
 };
 
-std::vector<int> layers_of(const RouteUsage3D& u, std::uint32_t metals, LayerDir dir) {
+std::vector<int> layers_of(const RouteUsage3D& u, const LayerMask& metals, LayerDir dir) {
   std::vector<int> v;
-  for (int l = 0; l < u.num_layers() && l < 32; ++l)
-    if (((metals >> l) & 1u) != 0 && u.stack.layers[static_cast<std::size_t>(l)].dir == dir) v.push_back(l);
+  for (int l = 0; l < u.num_layers(); ++l)
+    if (metals[static_cast<std::size_t>(l)] && u.stack.layers[static_cast<std::size_t>(l)].dir == dir) v.push_back(l);
   return v;
 }
 
-DirSum sum_of(const RouteUsage3D& u, std::uint32_t metals, LayerDir dir) {
+DirSum sum_of(const RouteUsage3D& u, const LayerMask& metals, LayerDir dir) {
   DirSum s;
   s.layers = layers_of(u, metals, dir);
   if (s.layers.empty()) return s;
@@ -52,7 +52,7 @@ constexpr LayerDir kDirs[] = {LayerDir::Horizontal, LayerDir::Vertical};
 
 }  // namespace
 
-ScalarImage overflow_image(const RouteUsage3D& u, std::uint32_t metals) {
+ScalarImage overflow_image(const RouteUsage3D& u, const LayerMask& metals) {
   ScalarImage img;
   img.w = u.grid.nx();
   img.h = u.grid.ny();
@@ -76,7 +76,7 @@ ScalarImage overflow_image(const RouteUsage3D& u, std::uint32_t metals) {
   return img;
 }
 
-std::string overflow_text(const RouteUsage3D& u, std::uint32_t metals, Point p) {
+std::string overflow_text(const RouteUsage3D& u, const LayerMask& metals, Point p) {
   const Rect r = u.grid.region();
   if (p.x < r.xlo || p.y < r.ylo || p.x >= r.xhi || p.y >= r.yhi) return {};
   const auto [ix, iy] = u.grid.bin_of(p);
@@ -99,7 +99,7 @@ std::string overflow_text(const RouteUsage3D& u, std::uint32_t metals, Point p) 
   return s;
 }
 
-std::string overflow_summary(const RouteUsage3D& u, std::uint32_t metals) {
+std::string overflow_summary(const RouteUsage3D& u, const LayerMask& metals) {
   std::string out;
   for (const LayerDir dir : kDirs) {
     const DirSum s = sum_of(u, metals, dir);

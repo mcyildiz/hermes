@@ -286,7 +286,7 @@ std::shared_ptr<Scene> build_scene(std::shared_ptr<const DesignSnapshot> snap, c
 
 namespace {
 inline int metal_display_layer(int metal) {
-  return std::min(LayerSet::kFirstMetal + metal, LayerSet::kMaxLayers - 1);
+  return LayerSet::kFirstMetal + metal;
 }
 
 inline Id net_rule(const DesignSnapshot& s, Id net) {
@@ -376,7 +376,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
         const std::size_t before = p.wires.size() + p.vias.size();
         if (o.wires)
           for (const RouteShapes::Wire& r : ws) {
-            if (!((o.layer_mask >> metal_display_layer(r.layer)) & 1u)) continue;
+            if (!o.layer_mask[static_cast<std::size_t>(metal_display_layer(r.layer))]) continue;
             const Instance q = wire_instance(R, sc, r, rule);
             if (q.x1 < wx0 || q.x0 > wx1 || q.y1 < wy0 || q.y0 > wy1) continue;
             p.wires.push_back(q);
@@ -411,7 +411,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
   }
   // Power/ground rectangles that meet the window: a count per block and
   // layer, then each block writes its own part, by layer.
-  if (o.pg) {
+  if (o.pg && (o.via_types || o.pg->vias.empty())) {
     constexpr int L = LayerSet::kMaxLayers;
     const PgNetwork& P = *o.pg;
     const std::size_t nw = P.wires.size(), n = nw + P.vias.size();
@@ -420,7 +420,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
     const auto each = [&](std::size_t b, auto&& f) {
       const auto rect = [&](std::int32_t layer, const Rect& r) {
         const int dl = metal_display_layer(layer);
-        if (dl >= L || !((o.layer_mask >> dl) & 1u) || !r.overlaps(w)) return;
+        if (dl >= L || !o.layer_mask[static_cast<std::size_t>(dl)] || !r.overlaps(w)) return;
         f(dl, r);
       };
       for (std::size_t i = b * kBlock, e = std::min(n, i + kBlock); i < e; ++i) {
@@ -429,7 +429,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
           continue;
         }
         const auto& v = P.vias[i - nw];
-        for (const auto& p : P.via_defs[static_cast<std::size_t>(v.def)].pads)
+        for (const ViaType::Pad& p : (*o.via_types)[v.type].pads)
           rect(p.layer, {v.at.x + p.box.xlo, v.at.y + p.box.ylo, v.at.x + p.box.xhi, v.at.y + p.box.yhi});
       }
     };
@@ -468,7 +468,7 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
       const auto add = [&](Id cell) {
         each_obstruction(*o.obs, s, cell, [&](std::uint32_t, std::int32_t layer, const Rect& r) {
           const int dl = metal_display_layer(layer);
-          if (!((o.layer_mask >> dl) & 1u) || !r.overlaps(w)) return;
+          if (!o.layer_mask[static_cast<std::size_t>(dl)] || !r.overlaps(w)) return;
           parts[t].push_back({sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(dl, style::kObsMetal)});
         });
       };
@@ -523,6 +523,18 @@ void net_wires(const RouteShapes& R, Id net, const Scene& sc, std::vector<Instan
   for (const RouteShapes::Wire& w : R.wires(net)) wires.push_back(wire_instance(R, sc, w, rule));
 }
 
+int wire_index(const RouteShapes& R, Id net, const Scene& sc, const Instance& w) {
+  if (net < 0 || static_cast<std::size_t>(net) >= sc.snap->num_nets()) return -1;
+  const Id rule = net_rule(*sc.snap, net);
+  int k = 0;
+  for (const RouteShapes::Wire& q : R.wires(net)) {
+    const Instance i = wire_instance(R, sc, q, rule);
+    if (i.x0 == w.x0 && i.y0 == w.y0 && i.x1 == w.x1 && i.y1 == w.y1 && i.style == w.style) return k;
+    ++k;
+  }
+  return -1;
+}
+
 Id net_source(const DesignSnapshot& s, Id net) {
   const auto pins = s.net_pins(net);
   Id inout = kInvalidId;
@@ -542,7 +554,7 @@ std::size_t net_guides(const RouteShapes* R, Id net, const Scene& sc, std::vecto
   auto line = [&](Point p, double x, double y) {
     lines.push_back({sc.fx(p.x), sc.fy(p.y), static_cast<float>(x), static_cast<float>(y), st});
   };
-  const auto ws = R ? R->wires(net) : std::span<const RouteShapes::Wire>{};
+  const auto ws = R ? R->wires(net) : WireRange{};
   if (ws.empty()) {
     if (pins.size() < 2 || (R && !R->vias(net).empty())) return 0;
     const Id from = net_source(s, net);
@@ -616,7 +628,7 @@ std::optional<MetalShape> metal_shape(const TechInfo& t, const DesignSnapshot& s
       out = {P.wires[i].box, P.wires[i].layer};
     } else if (i - P.wires.size() < P.vias.size()) {
       const auto& v = P.vias[i - P.wires.size()];
-      const auto& pads = P.via_defs[static_cast<std::size_t>(v.def)].pads;
+      const auto& pads = (*t.via_types)[v.type].pads;
       if (part < 0 || static_cast<std::size_t>(part) >= pads.size()) return out;
       const auto& q = pads[static_cast<std::size_t>(part)];
       out = {{v.at.x + q.box.xlo, v.at.y + q.box.ylo, v.at.x + q.box.xhi, v.at.y + q.box.yhi}, q.layer};
@@ -662,7 +674,7 @@ PickResult pick_metal(const PickContext& ctx, Point p, double tol) {
       test(P.wires[i].layer, P.wires[i].box, {PickResult::Kind::Pg, static_cast<Id>(i), -1, -1});
     for (std::size_t i = 0; i < P.vias.size(); ++i) {
       const auto& v = P.vias[i];
-      const auto& pads = P.via_defs[static_cast<std::size_t>(v.def)].pads;
+      const auto& pads = (*ctx.tech->via_types)[v.type].pads;
       for (std::size_t k = 0; k < pads.size(); ++k) {
         const Rect& b = pads[k].box;
         test(pads[k].layer, {v.at.x + b.xlo, v.at.y + b.ylo, v.at.x + b.xhi, v.at.y + b.yhi},

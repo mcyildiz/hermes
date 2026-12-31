@@ -79,6 +79,7 @@ class App final : public ViewApi {
   std::uint64_t change_selection(SelectionRequest r) override;
   std::optional<SelectionReply> selection_reply(std::uint64_t ticket) override;
   std::shared_ptr<const SelectionSet> selected() const override;
+  std::optional<std::pair<Id, std::uint32_t>> clicked() const override;
   bool set_heatmap(std::string_view name, std::string* why) override;
   std::string heatmap_list() const override;
   bool screenshot(const std::string& path, std::string* why) override;
@@ -128,6 +129,7 @@ class App final : public ViewApi {
   /// Wire segment the current net was selected by (style carries layer and
   /// width); empty when it was selected otherwise.
   std::optional<Instance> clicked_wire;
+  int clicked_index = -1;  ///< Its place among the wires of the selected net; -1 if not known.
   /// Wires of the selected net per metal layer (net selections only).
   struct LayerWires {
     int layer = 0;              ///< Display layer.
@@ -182,7 +184,7 @@ class App final : public ViewApi {
   /// The overflow view (it follows the visible routing layers) is on.
   bool overflow_on() const;
   /// Visible routing layers, bit l = stack layer l.
-  std::uint32_t visible_metals() const { return layers.visible_mask() >> LayerSet::kFirstMetal; }
+  LayerMask visible_metals() const { return layers.visible_metals(); }
   /// Tracks of a visible layer are too close together to draw at this zoom.
   bool tracks_too_dense() const { return tracks_too_dense_; }
   Point screen_to_world(double sx, double sy) const;  ///< Framebuffer pixels.
@@ -281,7 +283,7 @@ class App final : public ViewApi {
   std::shared_ptr<const Detail> detail_;
   const void* heat_src_ = nullptr;  // source of the uploaded heatmap image
   int heat_idx_ = -2;
-  std::uint32_t heat_metals_ = 0;   // layers in the uploaded overflow image
+  LayerMask heat_metals_;   // layers in the uploaded overflow image
   std::uint64_t requested_scene_version_ = ~std::uint64_t{0};
   double last_scene_request_ms_ = 0, last_detail_request_ms_ = 0;
   bool density_mode_ = false, detail_wanted_ = false, tracks_too_dense_ = false;
@@ -291,7 +293,7 @@ class App final : public ViewApi {
   std::uint64_t pending_detail_version_ = 0;
   bool detail_pending_ = false;
   bool view_changed_ = false;     ///< Camera or filter moved; update() has not seen it yet.
-  std::uint64_t detail_layers_key_ = 0;
+  std::pair<unsigned, LayerSet::Mask> detail_layers_key_;
   bool pin_density_wanted_ = false;
   // Selection geometry.
   Selection sel_built_;

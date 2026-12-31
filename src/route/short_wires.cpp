@@ -44,7 +44,7 @@ ShortWires::ShortWires(const Design& d, const LayerStack& stack, const TrackMap&
   up_ = tracks;
   const int bottom = std::min(tracks.hl, tracks.vl);
   tracks_.assign(static_cast<std::size_t>(bottom), tracks);
-  for (int l = 0; l < bottom && l < 32; ++l) {
+  for (int l = 0; l < bottom; ++l) {
     if (stack.layers[static_cast<std::size_t>(l)].reserved) continue;
     const bool h = tracks.rule[static_cast<std::size_t>(l)].horizontal;
     // The next layer across it that has wires.
@@ -53,9 +53,9 @@ ShortWires::ShortWires(const Design& d, const LayerStack& stack, const TrackMap&
       if (const LayerInfo& i = stack.layers[static_cast<std::size_t>(up)]; tracks.rule[static_cast<std::size_t>(up)].horizontal != h && (up < bottom ? !i.reserved : i.routable)) break;
     if (up >= stack.num_layers()) continue;
     tracks_[static_cast<std::size_t>(l)] = tracks.with_lowest(h ? l : up, h ? up : l);
-    layers_ |= 1u << l;
+    layers_.set(static_cast<std::size_t>(l));
   }
-  if (layers_ == 0) length_ = 0;
+  if (layers_.none()) length_ = 0;
 }
 
 void ShortWires::drop(const Design& d, const BinGrid& g, Id net, std::vector<int>& nodes) const {

@@ -53,6 +53,7 @@ add_library(hermes_core
   src/db/name_table.cpp
   src/db/snapshot.cpp
   src/db/synthetic.cpp
+  src/db/via_types.cpp
   src/timing/sta.cpp
   src/timing/wire_delay_sta.cpp
   src/timing/graph_sta.cpp
@@ -85,9 +86,11 @@ add_library(hermes_core
   src/route/local_route.cpp
   src/route/short_wires.cpp
   src/route/tracks.cpp
+  src/route/wire_parts.cpp
   src/route/wire_status.cpp
   src/route/pin_access.cpp
   src/route/pin_density.cpp
+  src/route/via_generator.cpp
   src/qor/qor.cpp
   src/track/run_tracker.cpp
   src/track/http_post.cpp
@@ -99,6 +102,7 @@ add_library(hermes_core
   src/config/config.cpp
   src/io/common.cpp
   src/io/lefdef.cpp
+  src/io/lef_cut_rules.cpp
   src/io/bookshelf.cpp
   src/io/ispd_gr.cpp
   src/io/codec.cpp
@@ -190,6 +194,7 @@ if(HERMES_BUILD_GUI OR HERMES_BUILD_TESTS OR HERMES_BUILD_APPS OR HERMES_BUILD_P
   add_library(hermes_gui_scene STATIC
     gui/scene/layers.cpp
     gui/scene/layer_info.cpp
+    gui/scene/via_info.cpp
     gui/scene/layer_usage.cpp
     gui/scene/scene.cpp
     gui/scene/selection.cpp

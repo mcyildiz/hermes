@@ -7,6 +7,7 @@
 #include <format>
 
 #include "gui/scene/layer_info.hpp"
+#include "gui/scene/via_info.hpp"
 #include "gui/scene/layer_usage.hpp"
 #include "gui/app/app.hpp"
 #include "hermes/par/parallel.hpp"
@@ -103,14 +104,14 @@ void overflow_legend(float vmin, float vmax) {
 /// Under the heatmap choice while the overflow view is on.
 void overflow_notes(App& app) {
   const auto u = app.session.usage();
-  const std::uint32_t metals = app.visible_metals();
+  const LayerMask metals = app.visible_metals();
   ImGui::PushStyleColor(ImGuiCol_Text, app.session.routes_stale() ? kWarn : kMuted);
   if (!u) ImGui::TextWrapped("No routes yet. Run Route to see the tracks they use.");
-  else if (!metals) ImGui::TextWrapped("Turn on one or more routing layers above.");
+  else if (metals.none()) ImGui::TextWrapped("Turn on one or more routing layers above.");
   else {
     if (app.session.routes_stale()) ImGui::TextWrapped("The design changed after routing. Run Route to update.");
     static const void* of = nullptr;  // The text of the last (usage, layers): summing up is not free.
-    static std::uint32_t of_metals = 0;
+    static LayerMask of_metals;
     static std::string text;
     if (of != u.get() || of_metals != metals) {
       text = overflow_summary(*u, metals) + "\nHover a GCell for its numbers.";
@@ -659,7 +660,11 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     row("Routed wire", !app.selected_wires.empty()  ? app.um(static_cast<Dbu>(wl)) + unit
                        : app.session.routes() && !app.fly_lines ? "none (inside one GCell)"
                                               : "not routed");
-    if (const auto st = app.session.wire_status(id)) row("Wire status", std::string(wire_status_name(*st)));
+    {
+      const auto st = app.session.wire_status(id);
+      for (const WireStatusInfo& i : wire_statuses())
+        if (const std::string t = st.text(i.status); !t.empty()) row((std::string(i.name) + " wires").c_str(), t);
+    }
     if (app.fly_lines) {
       const Id from = net_source(s, id);
       const Id c = s.pin(from).cell;
@@ -669,7 +674,15 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
     }
     if (app.clicked_wire) {
       const std::uint32_t st = app.clicked_wire->style;
-      row("Clicked", app.layers[style::layer_of(st)].name + ", width " + app.width_um(style::width_of(st)) + unit);
+      const auto w = app.clicked();
+      const WireStatus now = w ? app.session.wire_status(w->first, w->second) : WireStatus::Global;
+      row("Clicked", app.layers[style::layer_of(st)].name + (w ? ", " + std::string(wire_status_name(now)) : "") + "\nwidth " + app.width_um(style::width_of(st)) + unit);
+      if (w && !app.session.busy()) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(1);
+        const WireStatus to = wire_kept(now) ? WireStatus::Global : WireStatus::Fixed;
+        if (ImGui::SmallButton(wire_kept(now) ? "Free this wire" : "Fix this wire")) app.run_command(std::format("wire_status {} clicked", wire_status_name(to)));
+      }
     }
     ImGui::EndTable();
   }
@@ -745,7 +758,7 @@ void metal_details(App& app, const DesignSnapshot& s, const Selection& sel) {
     const PgNetwork& P = *tech->pg;
     const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
     title = P.nets[static_cast<std::size_t>(i < nw ? P.wires[i].net : P.vias[i - nw].net)].name;
-    shape = i < nw ? "wire" : "via " + P.via_defs[static_cast<std::size_t>(P.vias[i - nw].def)].name;
+    shape = i < nw ? "wire" : "via " + (*tech->via_types)[P.vias[i - nw].type].name;
   }
   if (app.font_big) ImGui::PushFont(app.font_big);
   ImGui::TextWrapped("%s", title.c_str());
@@ -753,6 +766,11 @@ void metal_details(App& app, const DesignSnapshot& s, const Selection& sel) {
   chip(pg ? "power/ground" : "obstruction", rgba(pg ? 0xffd166 : 0xd08bff));
   const char* unit = app.dbu_per_um() > 0 ? " um" : " dbu";
   if (pg) ImGui::TextWrapped("%s, %s", app.pg_net_text(sel).c_str(), shape.c_str());
+  if (pg) {
+    const PgNetwork& P = *tech->pg;
+    const auto i = static_cast<std::size_t>(sel.id), nw = P.wires.size();
+    if (const std::string cuts = i < nw ? "" : via_cuts_text(*tech->via_types, P.vias[i - nw].type, app.dbu_per_um()); !cuts.empty()) ImGui::TextWrapped("%s", cuts.c_str());
+  }
   ImGui::Text("Layer %s", layer.c_str());
   ImGui::Text("Size %s x %s%s", app.um(m->box.width()).c_str(), app.um(m->box.height()).c_str(), unit);
   ImGui::Text("at %s, %s", app.um(m->box.xlo).c_str(), app.um(m->box.ylo).c_str());
@@ -1352,7 +1370,7 @@ void draw_ui(App& app) {
   // Hover tooltip and box-zoom rubber band.
   if (!io.WantCaptureMouse) {
     std::string t = app.hover.empty() || app.hover == app.selection ? std::string() : app.describe(app.hover);
-    if (const auto u = app.session.usage(); u && app.overflow_on() && app.visible_metals() && ImGui::IsMousePosValid()) {
+    if (const auto u = app.session.usage(); u && app.overflow_on() && app.visible_metals().any() && ImGui::IsMousePosValid()) {
       const std::string g = overflow_text(*u, app.visible_metals(), app.screen_to_world(app.mouse_x, app.mouse_y));
       if (!g.empty()) t = t.empty() ? g : g + "\n\n" + t;
     }

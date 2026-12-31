@@ -43,7 +43,7 @@ class ShortWires {
   const TrackMap& tracks(int layer) const { return tracks_[static_cast<std::size_t>(layer)]; }
   /// The layer of a wire that joins these pins, if it may (joins()).
   static int layer(const RoutePin& a, const RoutePin& b) { return a.layer < b.layer ? a.layer : b.layer; }
-  bool on_layer(int l) const { return l < 32 && ((layers_ >> l) & 1u) != 0; }
+  bool on_layer(int l) const { return layers_[static_cast<std::size_t>(l)]; }
   /// May a direct wire join these pins?
   bool joins(const RoutePin& a, const RoutePin& b) const {
     const int l = layer(a, b);
@@ -76,7 +76,7 @@ class ShortWires {
   Dbu row(Point p) const { return (p.y - row_lo_) / row_height_; }
   Dbu length_ = 0, row_lo_ = 0, row_height_ = 0;
   bool lef_ = false;
-  std::uint32_t layers_ = 0;  // bit l: such wires may be on layer l
+  LayerMask layers_;  // such wires may be on these
   TrackMap up_;
   std::vector<TrackMap> tracks_;
 };

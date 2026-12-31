@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <format>
 
 #include "gui/app/renderer.hpp"
 
@@ -17,14 +18,15 @@ namespace hermes::gui {
 
 namespace {
 
-const char* kRectVs = R"(#version 330 core
-layout(location = 0) in vec4 a_rect;
+constexpr int kMaskWords = (LayerSet::kMaxLayers + 31) / 32;
+
+const char* kRectVs = R"(layout(location = 0) in vec4 a_rect;
 layout(location = 1) in uint a_style;
 uniform vec2 u_scale;
 uniform vec2 u_offset;
 uniform vec2 u_px2ndc;
-uniform vec4 u_palette[32];
-uniform uint u_mask;
+uniform vec4 u_palette[LAYERS];
+uniform uint u_mask[MASK_WORDS];
 uniform float u_min_px;
 uniform float u_grow_px;
 uniform int u_override;
@@ -34,16 +36,16 @@ out vec2 v_local;
 out vec2 v_size;
 flat out uint v_flags;
 void main() {
-  uint layer = a_style & 255u;
+  uint layer = a_style & LAYER_MASK;
   v_flags = a_style;
-  if (((u_mask >> layer) & 1u) == 0u) {
+  if (((u_mask[layer >> 5] >> (layer & 31u)) & 1u) == 0u) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0); v_local = vec2(0.0); v_size = vec2(0.0);
     return;
   }
   vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
   vec2 p0, p1;
-  if ((a_style & 256u) != 0u) {
+  if ((a_style & MARKER) != 0u) {
     vec2 c = a_rect.xy * u_scale + u_offset;
     vec2 h = (a_rect.z + u_grow_px) * u_px2ndc;
     p0 = c - h; p1 = c + h;
@@ -60,8 +62,7 @@ void main() {
 }
 )";
 
-const char* kRectFs = R"(#version 330 core
-in vec4 v_color;
+const char* kRectFs = R"(in vec4 v_color;
 in vec2 v_local;
 in vec2 v_size;
 flat in uint v_flags;
@@ -73,7 +74,7 @@ uniform float u_pattern_px;
 out vec4 o_color;
 void main() {
   float d = min(min(v_local.x, v_size.x - v_local.x), min(v_local.y, v_size.y - v_local.y));
-  bool marker = (v_flags & 256u) != 0u;
+  bool marker = (v_flags & MARKER) != 0u;
   bool big = !marker && min(v_size.x, v_size.y) > 3.0 * u_border_px + 1.0;
   vec4 c = v_color;
   float a;
@@ -83,32 +84,31 @@ void main() {
   } else {
     if (u_outline_only != 0 && big) discard;
     a = big ? u_fill_alpha : 0.92;
-    if ((v_flags & 512u) != 0u && big) {  // fixed: diagonal hatch
+    if ((v_flags & FIXED) != 0u && big) {  // fixed: diagonal hatch
       float s = mod(gl_FragCoord.x + gl_FragCoord.y, 9.0);
       a *= s < 2.0 ? 1.7 : 0.55;
     }
   }
   // Power/ground metal and obstructions: a pattern at any size, so that thin
   // ones are dashed or dotted lines, not solid ones like wires.
-  if (!marker && (v_flags & 12288u) != 0u && !(big && d < u_border_px)) {
+  if (!marker && (v_flags & (PG_METAL | OBS_METAL)) != 0u && !(big && d < u_border_px)) {
     float s = (gl_FragCoord.x + gl_FragCoord.y) / u_pattern_px;
     float t = (gl_FragCoord.x - gl_FragCoord.y) / u_pattern_px;
-    if ((v_flags & 4096u) != 0u) a = mod(s, 9.0) < 4.5 ? 0.95 : 0.14;
+    if ((v_flags & PG_METAL) != 0u) a = mod(s, 9.0) < 4.5 ? 0.95 : 0.14;
     else a = mod(s, 12.0) < 1.5 || mod(t, 12.0) < 1.5 ? 0.9 : 0.05;
   }
-  if ((v_flags & 1024u) != 0u) a *= 0.45;  // unplaced
+  if ((v_flags & UNPLACED) != 0u) a *= 0.45;  // unplaced
   o_color = vec4(c.rgb, c.a * a * u_alpha);
 }
 )";
 
-const char* kSegVs = R"(#version 330 core
-layout(location = 0) in vec4 a_seg;
+const char* kSegVs = R"(layout(location = 0) in vec4 a_seg;
 layout(location = 1) in uint a_style;
 uniform vec2 u_scale;
 uniform vec2 u_offset;
 uniform vec2 u_px2ndc;
-uniform vec4 u_palette[32];
-uniform uint u_mask;
+uniform vec4 u_palette[LAYERS];
+uniform uint u_mask[MASK_WORDS];
 uniform float u_line_px;
 uniform float u_grow_px;
 uniform int u_override;
@@ -116,8 +116,8 @@ uniform vec4 u_color;
 out vec4 v_color;
 out float v_along;  // pixels from the first end
 void main() {
-  uint layer = a_style & 255u;
-  if (((u_mask >> layer) & 1u) == 0u) {
+  uint layer = a_style & LAYER_MASK;
+  if (((u_mask[layer >> 5] >> (layer & 31u)) & 1u) == 0u) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0);
     v_along = 0.0;
@@ -132,9 +132,9 @@ void main() {
   vec2 n = vec2(-dir.y, dir.x);
   // Wires are drawn at their real width once that is more than the minimum
   // line; non-default widths get a thicker minimum so they stand out.
-  float min_px = (a_style & 2048u) != 0u ? 2.5 * u_line_px : u_line_px;
-  uint w = a_style >> 12u;  // style::width_of()
-  float width = (w & 524288u) != 0u ? float(w & 524287u) / 256.0 : float(w);
+  float min_px = (a_style & NDR) != 0u ? 2.5 * u_line_px : u_line_px;
+  uint w = a_style >> WIDTH_SHIFT;  // style::width_of()
+  float width = (w & FINE_WIDTH) != 0u ? float(w & (FINE_WIDTH - 1u)) / 256.0 : float(w);
   float width_px = width * u_scale.x / u_px2ndc.x;
   float hw = 0.5 * (max(min_px, width_px) + u_grow_px);
   vec2 cpx = mix(-dir * hw, dpx + dir * hw, corner.x) + n * hw * (corner.y * 2.0 - 1.0);
@@ -144,8 +144,7 @@ void main() {
 }
 )";
 
-const char* kSegFs = R"(#version 330 core
-in vec4 v_color;
+const char* kSegFs = R"(in vec4 v_color;
 in float v_along;
 uniform float u_alpha;
 uniform float u_dash_px;
@@ -156,8 +155,7 @@ void main() {
 }
 )";
 
-const char* kImgVs = R"(#version 330 core
-uniform vec4 u_rect;  // world rect relative to the scene origin
+const char* kImgVs = R"(uniform vec4 u_rect;  // world rect relative to the scene origin
 uniform vec2 u_scale;
 uniform vec2 u_offset;
 out vec2 v_uv;
@@ -169,8 +167,7 @@ void main() {
 }
 )";
 
-const char* kImgFs = R"(#version 330 core
-in vec2 v_uv;
+const char* kImgFs = R"(in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform sampler2D u_lut;
 uniform float u_vmin;
@@ -203,7 +200,14 @@ void main() {
 
 GLuint compile(GLenum type, const char* src, std::string* why) {
   GLuint s = glCreateShader(type);
-  glShaderSource(s, 1, &src, nullptr);
+  // The same layout of Instance::style as in scene.hpp.
+  const std::string head = std::format(
+      "#version 330 core\n#define LAYERS {}\n#define MASK_WORDS {}\n#define LAYER_MASK {}u\n#define MARKER {}u\n#define FIXED {}u\n#define UNPLACED {}u\n"
+      "#define NDR {}u\n#define PG_METAL {}u\n#define OBS_METAL {}u\n#define WIDTH_SHIFT {}u\n#define FINE_WIDTH {}u\n",
+      LayerSet::kMaxLayers, kMaskWords, style::kLayerMask, style::kMarker, style::kFixed, style::kUnplaced, style::kNdr, style::kPgMetal, style::kObsMetal,
+      style::kWidthShift, style::kFineWidth);
+  const char* const parts[] = {head.c_str(), src};
+  glShaderSource(s, 2, parts, nullptr);
   glCompileShader(s);
   GLint ok = 0;
   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -419,8 +423,10 @@ class GlRenderer final : public Renderer {
     glUniform2f(p.scale, sx_, sy_);
     glUniform2f(p.offset, ox_, oy_);
     glUniform2f(p.px2ndc, 2.0f / v_.fb_w, 2.0f / v_.fb_h);
-    glUniform4fv(p.palette, LayerSet::kMaxLayers, &s.palette[0].r);
-    glUniform1ui(p.mask, s.visible_mask);
+    glUniform4fv(p.palette, s.layers, &s.palette[0].r);
+    GLuint mask[kMaskWords] = {};
+    for (std::size_t i = 0; i < s.visible_mask.size(); ++i) mask[i / 32] |= static_cast<GLuint>(s.visible_mask[i]) << (i % 32);
+    glUniform1uiv(p.mask, kMaskWords, mask);
     glUniform1i(p.override_, s.override_color ? 1 : 0);
     glUniform4f(p.color, s.color.r, s.color.g, s.color.b, s.color.a);
     glUniform1f(p.alpha, s.alpha);

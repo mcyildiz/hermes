@@ -204,17 +204,18 @@ RouteStepResult global_route_stage_design(const Design& design, FlowEngines& eng
 RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, const Rect& area,
                                       RunControl* ctl = nullptr);
 
-/// Status of wires (hermes/route/wire_status.hpp): sets that of nets, or asks.
+/// Status of wires (hermes/route/wire_status.hpp): sets it, or asks.
 struct WireStatusRequest {
   std::optional<WireStatus> set;  ///< None: only the report.
-  std::vector<Id> nets;           ///< Else those with a wire that touches `area`, or all.
-  std::optional<Rect> area;
-  bool all = false;
+  std::vector<Id> nets;           ///< All wires of these nets. Else, the first that is there of:
+  std::vector<GlobalRouter::WirePick> wires;  ///< single wires,
+  std::optional<Rect> area;       ///< the wires that touch it and the vias inside,
+  bool all = false;               ///< all.
 };
 struct WireStatusResult {
   GlobalRouter::StatusChange change;
-  std::vector<std::size_t> nets;  ///< Of those asked for, by WireStatus.
-  std::size_t no_wires = 0;       ///< Of those asked for.
+  GlobalRouter::StatusCount count;  ///< Of the wires asked for, afterwards.
+  std::size_t no_wires = 0;       ///< Nets asked for without any.
   GlobalRouter::KeptNets kept;    ///< Of the whole design, afterwards.
   std::string text;
 };

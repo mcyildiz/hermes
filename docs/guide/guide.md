@@ -306,6 +306,24 @@ With a timing engine on, critical sinks are connected first and close to the dri
 
 Detailed routing does not exist yet.
 
+### Via types {#vias k="via cut class enclosure viarule generate via types design rules"}
+
+Via types come from the LEF and DEF. When a design is loaded, Hermes adds more from the design rules: for each cut layer the allowed cuts, alone and in pairs, with the metal along either direction. The detailed router will choose among them; the global router does not use them yet.
+
+```
+via_types                  # all types: cuts, enclosures, source
+generate_vias              # what was made per cut layer, and which rule rejected what
+generate_vias Via3         # every shape tried on one cut layer, with its reason
+generate_vias class=Vx     # one cut class
+```
+
+The report also names vias of the input that break a rule.
+
+| Option | Default | |
+|---|---|---|
+| `via.user.generate_at_load` | on | Make via types when a design is loaded |
+| `via.user.max_cuts` | 2 | Most cuts of a generated via |
+
 ## Timing {#timing k="sta slack wns tns setup hold liberty sdc clock engine"}
 
 Timing is off until you choose an engine:
@@ -425,7 +443,7 @@ A selected net without wires shows dashed fly lines from its driver to each othe
 
 | Command | Deletes | Keeps |
 |---|---|---|
-| `delete routes ...` | Wires and vias of nets that are not fixed; with `fixed=yes` also fixed ones | Nets, cells, power and ground |
+| `delete routes ...` | Wires and vias that are not fixed; with `fixed=yes` also fixed ones | Nets, cells, power and ground |
 | `delete insts ...` | Cells and macros that are not fixed; with `fixed=yes` also the fixed ones | Their nets, without these pins |
 | `delete nets ...` | Nets with their wires; with `fixed=yes` also those with fixed wires | Cells |
 
@@ -438,13 +456,15 @@ In the GUI, Delete (or Cmd + Backspace) deletes the selected cells that are not 
 ```
 wire_status fixed clk
 wire_status fixed selected
+wire_status fixed clicked
+wire_status fixed region=10,10,20,20
 wire_status global clk
 wire_status
 ```
 
-The wires and vias of a net have one status together: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix wires, the third frees them, the last counts the nets of each status. The net inspector shows the status, too.
+Every wire and via has its own status: `global` (from the global router), `detailed` (for a detailed router; there is none yet) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button to fix or free it.
 
-Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. `optimize` puts no buffers in their nets and does not change their layers. Fixed wires do not follow cells that move: pins that are no longer on them stay unconnected, and `global_route` warns about them. Free the net and run `global_route` to connect them.
+Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. The router makes the rest of the net and joins it to them. If cells move, fixed wires stay where they are, and `global_route` joins the pins to them with new wires. `optimize` puts no buffers in nets with fixed wires and does not change their layers.
 
 `undo` does not take back a status, and it is not saved in a file.
 
@@ -497,7 +517,7 @@ Routing layers, vias, rows and the GCell grid start hidden. Use **All layers** a
 | `ndr on` | Only wires of nets with a non-default rule |
 | `layers` | The list of layer names |
 
-`layer_info` prints width, spacing, pitch, RC and tracks per layer. A `*` marks a value Hermes derived.
+`layer_info` prints width, spacing, pitch, RC and tracks per layer. A `*` marks a value Hermes derived. `via_types` lists the via types with their cuts and enclosures.
 
 Clicking a wire selects its whole net on all layers. Dashed white lines lead to pins the route does not reach, because their cells moved since.
 

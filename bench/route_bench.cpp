@@ -163,7 +163,7 @@ void report_pins(const Design& d, const GlobalRouter& r, const io::LefLibrary& l
   // Metal of the LEF's vias on each layer: [0] of vias down from it, [1] up.
   std::vector<std::array<std::vector<Rect>, 2>> pads(g.stack().layers.size());
   const auto dbu = [&](double um) { return static_cast<Dbu>(std::llround(um * static_cast<double>(d.dbu_per_micron()))); };
-  for (const auto& [name, via] : lib.vias) {
+  for (const auto& via : lib.vias) {
     std::map<int, Rect> m;
     for (const auto& q : via.shapes)
       for (std::size_t l = 0; l < pads.size(); ++l)

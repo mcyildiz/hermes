@@ -18,6 +18,7 @@
 #include "hermes/io/big_design.hpp"
 #include "hermes/io/design_file.hpp"
 #include "hermes/io/lefdef.hpp"
+#include "hermes/route/via_generator.hpp"
 #include "hermes/par/parallel.hpp"
 
 using namespace hermes;
@@ -472,10 +473,10 @@ void test_via_default() {
   for (const char* word : {"DEFAULT", "Default", ""}) {
     LefLibrary lib;
     read_lef_string(std::string("VIA v ") + word + "\n LAYER M1 ;\n RECT -0.1 -0.2 0.1 0.2 ;\n LAYER M2 ;\n RECT -0.2 -0.1 0.2 0.1 ;\nEND v\nEND LIBRARY\n", lib);
-    const auto it = lib.vias.find("v");
-    CHECK(it != lib.vias.end() && it->second.shapes.size() == 2);
-    if (it == lib.vias.end() || it->second.shapes.size() != 2) continue;
-    CHECK(it->second.shapes[0].layer == "M1" && it->second.shapes[1].layer == "M2");
+    const auto it = lib.find_via("v");
+    CHECK(it && it->shapes.size() == 2 && it->is_default == (*word != 0));
+    if (!it || it->shapes.size() != 2) continue;
+    CHECK(it->shapes[0].layer == "M1" && it->shapes[1].layer == "M2");
   }
 }
 
@@ -534,6 +535,155 @@ void test_routing_blockages() {
   CHECK(b[3] == (RoutingBlockage{{0, 0, 100, 100}, 1}) && b[4] == (RoutingBlockage{{0, 100, 50, 200}, 1}));
 }
 
+// One table for the vias of the LEF and the DEF, with cuts, used or not.
+void test_via_types() {
+  LefLibrary lib = sample_lib();
+  read_lef_string("LAYER via1 TYPE CUT ; RESISTANCE 6 ; END via1\nLAYER poly TYPE MASTERSLICE ; END poly\nLAYER top TYPE CUT ; END top\n"
+      "VIA two Default RESISTANCE 2.5 ; LAYER metal1 ; RECT -0.1 -0.05 0.1 0.05 ;\n LAYER via1 ; RECT -0.09 -0.02 -0.05 0.02 ; RECT 0.05 -0.02 0.09 0.02 ;\n"
+      " LAYER metal2 ; RECT -0.1 -0.05 0.1 0.05 ; END two\n"
+      "Via low LAYER top ; RECT 0 0 0.1 0.1 ; END low\n", lib, "more.lef");
+  DefReadReport rep;
+  Design d = read_def_string(
+      "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 2000 ;\nDIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+      "VIAS 3 ;\n- gen + VIARULE r + CUTSIZE 100 101 + LAYERS metal1 via1 metal2 + CUTSPACING 100 120\n"
+      "  + ENCLOSURE 50 20 10 60 + ROWCOL 2 3 + ORIGIN 10 0 ;\n"
+      "- via12 + RECT metal1 ( -7 -8 ) ( 7 8 ) + RECT via1 ( -5 -6 ) ( 5 6 ) + RECT metal2 ( -9 -9 ) ( 9 9 ) ;\n"
+      "- holes + VIARULE r + CUTSIZE 100 100 + LAYERS metal1 via1 metal2 + CUTSPACING 100 100 + ENCLOSURE 0 0 0 0 + ROWCOL 1 2 + PATTERN 1_8 ;\nEND VIAS\n"
+      "SPECIALNETS 1 ;\n- VDD + USE POWER + ROUTED metal1 0 ( 8000 9000 ) two E NEW metal1 0 ( 8000 9900 ) two ;\nEND SPECIALNETS\nEND DESIGN\n",
+      lib, &rep);
+  CHECK(rep.num_warnings == 1);  // PATTERN
+  const auto t = d.via_types();
+  CHECK(t && d.pg());
+  if (!t || !d.pg()) return;
+  const auto cl = t->cut_layers();
+  CHECK(cl.size() == 2 && cl[0].name == "via1" && cl[0].below == 0 && cl[0].above == 1 && cl[0].resistance == 6);
+  CHECK(cl.size() == 2 && cl[1].below == -1 && cl[1].above == -1);  // above poly
+  // The DEF's via12 hides the LEF's; `two` again, turned.
+  CHECK(t->size() == 6 && rep.num_via_types == 6);
+  const ViaType& v = (*t)[t->find("via12")];
+  CHECK(v.source == ViaSource::Def && v.cuts == std::vector<Rect>({{-5, -6, 5, 6}}) && v.cut_layer == 0 && v.lower() == 0 && v.upper() == 1);
+  const std::int32_t two = t->find("two"), gen = t->find("gen");
+  CHECK((*t)[two].is_default && (*t)[two].source == ViaSource::Lef && (*t)[two].cuts == std::vector<Rect>({{-180, -40, -100, 40}, {100, -40, 180, 40}}));
+  CHECK(t->resistance(two) == 2.5 && t->resistance(gen) == 1.0);
+  // Cuts keep their size where the array's corner is not on the grid.
+  const ViaType& g = (*t)[gen];
+  CHECK(g.rule == "r" && g.cuts.size() == 6 && g.cuts[0].xlo == -240 && g.cuts[5].xhi == 260);
+  for (const Rect& r : g.cuts) CHECK(r.width() == 100 && r.height() == 101);
+  CHECK(d.pg()->vias[1].type == two);
+  const ViaType& e = (*t)[d.pg()->vias[0].type];
+  CHECK(e.name == "two" && e.orient == Orient::E && e.cuts == std::vector<Rect>({{-40, 100, 40, 180}, {-40, -180, 40, -100}}));
+  CHECK((*t)[t->find("low")].lower() == -1 && (*t)[t->find("low")].cut_layer == 1);
+
+  // Added types come last; who holds the old table keeps it.
+  const Design copy = d;
+  ViaType n = v;
+  n.name = "made";
+  n.source = ViaSource::Generated;
+  CHECK(d.add_via_types({n}) == 6 && d.via_types()->find("made") == 6 && (*d.via_types())[6].same_shape(v));
+  CHECK(copy.via_types() == t && t->size() == 6);
+  bool threw = false;
+  try { d.set_via_types(nullptr); } catch (const std::invalid_argument&) { threw = true; }
+  CHECK(threw);
+  const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_vias.hdb").string();
+  save_design(d, path);
+  const Design back = load_design(path);
+  std::filesystem::remove(path);
+  CHECK(back.via_types() && std::ranges::equal(back.via_types()->all(), d.via_types()->all()) && std::ranges::equal(back.via_types()->cut_layers(), cl));
+}
+
+// Rules of cut layers, vias made from them and vias checked against them.
+void test_via_rules() {
+  LefLibrary lib;
+  read_lef_string(
+      "UNITS DATABASE MICRONS 1000 ; END UNITS\nMANUFACTURINGGRID 0.005 ;\n"
+      "LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; WIDTH 0.1 ; SPACING 0.1 ; PITCH 0.2 ; END M1\n"
+      "LAYER V1 TYPE CUT ; WIDTH 0.1 ; SPACING 0.12 ; SPACING 0.2 ADJACENTCUTS 3 WITHIN 0.15 ; ENCLOSURE BELOW 0.03 0 ; ENCLOSURE ABOVE 0.02 0.01 ;\n"
+      "  ENCLOSURE ABOVE 0.05 0.05 WIDTH 0.5 ; ARRAYSPACING CUTSPACING 0.2 ARRAYCUTS 3 SPACING 0.3 ; RESISTANCE 4 ; END V1\n"
+      "LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; WIDTH 0.1 ; MINWIDTH 0.08 ; MAXWIDTH 1.0 ; MINIMUMCUT 2 WIDTH 0.3 WITHIN 0.1 FROMBELOW ; SPACING 0.1 ; PITCH 0.2 ; END M2\n"
+      "LAYER V2 TYPE CUT ;\n"
+      "  PROPERTY LEF58_SPACINGTABLE \"SPACINGTABLE DEFAULT 0.1 CUTCLASS A B A - - 0.12 0.14 B 0.12 0.14 - 0.2 ;\" ;\n"
+      "  PROPERTY LEF58_CUTCLASS \"CUTCLASS A WIDTH 0.1 ; CUTCLASS B WIDTH 0.1 LENGTH 0.2 CUTS 2 ORIENT HORIZONTAL ;\" ;\n"
+      "  PROPERTY LEF58_ENCLOSURE \"ENCLOSURE CUTCLASS A EOL 0.15 0.04 0.0 ; ENCLOSURE CUTCLASS B END 0.05 SIDE 0.0 ;\" ; END V2\n"
+      "LAYER M3 TYPE ROUTING ; DIRECTION HORIZONTAL ; WIDTH 0.1 ; SPACING 0.1 ; PITCH 0.2 ;\n"
+      "  PROPERTY LEF58_WIDTHTABLE \"WIDTHTABLE 0.1 0.2 ;\" ; PROPERTY LEF58_RIGHTWAYONGRIDONLY \"RIGHTWAYONGRIDONLY ;\" ; END M3\n"
+      "VIARULE G1 GENERATE DEFAULT LAYER M1 ; ENCLOSURE 0.03 0 ; WIDTH 0.1 TO 0.4 ; LAYER M2 ; ENCLOSURE 0.02 0.01 ; LAYER V1 ; RECT -0.05 -0.05 0.05 0.05 ; SPACING 0.22 BY 0.24 ; END G1\n"
+      "VIARULE turn LAYER M1 ; DIRECTION HORIZONTAL ; WIDTH 0.1 TO 0.4 ; LAYER M2 ; DIRECTION VERTICAL ; WIDTH 0.1 TO 0.4 ; VIA own ; END turn\n"
+      "VIA own DEFAULT LAYER M1 ; RECT -0.08 -0.05 0.08 0.05 ; LAYER V1 ; RECT -0.05 -0.05 0.05 0.05 ; LAYER M2 ; RECT -0.06 -0.07 0.06 0.07 ; END own\n"
+      "VIA close LAYER V1 ; RECT -0.15 -0.05 -0.05 0.05 ; RECT 0.05 -0.05 0.15 0.05 ; LAYER M1 ; RECT -0.2 -0.1 0.2 0.1 ; LAYER M2 ; RECT -0.2 -0.1 0.2 0.1 ; END close\n",
+      lib, "rules.lef");
+  Design d = read_def_string("VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 9000 9000 ) ;\nEND DESIGN\n", lib);
+  CHECK(d.via_types() != nullptr);
+  if (!d.via_types()) return;
+  const auto cl = d.via_types()->cut_layers();
+  CHECK(cl.size() == 2 && d.via_types()->grid() == 5 && d.via_types()->rules().size() == 1);
+  const CutRules &v1 = cl[0].rules, &v2 = cl[1].rules;
+  CHECK(v1.width == 100 && v1.spacings.size() == 2 && v1.spacings[1].adjacent == 3 && v1.spacings[1].within == 150 && v1.enclosures.size() == 3);
+  CHECK(v1.enclosures[0].below && !v1.enclosures[0].above && v1.enclosures[2].min_width == 500 && v1.not_applied == std::vector<std::string>({"ARRAYSPACING"}));
+  CHECK(v2.classes.size() == 2 && v2.classes[1].length == 200 && v2.classes[1].cuts == 2 && v2.not_applied.empty());
+  CHECK(v2.tables.size() == 1 && v2.tables[0].apart == std::vector<Dbu>({100, 120, 120, 100}) && v2.tables[0].facing == std::vector<Dbu>({100, 140, 140, 200}));
+  CHECK(v2.enclosures.size() == 2 && v2.enclosures[0].kind == CutEnclosure::Kind::LineEnd && v2.enclosures[1].kind == CutEnclosure::Kind::EndSide);
+  const ViaRule g = d.via_types()->rules()[0];
+  CHECK(g.name == "G1" && g.is_default && g.cut_layer == 0 && g.pitch_y == 240 && g.metal[0].a == 30 && g.metal[0].max_width == 400 && g.metal[1].layer == 1);
+  const RoutingLayer m2 = d.routing_layers()[1], m3 = d.routing_layers()[2];
+  CHECK(m2.min_width == 80 && m2.max_width == 1000 && m2.min_cuts == std::vector<RoutingLayer::MinCuts>({{2, 300, true, false}}));
+  CHECK(m3.width_table == std::vector<Dbu>({100, 200}) && m3.right_way_only);
+
+  // The .hdb keeps the rules.
+  const std::string path = (std::filesystem::temp_directory_path() / "hermes_test_via_rules.hdb").string();
+  save_design(d, path);
+  const Design back = load_design(path);
+  std::filesystem::remove(path);
+  CHECK(back.via_types() && std::ranges::equal(back.via_types()->cut_layers(), cl) && std::ranges::equal(back.via_types()->rules(), d.via_types()->rules()) && back.via_types()->grid() == 5);
+  CHECK(back.routing_layers()[1].min_cuts == m2.min_cuts && back.routing_layers()[1].max_width == 1000 && back.routing_layers()[2].width_table == m3.width_table);
+
+  const auto pads = [&](const char* name) {
+    const std::int32_t i = d.via_types()->find(name);
+    return i < 0 ? std::vector<Rect>{} : std::vector<Rect>{(*d.via_types())[i].pads[0].box, (*d.via_types())[i].pads[1].box};
+  };
+  const ViaGenerateResult r = generate_vias(d, {});
+  CHECK(r.layers.size() == 2 && r.made + r.existing + r.not_needed + r.rejected == r.layers[0].tried.size() + r.layers[1].tried.size());
+  // One of the shapes is the LEF's own via; `close` breaks the spacing.
+  CHECK(r.existing == 1 && d.via_types()->find("V1_1x1_HV") == -1 && pads("V1_1x1_HH") == std::vector<Rect>({{-80, -50, 80, 50}, {-70, -60, 70, 60}}));
+  CHECK(r.layers[0].input_types == 2 && r.layers[0].broken.size() == 1 && r.layers[0].broken[0].check.fault == ViaFault::CutSpacing);
+  const std::int32_t two = d.via_types()->find("V1_2x1_HH");
+  CHECK(two >= 0 && (*d.via_types())[two].cuts == std::vector<Rect>({{-160, -50, -60, 50}, {60, -50, 160, 50}}) && d.via_types()->resistance(two) == 2.0);
+  // V2: metal up on M3 only along the layer; class B lies flat and reaches 0.05 past its ends.
+  CHECK(pads("V2_1x1_A_VH") == std::vector<Rect>({{-50, -90, 50, 90}, {-90, -50, 90, 50}}) && pads("V2_1x1_A_VV").empty());
+  CHECK(pads("V2_1x1_B_h_HH") == std::vector<Rect>({{-150, -50, 150, 50}, {-150, -50, 150, 50}}) && d.via_types()->find("V2_1x1_B_v_VH") == -1);
+  for (const ViaType& t : d.via_types()->all())
+    if (t.source == ViaSource::Generated) CHECK(check_via(t, *d.via_types(), d.routing_layers(), 1000).ok());
+
+  // Again: nothing new. Limits and unknown names.
+  const std::size_t n = d.via_types()->size();
+  const ViaGenerateResult again = generate_vias(d, {});
+  CHECK(again.made == 0 && again.existing == r.made + r.existing && d.via_types()->size() == n);
+  const ViaGenerateResult b = generate_vias(d, {"", "B", 1});
+  CHECK(b.layers.size() == 1 && b.layers[0].cut_layer == 1 && b.layers[0].tried.empty() && b.layers[0].notes.size() == 1);
+  CHECK(generate_vias(d, {"V1", "", 4}).made > 0);
+  for (const ViaGenerateRequest& q : {ViaGenerateRequest{"V9", "", 2}, ViaGenerateRequest{"V1", "A", 2}}) {
+    bool threw = false;
+    try { generate_vias(d, q); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+  }
+
+  const auto fault = [&](std::vector<Rect> cuts, Rect lo, Rect hi) {
+    ViaType t;
+    t.cut_layer = 0, t.cuts = std::move(cuts), t.pads = {{0, lo}, {1, hi}};
+    return check_via(t, *d.via_types(), d.routing_layers(), 1000).fault;
+  };
+  const Rect c{-50, -50, 50, 50}, lo{-80, -50, 80, 50}, hi{-60, -70, 60, 70};
+  CHECK(fault({c}, lo, hi) == ViaFault::None && fault({{-40, -50, 50, 50}}, lo, hi) == ViaFault::CutSize);
+  CHECK(fault({c}, {-70, -50, 70, 50}, hi) == ViaFault::Enclosure && fault({c}, lo, {-60, -72, 60, 72}) == ViaFault::Grid);
+  CHECK(fault({c}, lo, {-600, -600, 600, 600}) == ViaFault::MetalWidth && fault({c}, lo, {-160, -160, 160, 160}) == ViaFault::MinCuts);
+  // Wide metal needs 0.05 all around.
+  const std::vector<Rect> pair{{-160, -50, -60, 50}, {60, -50, 160, 50}};
+  CHECK(fault(pair, {-190, -50, 190, 50}, {-190, -250, 190, 250}) == ViaFault::None && fault(pair, {-190, -50, 190, 50}, {-190, -260, 340, 260}) == ViaFault::Enclosure);
+  // Three neighbors within 0.15: 0.12 is no longer enough.
+  std::vector<Rect> cross{c};
+  for (const auto& [x, y] : {std::pair<Dbu, Dbu>{220, 0}, {-220, 0}, {0, 220}}) cross.push_back({x - 50, y - 50, x + 50, y + 50});
+  CHECK(fault(cross, {-300, -300, 300, 300}, {-300, -300, 300, 320}) == ViaFault::CutSpacing);
+}
+
 void test_pg_network() {
   const LefLibrary lib = sample_lib();
   const std::string def =
@@ -566,10 +716,10 @@ void test_pg_network() {
   CHECK(wire({7500, 0, 8500, 60000}, 1) == 1);
   CHECK(wire({100, 200, 300, 400}, 1) == 1);
   const auto pad = [&](const char* via, int layer) {
-    for (const auto& v : pg->via_defs)
-      if (v.name == via)
-        for (const auto& p : v.pads)
-          if (p.layer == layer) return p.box;
+    const std::int32_t t = d.via_types()->find(via);
+    if (t >= 0)
+      for (const auto& p : (*d.via_types())[t].pads)
+        if (p.layer == layer) return p.box;
     return Rect{};
   };
   const auto same = [](const Rect& a, const Rect& b) { return a.xlo == b.xlo && a.ylo == b.ylo && a.xhi == b.xhi && a.yhi == b.yhi; };
@@ -592,7 +742,8 @@ void test_pg_network() {
   const Design e = load_design(path);
   std::filesystem::remove(path);
   CHECK(e.pg() && e.pg()->wires.size() == 3 && e.pg()->vias.size() == 8 && e.pg()->nets.size() == 2);
-  CHECK(e.pg() && same(e.pg()->wires[0].box, pg->wires[0].box) && e.pg()->via_defs.size() == pg->via_defs.size());
+  CHECK(e.pg() && same(e.pg()->wires[0].box, pg->wires[0].box));
+  CHECK(e.via_types() && std::ranges::equal(e.via_types()->all(), d.via_types()->all()));
   CHECK(e.routing_layers()[1].eol_spacing == 260 && e.routing_layers()[0].min_area == L[0].min_area);
 
   // Missing rules are reported.
@@ -841,6 +992,8 @@ int main() {
       {"routing_blockages", test_routing_blockages},
       {"soft_blockages", test_soft_blockages},
       {"via_default", test_via_default},
+      {"via_types", test_via_types},
+      {"via_rules", test_via_rules},
       {"pg_network", test_pg_network},
       {"obstructions", test_obstructions},
       {"flow_on_sample", test_flow_on_sample},

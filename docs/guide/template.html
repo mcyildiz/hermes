@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hermes user guide</title>
+<meta name="claude:search" content="User guide and command reference for Hermes, a placement, routing and timing engine for chip design. Search every command, option, key and message as you type, or ask Claude a question that is answered from the guide. Dark blue search header, white text with a contents list. Also: manual, documentation, help, cheat sheet.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@700&family=Red+Hat+Mono:wght@400;500&family=Red+Hat+Text:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#070f26);--ink:light-dark(#13203d,#e4e9f5);--dim:light-dark(#55607a,#a3aecb);--line:light-dark(#d5dbe8,#24325a);--code:light-dark(#eef1f8,#111d42);--acc:light-dark(#c50d53,#ff6fa3);--band:#0b1f4b;--hit:light-dark(#ffd9e7,#5b1838)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:150px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Red Hat Text",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Red Hat Display",system-ui,sans-serif;line-height:1.15;text-wrap:balance}
+header{background:var(--band);color:#fff;padding:32px max(4vw,16px) 0}
+h1{font-size:clamp(32px,5vw,46px);margin:0 0 6px}
+header p{margin:0;color:#c6d1ee;max-width:66ch}
+.bar{position:sticky;top:0;z-index:5;background:var(--band);padding:16px max(4vw,16px) 18px}
+form{display:flex;gap:10px;max-width:900px}
+input{flex:1;height:48px;font:16px "Red Hat Text",system-ui,sans-serif;padding:0 14px;border:2px solid #fff;border-radius:6px;background:#fff;color:#13203d}
+input::placeholder{color:#5b6680}
+button{font:600 16px "Red Hat Text",system-ui,sans-serif;min-height:44px;padding:0 18px;border:0;border-radius:6px;background:#e0115f;color:#fff;cursor:pointer}
+:focus-visible{outline:3px solid #ff8fb8;outline-offset:2px}
+#hint{margin:8px 0 0;font-size:14px;color:#c6d1ee}
+#out{display:none;position:absolute;left:max(4vw,16px);right:max(4vw,16px);max-width:900px;top:76px;max-height:min(68vh,640px);overflow:auto;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;box-shadow:0 14px 40px #0006}
+#out.on{display:block}
+#res a{display:block;padding:10px 16px;border-bottom:1px solid var(--line);color:inherit;text-decoration:none}
+#res a:hover,#res a.cur{background:var(--code)}
+#res b{font-weight:600}#res i{font-style:normal;color:var(--dim);font-size:14px;margin-left:8px}
+#res span{display:block;font-size:14px;color:var(--dim);overflow-wrap:anywhere}
+#res p{margin:0;padding:14px 16px}
+mark{background:var(--hit);color:inherit;border-radius:2px}
+#ans{display:none;padding:16px;border-bottom:1px solid var(--line)}
+#ans.on{display:block}#ans h2{font-size:18px;margin:0 0 6px;padding:0;border:0}#ans p,#ans ul,#ans ol{margin:0 0 10px;max-width:72ch}
+#ans small{color:var(--dim);font-size:13px}#ans button{min-height:44px;background:var(--code);color:var(--ink);font-size:14px;margin-right:8px}
+.wrap{display:grid;grid-template-columns:230px minmax(0,1fr);gap:48px;max-width:1240px;margin:0 auto;padding:0 max(2vw,16px) 80px}
+nav{position:sticky;top:130px;align-self:start;max-height:calc(100vh - 150px);overflow:auto;padding:28px 0;font-size:15px}
+nav a{display:block;padding:5px 0;color:var(--dim);text-decoration:none}nav a:hover,nav a.on{color:var(--acc)}
+main{padding-top:12px}
+main>*{max-width:76ch}main>.scroll,main>pre,main>.cmd,main>.flow{max-width:none}
+h2{font-size:31px;margin:56px 0 12px;padding-top:20px;border-top:3px solid var(--ink)}
+h3{font-size:20px;margin:34px 0 8px}
+main>h2:first-of-type{margin-top:24px}
+a{color:var(--acc)}
+code,pre{font-family:"Red Hat Mono",ui-monospace,Menlo,monospace;font-size:.92em}
+code{background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+pre{position:relative;background:var(--code);padding:14px 16px;border-radius:6px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;overflow-wrap:normal}
+.pre{position:relative}.pre pre{padding-right:86px}
+.pre button{position:absolute;right:6px;top:6px;min-height:36px;padding:0 12px;font-size:13px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
+.scroll{overflow-x:auto;margin:12px 0}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--dim)}th:empty{padding:0}
+.item{padding:14px 0;border-bottom:1px solid var(--line)}
+.item h4{margin:0;font:500 16px/1.4 "Red Hat Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.item h4 em{font-style:normal;color:var(--dim);font-weight:400}
+.item p{margin:4px 0 0;max-width:84ch}.item small{color:var(--dim);font-size:14px}
+.flash{animation:f 1.8s}@keyframes f{0%,40%{background:var(--hit)}}
+.flow{display:flex;flex-wrap:wrap;gap:8px;list-style:none;margin:20px 0;padding:0}
+.flow li{flex:1 1 130px;background:var(--band);color:#fff;border-radius:6px;padding:12px 14px;font-size:14px;line-height:1.35}
+.flow b{display:block;font:500 15px "Red Hat Mono",ui-monospace,monospace;margin-bottom:3px}
+.flow .o{background:#e0115f}
+footer{color:var(--dim);font-size:14px;border-top:1px solid var(--line);margin-top:48px;padding-top:14px}
+@media(max-width:860px){html{scroll-padding-top:150px}.wrap{display:block}nav{position:static;display:flex;gap:18px;overflow-x:auto;padding:14px 0;border-bottom:1px solid var(--line)}nav a{flex:none;padding:10px 0}}
+@media(max-width:600px){button{padding:0 13px}table{font-size:14px}h2{font-size:27px}}
+@media(prefers-reduced-motion:reduce){.flash{animation:none;background:var(--hit)}}
+</style></head><body>
+<header><h1>Hermes user guide</h1><p>Placement, global routing, timing and optimization, from the console or the GUI. Written for version @VER@.</p></header>
+<div class="bar"><form id="f" role="search"><input id="q" type="search" autocomplete="off" spellcheck="false" aria-label="Search the guide or ask a question" placeholder="Search, or ask a question"><button id="ask" hidden>Ask Claude</button></form>
+<p id="hint">Finds commands, options, keys and messages as you type. Press / to jump here.</p>
+<div id="out"><div id="ans" aria-live="polite"></div><div id="res"></div></div></div>
+<div class="wrap"><nav aria-label="Contents">@NAV@</nav><main>@BODY@<footer>Commands and options are taken from the program itself, version @VER@ (@DATE@).</footer></main></div>
+<script>{
+const $=i=>document.getElementById(i),q=$('q'),out=$('out'),res=$('res'),ans=$('ans'),main=document.querySelector('main');
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+// Copy buttons
+for(const p of main.querySelectorAll('pre')){const w=el('div','pre'),b=el('button','','Copy');b.type='button';p.replaceWith(w);w.append(p,b);
+ b.onclick=async()=>{try{await navigator.clipboard.writeText(p.textContent.trim());b.textContent='Copied'}catch{b.textContent='Select it'}setTimeout(()=>b.textContent='Copy',1500)}}
+// Index: one entry per section, command and option; table rows on their own, too
+const docs=[];let cur=null,h2='';
+const text=e=>e.innerText===undefined?e.textContent:e.textContent.replace(/\s+/g,' ').trim();
+const add=(id,title,kind,keys,body)=>{const d={id,title,kind,keys:(keys||'').toLowerCase(),body,t:title.toLowerCase()};docs.push(d);return d};
+for(const e of main.children){
+ if(e.tagName==='H2'||e.tagName==='H3'){if(e.tagName==='H2')h2=text(e);cur=add(e.id,text(e),e.tagName==='H2'?'Section':h2,e.getAttribute('k'),'')}
+ else if(e.classList.contains('item')){add(e.id,e.dataset.n,e.dataset.k,e.dataset.a,text(e.querySelector('p'))+' '+text(e.querySelector('h4')))}
+ else if(cur&&e.tagName!=='FOOTER'){const T=e.querySelector('table');
+  if(T){let i=0;for(const r of T.rows){if(!r.cells.length||r.parentNode.tagName==='THEAD')continue;r.id||=cur.id+'-r'+(++i);add(r.id,text(r.cells[0]),cur.title,'',[...r.cells].slice(1).map(text).join(' · '))}}
+  else cur.body+=' '+(e.querySelector('pre')||e).textContent.replace(/\s+/g,' ').trim()}}
+for(const d of docs)d.b=d.body.toLowerCase();
+const stop=new Set('a an the to of in on for is are do does how i my me can what which where when with and or it be from by hermes'.split(' '));
+const stem=w=>w.length>4?w.replace(/(ing|es|s|ed)$/,''):w;
+function find(s){s=s.toLowerCase().trim();let w=s.split(/[^a-z0-9_.*+=-]+/).filter(Boolean);const k=w.filter(x=>!stop.has(x));if(k.length)w=k;w=[...new Set(w.map(stem))];if(!w.length)return{w,r:[]};
+ const r=[];for(const d of docs){let sc=0,n=0;for(const x of w){let v=0;const ti=d.t.indexOf(x);
+   if(d.t===x)v=60;else if(ti===0)v=30;else if(ti>0)v=/[a-z0-9]/.test(d.t[ti-1])?12:24;
+   const ki=(' '+d.keys).indexOf(' '+x);if(ki>=0)v+=14;else if(d.keys.includes(x))v+=5;
+   const bi=d.b.indexOf(x);if(bi>=0)v+=/[a-z0-9]/.test(d.b[bi-1]||' ')?2:6;
+   if(v)n++;sc+=v}
+  if(!n)continue;if(d.t===s||d.t.startsWith(s))sc+=50;else if(d.t.includes(s)||d.keys.includes(s))sc+=20;else if(d.b.includes(s))sc+=10;
+  if(d.kind==='debug option')sc*=.6;r.push([sc*(n/w.length)**2,n,d])}
+ r.sort((a,b)=>b[0]-a[0]);const top=r[0]?.[1]===w.length||r.some(x=>x[1]===w.length);
+ return{w,r:(top?r.filter(x=>x[1]===w.length):r).map(x=>x[2])}}
+function hl(e,s,w){const re=new RegExp('('+w.map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')','gi');s.split(re).forEach((p,i)=>p&&e.append(i%2?el('mark','',p):p))}
+function snip(d,w){let i=-1;for(const x of w){const k=d.b.indexOf(x);if(k>=0){i=k;break}}const a=Math.max(0,i-50);return(a?'… ':'')+d.body.slice(a,a+170)+(d.body.length>a+170?' …':'')}
+let sel=-1;
+function show(){const s=q.value;sel=-1;res.textContent='';if(!s.trim()){out.classList.toggle('on',ans.classList.contains('on'));return}
+ const{w,r}=find(s);for(const d of r.slice(0,30)){const a=el('a');a.href='#'+d.id;const b=el('b');hl(b,d.title,w);a.append(b,el('i','',d.kind));const p=el('span');hl(p,snip(d,w),w);a.append(p);res.append(a)}
+ if(!r.length)res.append(el('p','',$('ask').hidden?'Nothing in the guide matches. Try fewer or other words.':'Nothing in the guide matches these words. Ask Claude, or try fewer words.'));
+ out.classList.add('on')}
+function close(){out.classList.remove('on')}
+function go(id){const e=document.getElementById(id);if(!e)return;close();e.scrollIntoView({block:'start'});e.classList.remove('flash');void e.offsetWidth;e.classList.add('flash');try{history.replaceState(null,'','#'+id)}catch{}}
+document.addEventListener('click',e=>{const a=e.target.closest('a[href^="#"]');if(a){e.preventDefault();go(a.getAttribute('href').slice(1))}else if(!e.target.closest('.bar'))close()});
+q.addEventListener('input',()=>{ans.classList.remove('on');ctl?.abort();show();window.claude?.hot?.snapshot?.(()=>({q:q.value}))});
+q.addEventListener('focus',()=>{if(q.value.trim())out.classList.add('on')});
+q.addEventListener('keydown',e=>{const L=[...res.querySelectorAll('a')];if(e.key==='ArrowDown'||e.key==='ArrowUp'){if(!L.length)return;e.preventDefault();L[sel]?.classList.remove('cur');sel=(sel+(e.key==='ArrowDown'?1:-1)+L.length)%L.length;L[sel].classList.add('cur');L[sel].scrollIntoView({block:'nearest'})}else if(e.key==='Escape'){close();q.blur()}});
+document.addEventListener('keydown',e=>{if((e.key==='/'&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName))||(e.key==='k'&&(e.metaKey||e.ctrlKey))){e.preventDefault();q.focus();q.select()}});
+// Ask Claude: the whole guide goes along, so the answer comes from it
+let sample=null,ctl=null;
+const guide=()=>docs.map(d=>`[#${d.id}] ${d.kind} | ${d.title}\n${d.body}`).join('\n');
+const rules=`You answer questions about Hermes, a chip placement, routing and timing tool, for an experienced physical design engineer. Use only the guide below. Give the command or option first, in a code block if it is something to type, then at most a few short sentences. Never invent a command, option or argument: if the guide does not cover the question, say so and name the closest section. Cite entries you used as [#id] exactly as written in the guide. Plain Markdown: paragraphs, lists, code. No headings, no tables.`;
+function inline(e,s){for(const p of s.split(/(`[^`]+`|\*\*[^*]+\*\*|\[#[\w-]+\](?:\(#[\w-]+\))?)/)){let m;if(!p)continue;if(p[0]==='`'&&p.length>1)e.append(el('code','',p.slice(1,-1)));else if(p.startsWith('**')&&p.length>4)e.append(el('b','',p.slice(2,-2)));
+  else if(m=p.match(/^\[#([\w-]+)\]/)){const d=docs.find(x=>x.id===m[1]);if(d){const a=el('a','',d.title);a.href='#'+d.id;e.append(a)}}else e.append(p)}}
+function render(box,s){box.textContent='';let L=null;const parts=s.split(/```[^\n]*\n?/);parts.forEach((t,i)=>{if(i%2){box.append(el('pre','',t.trimEnd()));L=null;return}
+  for(const l of t.split('\n')){if(!l.trim()){L=null;continue}const m=l.match(/^\s*([-*]|\d+\.)\s+(.*)/);if(m){const tag=/\d/.test(m[1])?'OL':'UL';if(L?.tagName!==tag){L=el(tag);box.append(L)}const li=el('li');inline(li,m[2]);L.append(li)}else{L=null;const p=el('p');inline(p,l.replace(/^#+\s*/,''));box.append(p)}}})}
+async function ask(){const s=q.value.trim();if(!s||!sample)return;ctl?.abort();const c=ctl=new AbortController();show();
+ ans.textContent='';ans.classList.add('on');out.classList.add('on');out.scrollTop=0;const h=el('h2','',s),b=el('div'),f=el('div'),x=el('button','','Stop');x.type='button';x.onclick=()=>{c.abort();x.remove()};b.append(el('p','','Reading the guide…'));f.append(x);ans.append(h,b,f);
+ const done=()=>{x.remove();f.append(el('small','','Written by Claude from this guide. The links lead to the source.'))};
+ try{const r=await sample(rules+'\n\n<guide>\n'+guide()+'\n</guide>\n\nQuestion: '+s,{signal:c.signal,onText:({text})=>{if(ctl===c&&!c.signal.aborted)render(b,text)}});if(ctl!==c)return;render(b,r.text);done()}
+ catch(e){if(ctl!==c||c.signal.aborted){if(ctl===c&&b.textContent==='Reading the guide…')b.textContent='Stopped.';return}x.remove();b.textContent='';
+  b.append(el('p','',e?.code==='rate_limited'?'Claude is busy or your usage limit is reached. Try again in a while; the search results below still work.':e?.code==='not_granted'?'This page was not allowed to ask Claude. The search results below still work.':'Claude did not answer. Try again; the search results below still work.'));if(e?.code==='not_granted'){sample=null;$('ask').hidden=true}}}
+$('f').addEventListener('submit',e=>{e.preventDefault();const L=[...res.querySelectorAll('a')];if(sel>=0&&L[sel]&&e.submitter!==$('ask')){L[sel].click();return}
+ if(sample)ask();else L[0]?.click()});
+(async()=>{try{sample=await window.claude?.use?.('sample')||null}catch{}if(sample){$('ask').hidden=false;$('hint').textContent='Results appear as you type. Enter asks Claude, which answers from this guide. Press / to jump here.'}})();
+// Contents: mark the current section
+const links=[...document.querySelectorAll('nav a')],hs=[...main.querySelectorAll('h2')];let tick=0;
+const spy=()=>{tick=0;const c=hs.filter(h=>h.getBoundingClientRect().top<200).pop()||hs[0];for(const a of links)a.classList.toggle('on',a.hash==='#'+c.id)};
+addEventListener('scroll',()=>{tick||=requestAnimationFrame(spy)},{passive:true});spy();
+const at=()=>{const i=location.hash.slice(1);if(i)go(i)};addEventListener('hashchange',at);at();
+const boot=d=>{if(d?.q){q.value=d.q}};window.claude?.hot?.ready?window.claude.hot.ready(boot):boot(window.claude?.hot?.data);
+}</script></body></html>

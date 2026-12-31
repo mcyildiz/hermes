@@ -134,6 +134,49 @@ class MinHeap {
   std::vector<std::uint64_t> v_;
 };
 
+/// Sets of layers. Where there are many of them they are stored in as many
+/// words as the design's layers need (one up to 32 layers).
+constexpr std::size_t mask_words(std::size_t layers) { return (layers + 31) / 32; }
+inline void set_layer(std::uint32_t* words, int layer) { words[layer / 32] |= std::uint32_t{1} << (layer % 32); }
+class LayerBits {
+ public:
+  LayerBits() = default;
+  LayerBits(const std::uint32_t* words, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) w_[i / 2] |= std::uint64_t{words[i]} << (32 * (i % 2));
+  }
+  static LayerBits lowest_only() {
+    LayerBits b;
+    b.w_[0] = 1;
+    return b;
+  }
+  void set(std::size_t l) { w_[l / 64] |= std::uint64_t{1} << (l % 64); }
+  bool has(std::size_t l) const { return (w_[l / 64] >> (l % 64) & 1) != 0; }
+  bool any() const {
+    std::uint64_t a = 0;
+    for (std::uint64_t w : w_) a |= w;
+    return a != 0;
+  }
+  // These two only if there is any.
+  std::size_t lowest() const {
+    std::size_t i = 0;
+    while (w_[i] == 0) ++i;
+    return 64 * i + static_cast<std::size_t>(std::countr_zero(w_[i]));
+  }
+  std::size_t highest() const {
+    std::size_t i = kWords - 1;
+    while (w_[i] == 0) --i;
+    return 64 * i + 63 - static_cast<std::size_t>(std::countl_zero(w_[i]));
+  }
+  LayerBits& operator|=(const LayerBits& o) {
+    for (std::size_t i = 0; i < kWords; ++i) w_[i] |= o.w_[i];
+    return *this;
+  }
+
+ private:
+  static constexpr std::size_t kWords = (kMaxRoutingLayers + 63) / 64;
+  std::array<std::uint64_t, kWords> w_{};
+};
+
 /// Per-thread search scratch, sized to the largest grid seen. Stamps avoid
 /// clearing arrays between searches.
 struct Scratch {
@@ -146,7 +189,7 @@ struct Scratch {
   std::vector<int> local;
   std::vector<float> depth;           // way from the driver, GCells: of the nodes of a tree with NetCrit
   std::vector<std::int8_t> lmin, lmax;  // via computation
-  std::vector<std::uint32_t> lmask;     // a net's layers per GCell
+  std::vector<LayerBits> lmask;         // a net's layers per GCell
   std::uint32_t ns = 0, es = 0xffffffffu, ms = 0;
   MinHeap heap;
   std::vector<int> uf;
@@ -161,7 +204,7 @@ struct Scratch {
       depth.assign(nodes, 0.0f);
       lmin.assign(nodes, 0);
       lmax.assign(nodes, 0);
-      lmask.assign(nodes, 0);
+      lmask.assign(nodes, {});
       ns = ms = 0;
     }
     if (estamp.size() < edges) {
@@ -229,13 +272,14 @@ std::uint64_t pin_key(std::span<const int> nodes) {
 
 /// The layers a net has to stay on (Net::min_layer, max_layer).
 struct LayerRange {
-  int lo = 0, hi = 255;
-  bool open() const { return lo == 0 && hi == 255; }
+  static constexpr int kTop = kMaxRoutingLayers - 1;  // no limit
+  int lo = 0, hi = kTop;
+  bool open() const { return lo == 0 && hi == kTop; }
   bool has(int l) const { return l >= lo && l <= hi; }
 };
 LayerRange layer_range(const Design& d, Id net) {
   const Net& n = d.nets()[static_cast<std::size_t>(net)];
-  return {std::max<int>(n.min_layer, 0), n.max_layer < 0 ? 255 : n.max_layer};
+  return {std::max<int>(n.min_layer, 0), n.max_layer < 0 ? LayerRange::kTop : int{n.max_layer}};
 }
 
 /// Key of a net's exact pin positions; its low 16 bits are the layers it has to stay on.
@@ -462,7 +506,7 @@ struct GlobalRouter::State {
     struct Block {
       std::array<std::uint32_t, kBlock + 1> begin{};
       std::vector<int> nodes;
-      std::vector<std::uint32_t> masks;  // as nodes, or empty: all 1
+      std::vector<std::uint32_t> masks;  // mask_words() per node, or empty: the lowest layer for all
     };
     std::vector<Block> blocks;
   } pins;
@@ -1510,8 +1554,10 @@ NetTree timing_tree(const RouteGraph& g, std::span<const int> nodes, const NetCr
   return t;
 }
 
-/// The layers (as bits) of the pins in a net's pin GCell i (pin_masks()).
-inline std::uint32_t mask_of(std::span<const std::uint32_t> masks, std::size_t i) { return masks.empty() ? 1u : masks[i]; }
+/// The layers of the pins in a net's pin GCell i (pin_masks()), of `layers`.
+inline LayerBits mask_of(std::span<const std::uint32_t> masks, std::size_t i, std::size_t layers) {
+  return masks.empty() ? LayerBits::lowest_only() : LayerBits(masks.data() + i * mask_words(layers), mask_words(layers));
+}
 
 /// Layers for the edges of one net, chosen together: dynamic programming over
 /// the net's tree, from the leaves to a root pin. At each GCell a net needs
@@ -1556,7 +1602,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
   thread_local std::vector<std::pair<int, int>> ends;
   thread_local std::vector<int> deg, order, up, run, run_len, where;
   thread_local std::vector<std::uint8_t> tree;
-  thread_local std::vector<std::uint32_t> pin;  // layers of the pins there
+  thread_local std::vector<LayerBits> pin;  // layers of the pins there
   sc.next_marks();
   where.clear();
   adj.clear();
@@ -1580,9 +1626,9 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
     for (int n : {la, lb}) adj[at(n)][at(deg[at(n)]++)] = static_cast<int>(i);
   }
   const std::size_t N = deg.size();
-  pin.assign(N, 0);
+  pin.assign(N, {});
   for (std::size_t i = 0; i < pins.size(); ++i)
-    if (sc.mstamp[at(pins[i])] == sc.ms) pin[at(sc.local[at(pins[i])])] = mask_of(masks, i);
+    if (sc.mstamp[at(pins[i])] == sc.ms) pin[at(sc.local[at(pins[i])])] = mask_of(masks, i, L);
 
   // Breadth first from a pin: `up` is the edge to the parent (-1: a root).
   // An edge that closes a loop is not in the tree and gets its layer last.
@@ -1620,7 +1666,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
     }
   };
   for (std::size_t v = 0; v < N; ++v)
-    if (pin[v] && up[v] == -2) grow(static_cast<int>(v));
+    if (pin[v].any() && up[v] == -2) grow(static_cast<int>(v));
   for (std::size_t v = 0; v < N; ++v)
     if (up[v] == -2) grow(static_cast<int>(v));
 
@@ -1645,16 +1691,15 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
 
   // pass[l]: overflow that a via through layer l at node v would cause, where
   // the net has no wire on l. False if there is none on any layer.
-  std::array<float, 32> pass{}, upto{};  // upto[l]: sum of pass below l
-  const std::size_t P = std::min<std::size_t>(L, pass.size());
+  std::array<float, kMaxRoutingLayers> pass, upto;  // set below L by passes(). upto[l]: sum of pass below l
   auto passes = [&](int v) {
     const int n = where[at(v)];
     float sum = 0.0f;
-    for (std::size_t l = 0; l < P; ++l) {
+    for (std::size_t l = 0; l < L; ++l) {
       upto[l] = sum;
       pass[l] = 0.0f;
       const int layer = static_cast<int>(l);
-      if (g.stack_tracks(layer) <= 0.0f || (pin[at(v)] >> l & 1)) continue;  // a pin's metal is there anyway
+      if (g.stack_tracks(layer) <= 0.0f || pin[at(v)].has(l)) continue;  // a pin's metal is there anyway
       const int own = std::binary_search(stacks.begin(), stacks.end(), static_cast<std::uint32_t>(n) * static_cast<std::uint32_t>(L) + static_cast<std::uint32_t>(l));
       g.for_each_edge_at(layer, n, [&](std::uint32_t e) {
         std::int32_t use = g.layer_use(layer, e);
@@ -1698,7 +1743,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
     if (own)
       for (int l : *own) mine[l] = std::numeric_limits<float>::max();
     const bool passing = passes(v);
-    if (own && kids == 1 && !pin[at(v)]) {
+    if (own && kids == 1 && !pin[at(v)].any()) {
       // A wire passing through or turning: the child's cheapest layer, plus
       // the vias from there. Sweeps up, then down.
       const float* const m = kid[0];
@@ -1713,7 +1758,7 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
         float c = kFar;
         std::uint8_t f = 0;
         for (std::size_t q = 0, l = first; q < L; ++q, l = static_cast<std::size_t>(static_cast<int>(l) + dir)) {
-          const float here = m[l], through = c + (l < P ? pass[l] : 0.0f);
+          const float here = m[l], through = c + pass[l];
           if (c < best[l]) best[l] = c, from[l] = f;
           if (here <= through) c = here + 1.0f, f = static_cast<std::uint8_t>(l);
           else c = through + 1.0f;
@@ -1731,8 +1776,8 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
       continue;
     }
     // Down to the lowest pin and up to the highest.
-    const std::size_t first_max = pin[at(v)] ? static_cast<std::size_t>(std::countr_zero(pin[at(v)])) + 1 : L;
-    const std::size_t top = pin[at(v)] ? static_cast<std::size_t>(31 - std::countl_zero(pin[at(v)])) : 0;
+    const std::size_t first_max = pin[at(v)].any() ? pin[at(v)].lowest() + 1 : L;
+    const std::size_t top = pin[at(v)].any() ? pin[at(v)].highest() : 0;
     for (std::size_t lo = 0; lo < first_max; ++lo) {
       std::array<float, 4> m{kFar, kFar, kFar, kFar};
       std::array<std::size_t, 4> on{L, L, L, L};  // the layer of m
@@ -1744,20 +1789,21 @@ void choose_layers(const RouteGraph& g, Scratch& sc, const GlobalRouterOptions& 
         }
         if (hi < top) continue;
         // The layers in between that no wire is on.
-        std::uint32_t wired = 0;
-        const auto inner = [&](std::size_t l) { return l > lo && l < hi && l < P; };
-        if (passing && hi > lo + 1 && hi < P) {
+        const auto inner = [&](std::size_t l) { return l > lo && l < hi; };
+        const auto wired = [&](std::size_t l, std::size_t n) {  // by one of the first n
+          for (std::size_t k = 0; k < n; ++k)
+            if (on[k] == l) return true;
+          return false;
+        };
+        if (passing && hi > lo + 1) {
           sum += upto[hi] - upto[lo + 1];
           for (std::size_t k = 0; k < kids; ++k)
-            if (inner(on[k]) && !(wired >> on[k] & 1)) {
-              wired |= std::uint32_t{1} << on[k];
-              sum -= pass[on[k]];
-            }
+            if (inner(on[k]) && !wired(on[k], k)) sum -= pass[on[k]];
         }
         if (own) {
           for (int l : *own) {
             if (static_cast<std::size_t>(l) < lo || static_cast<std::size_t>(l) > hi) continue;
-            const float c = passing && inner(at(l)) && !(wired >> l & 1) ? sum - pass[at(l)] : sum;
+            const float c = passing && inner(at(l)) && !wired(at(l), kids) ? sum - pass[at(l)] : sum;
             if (c < mine[l]) {
               mine[l] = c;
               ml[l] = static_cast<std::uint8_t>(lo);
@@ -1865,10 +1911,11 @@ int pin_layer(const GlobalRouter::State& s, const Design& d, Id p) {
 /// pin_masks() of a net with kept wires: those count like pins, on their layer.
 std::span<const std::uint32_t> held_masks(const GlobalRouter::State& s, const Design& d, Id net, const Held& h, std::span<const int> pins) {
   thread_local std::vector<std::uint32_t> mask;
-  mask.assign(pins.size(), 0);
+  const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+  mask.assign(pins.size() * words, 0);
   const auto set = [&](int node, int layer) {
     const auto it = std::lower_bound(pins.begin(), pins.end(), node);
-    if (it != pins.end() && *it == node) mask[static_cast<std::size_t>(it - pins.begin())] |= std::uint32_t{1} << std::min(layer, 31);
+    if (it != pins.end() && *it == node) set_layer(mask.data() + static_cast<std::size_t>(it - pins.begin()) * words, layer);
   };
   for (Id p : d.net_pins(net)) {
     const auto [x, y] = s.g.grid().bin_of(pin_location(d, p));
@@ -1887,18 +1934,20 @@ std::span<const std::uint32_t> pin_masks(const GlobalRouter::State& s, const Des
   if (const std::size_t n = static_cast<std::size_t>(net); n / kB < s.pins.blocks.size()) {
     const auto& b = s.pins.blocks[n / kB];
     if (b.masks.empty()) return {};
-    return {b.masks.data() + b.begin[n % kB], b.masks.data() + b.begin[n % kB + 1]};
+    const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+    return {b.masks.data() + b.begin[n % kB] * words, b.masks.data() + b.begin[n % kB + 1] * words};
   }
   const auto layer = [&](Id p) { return pin_layer(s, d, p); };
   bool high = false;
   for (Id p : d.net_pins(net)) high = high || layer(p) > 0;
   if (!high) return {};
   thread_local std::vector<std::uint32_t> mask;
-  mask.assign(pins.size(), 0);
+  const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+  mask.assign(pins.size() * words, 0);
   for (Id p : d.net_pins(net)) {
     const auto [x, y] = s.g.grid().bin_of(pin_location(d, p));
     const auto it = std::lower_bound(pins.begin(), pins.end(), s.g.node(x, y));
-    if (it != pins.end() && *it == s.g.node(x, y)) mask[static_cast<std::size_t>(it - pins.begin())] |= std::uint32_t{1} << std::min(layer(p), 31);
+    if (it != pins.end() && *it == s.g.node(x, y)) set_layer(mask.data() + static_cast<std::size_t>(it - pins.begin()) * words, layer(p));
   }
   return mask;
 }
@@ -1939,6 +1988,10 @@ void cache_pins(GlobalRouter::State& s, const Design& d, std::size_t nn) {
   par::parallel_for_each(0, blocks.size(), [&](std::size_t k) {
     Cache::Block& b = blocks[k];
     std::vector<int> pins;
+    const std::size_t words = mask_words(static_cast<std::size_t>(s.g.num_layers()));
+    const auto fill = [&] {  // those without any so far: the lowest layer
+      for (std::size_t k = b.masks.size(); k < b.nodes.size() * words; ++k) b.masks.push_back(k % words == 0);
+    };
     bool high = false;
     for (std::size_t i = 0; i < Cache::kBlock; ++i) {
       const std::size_t n = k * Cache::kBlock + i;
@@ -1947,11 +2000,11 @@ void cache_pins(GlobalRouter::State& s, const Design& d, std::size_t nn) {
         const auto m = pin_masks(s, d, static_cast<Id>(n), pins);
         if (!m.empty() && !high) {
           high = true;
-          b.masks.assign(b.nodes.size(), 1);
+          fill();
         }
         b.nodes.insert(b.nodes.end(), pins.begin(), pins.end());
         if (high) {
-          if (m.empty()) b.masks.resize(b.nodes.size(), 1);
+          if (m.empty()) fill();
           else b.masks.insert(b.masks.end(), m.begin(), m.end());
         }
       }
@@ -1994,9 +2047,9 @@ std::uint32_t net_vias(const RouteGraph& g, Scratch& sc, std::span<const int> pi
   }
   if (!edges.empty())
     for (std::size_t i = 0; i < pins.size(); ++i) {
-      const std::uint32_t m = mask_of(masks, i);
-      touch(pins[i], std::countr_zero(m));
-      touch(pins[i], 31 - std::countl_zero(m));
+      const LayerBits m = mask_of(masks, i, static_cast<std::size_t>(g.num_layers()));
+      touch(pins[i], static_cast<int>(m.lowest()));
+      touch(pins[i], static_cast<int>(m.highest()));
     }
   std::uint32_t v = 0;
   for (int n : touched) {
@@ -2022,10 +2075,10 @@ void net_stacks(const RouteGraph& g, Scratch& sc, std::span<const int> pins, std
     const std::size_t ni = static_cast<std::size_t>(n);
     if (sc.mstamp[ni] != sc.ms) {
       sc.mstamp[ni] = sc.ms;
-      sc.lmask[ni] = 0;
+      sc.lmask[ni] = {};
       touched.push_back(n);
     }
-    if (l < 32) sc.lmask[ni] |= std::uint32_t{1} << l;
+    sc.lmask[ni].set(static_cast<std::size_t>(l));
   };
   for (std::size_t i = 0; i < edges.size(); ++i) {
     const int l = layers[i] == kNoLayer ? g.layers_of(edges[i]).front() : layers[i];
@@ -2034,15 +2087,14 @@ void net_stacks(const RouteGraph& g, Scratch& sc, std::span<const int> pins, std
     touch(b, l);
   }
   for (std::size_t i = 0; i < pins.size(); ++i) {
-    const std::uint32_t m = mask_of(masks, i);
-    touch(pins[i], std::countr_zero(m));
+    const LayerBits m = mask_of(masks, i, static_cast<std::size_t>(g.num_layers()));
+    touch(pins[i], static_cast<int>(m.lowest()));
     sc.lmask[static_cast<std::size_t>(pins[i])] |= m;
   }
-  const int L = std::min(g.num_layers(), 32);
   for (int n : touched) {
-    const std::uint32_t m = sc.lmask[static_cast<std::size_t>(n)];
-    for (int l = std::countr_zero(m) + 1, top = 31 - std::countl_zero(m); l < std::min(top, L); ++l)
-      if (!(m >> l & 1) && g.stack_tracks(l) > 0.0f)
+    const LayerBits& m = sc.lmask[static_cast<std::size_t>(n)];
+    for (int l = static_cast<int>(m.lowest()) + 1, top = static_cast<int>(m.highest()); l < top; ++l)
+      if (!m.has(static_cast<std::size_t>(l)) && g.stack_tracks(l) > 0.0f)
         out.push_back(static_cast<std::uint32_t>(n) * static_cast<std::uint32_t>(g.num_layers()) + static_cast<std::uint32_t>(l));
   }
   std::sort(out.begin(), out.end());

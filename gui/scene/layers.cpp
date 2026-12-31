@@ -51,7 +51,7 @@ LayerSet::LayerSet() {
 void LayerSet::set_metals(const LayerStack& stack) {
   std::vector<DisplayLayer> old(layers_.begin() + kFirstMetal, layers_.end());
   layers_.resize(kFirstMetal);
-  const int n = std::min(stack.num_layers(), kMaxLayers - kFirstMetal);
+  const int n = stack.num_layers();  // checked where the design got them
   for (int i = 0; i < n; ++i) {
     const LayerInfo& li = stack.layers[static_cast<std::size_t>(i)];
     DisplayLayer l{li.name, LayerKind::Metal, metal_color(i), false, true, true, i, "Routing"};
@@ -76,10 +76,15 @@ int LayerSet::find(std::string_view name) const {
   return -1;
 }
 
-std::uint32_t LayerSet::visible_mask() const {
-  std::uint32_t m = 0;
-  for (int i = 0; i < size() && i < kMaxLayers; ++i)
-    if (layers_[static_cast<std::size_t>(i)].visible) m |= 1u << i;
+LayerSet::Mask LayerSet::visible_mask() const {
+  Mask m;
+  for (std::size_t i = 0; i < layers_.size(); ++i) m[i] = layers_[i].visible;
+  return m;
+}
+
+LayerMask LayerSet::visible_metals() const {
+  LayerMask m;
+  for (std::size_t i = kFirstMetal; i < layers_.size(); ++i) m[i - kFirstMetal] = layers_[i].visible;
   return m;
 }
 

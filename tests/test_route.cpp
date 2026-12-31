@@ -3052,6 +3052,67 @@ void test_connected_by_place() {
   CHECK(tried > 10 && all_on_wires > 0 && usage_consistent(d, r) && bits_right(d, r));
 }
 
+// As many routing layers as hermes takes, with pins and nets on high ones; one
+// more is an error that says so.
+void test_many_layers() {
+  const auto with_layers = [](int count) {
+    Design d = make(1500);
+    std::vector<RoutingLayer> ls;
+    for (int i = 0; i < count; ++i) ls.push_back({"M" + std::to_string(i + 1), i % 2 == 0 ? LayerDir::Horizontal : LayerDir::Vertical, 900, 450, 450});
+    d.set_routing_layers(ls);
+    return d;
+  };
+  std::string error;
+  try {
+    with_layers(kMaxRoutingLayers + 1);
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  CHECK(error.find(std::to_string(kMaxRoutingLayers + 1)) != std::string::npos && error.find("up to " + std::to_string(kMaxRoutingLayers)) != std::string::npos);
+  for (int count : {31, 32, 33, 64, 65, kMaxRoutingLayers}) {
+    Design d = with_layers(count);
+    const int top = count - 1;
+    auto shapes = std::make_shared<PinShapes>();
+    for (int l : {0, 0, 0, 1, top / 2, top}) {
+      const PinShapes::Box b{-400, -400, 400, 400, l};
+      shapes->add({&b, 1});
+    }
+    d.set_pin_shapes(shapes);
+    for (Id p = 0; p < static_cast<Id>(d.num_pins()); ++p) d.set_pin_shape(p, p % 6);
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 5) d.set_net_layers(n, top - 1, top);
+    d.set_tracking(true);
+    d.flush();
+    GlobalRouterOptions o = opts();
+    o.grid_x = o.grid_y = 24;
+    GlobalRouter r(o);
+    r.attach(d);
+    r.route(d);
+    CHECK(usage_consistent(d, r) && open_nets(d, r, "a route on many layers") == 0);
+    std::size_t high = 0, on = 0;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 5)
+      for (std::uint8_t l : r.net_layers(n)) ++high, on += l >= top - 1;
+    // Not all: over more than a hundred layers the vias of a short wire cost more than leaving the range.
+    CHECK(high > 100 && on * 10 > high * 8 && int{d.net(0).max_layer} == top);
+    // Fixed wires on the top layers.
+    std::vector<Id> some;
+    std::map<Id, std::vector<std::array<Dbu, 5>>> was;
+    for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 5)
+      if (r.has_wires(n)) some.push_back(n), was[n] = real_wires(d, r, n);
+    r.set_wire_status(d, some, WireStatus::Fixed);
+    for (Id i = 0; i < 100; ++i) d.move_cell(i, d.cell(i + 700).loc);
+    d.flush();
+    r.update(d);
+    std::size_t bad = 0;
+    for (const auto& [n, w] : was) bad += wires_with(r, n, WireStatus::Fixed) != w;
+    CHECK(bad == 0 && usage_consistent(d, r) && bits_right(d, r) && open_nets(d, r, "moves on many layers") == 0);
+    const auto s = r.shapes(d);
+    std::size_t up = 0;
+    for (Id n : some)
+      for (const auto w : s->wires(n)) up += w.layer == top && w.vertical == (s->stack().layers[w.layer].dir == LayerDir::Vertical);
+    CHECK(up > 0);
+  }
+}
+
 // Wires longer than one record holds are one wire everywhere.
 void test_long_wires() {
   const std::int32_t m = PackedWire::kMaxLength;
@@ -3528,6 +3589,7 @@ int main(int argc, char** argv) {
       {"fixed_wires", test_fixed_wires},
       {"partly_fixed_nets", test_partly_fixed_nets},
       {"connected_by_place", test_connected_by_place},
+      {"many_layers", test_many_layers},
       {"long_wires", test_long_wires},
       {"wire_widths", test_wire_widths},
       {"shapes_match_routes", test_shapes_match_routes},

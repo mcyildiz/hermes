@@ -1,5 +1,8 @@
 #include "hermes/route/route_graph.hpp"
 
+#include <stdexcept>
+#include <limits>
+#include <format>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -13,6 +16,10 @@ RouteGraph::RouteGraph(const Design& d, const BinGrid& grid, const RouteUsageOpt
   nh_ = static_cast<std::uint32_t>(std::max(0, nx_ - 1) * ny_);
   nv_ = static_cast<std::uint32_t>(nx_ * std::max(0, ny_ - 1));
   const int L = stack_.num_layers();
+  check_layer_count(L);
+  // The router numbers a layer in a GCell with 32 bits.
+  if (static_cast<long long>(nx_) * ny_ * std::max(1, L) > std::numeric_limits<std::uint32_t>::max())
+    throw std::runtime_error(std::format("{} x {} GCells with {} layers are too many for the router: take larger GCells (gr.user.gcell_rows)", nx_, ny_, L));
   for (int l = 0; l < L; ++l) {
     const LayerInfo& li = stack_.layers[static_cast<std::size_t>(l)];
     if (!li.routable) continue;

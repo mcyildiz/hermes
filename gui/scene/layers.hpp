@@ -12,11 +12,13 @@
 // layers, vias, the grid, the tracks, PG and obstructions start hidden.
 
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "hermes/db/layer_limits.hpp"
 #include "hermes/route/route_usage.hpp"
 
 namespace hermes::gui {
@@ -40,10 +42,11 @@ struct DisplayLayer {
 
 class LayerSet {
  public:
-  static constexpr int kMaxLayers = 32;  ///< Fits the renderer's 32-bit visibility mask.
   // Fixed layer ids.
   static constexpr int kDie = 0, kRows = 1, kStdCells = 2, kFixedCells = 3, kMacros = 4, kIoPins = 5,
                        kPins = 6, kVias = 7, kGcellGrid = 8, kTracks = 9, kWires = 10, kPg = 11, kObs = 12, kFirstMetal = 13;
+  static constexpr int kMaxLayers = kFirstMetal + kMaxRoutingLayers;
+  using Mask = std::bitset<kMaxLayers>;  ///< Bit i: display layer i.
 
   LayerSet();
   /// Rebuilds the metal layers from a layer stack. New ones start hidden;
@@ -63,7 +66,9 @@ class LayerSet {
     const auto& l = layers_[static_cast<std::size_t>(i)];
     return l.visible && l.selectable && l.can_select;
   }
-  std::uint32_t visible_mask() const;
+  Mask visible_mask() const;
+  /// Of the routing layers only.
+  LayerMask visible_metals() const;
   /// Wires and vias are drawn and picked (on their own layers' terms). Off:
   /// the layers stay on for the overflow view and the tracks.
   bool wires_on() const { return visible(kWires); }

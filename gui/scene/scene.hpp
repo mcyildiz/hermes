@@ -18,6 +18,7 @@
 // corner), in DBU. A float holds integers exactly up to 2^24 DBU (8.4 mm at
 // 2000 DBU/um); beyond that positions round to 2+ DBU, invisible on screen.
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -34,31 +35,33 @@ namespace hermes::gui {
 
 /// One rectangle / segment / marker as the GPU gets it (20 bytes).
 ///  Rect:    (x0, y0) - (x1, y1).
-///  Segment: from (x0, y0) to (x1, y1), drawn at its wire width (style bits
-///           12-31) but at least DrawStyle::line_px pixels wide.
+///  Segment: from (x0, y0) to (x1, y1), drawn at its wire width (in the style)
+///           but at least DrawStyle::line_px pixels wide.
 ///  Marker:  centered at (x0, y0), x1 = half size in pixels.
 struct Instance {
   float x0, y0, x1, y1;
-  std::uint32_t style;  ///< Display layer (bits 0-7) | flags | wire width (see below).
+  std::uint32_t style;  ///< Display layer | flags | wire width (see below).
 };
 static_assert(sizeof(Instance) == 20);
 
 namespace style {
-inline constexpr std::uint32_t kLayerMask = 0xffu;
-inline constexpr std::uint32_t kMarker = 1u << 8;    ///< Pixel-sized marker at (x0, y0).
-inline constexpr std::uint32_t kFixed = 1u << 9;     ///< Fixed object (drawn hatched / dimmer).
-inline constexpr std::uint32_t kUnplaced = 1u << 10; ///< Location not meaningful yet.
-inline constexpr std::uint32_t kNdr = 1u << 11;      ///< Wire whose width is not its layer's default.
+/// The display layer takes the low bits, as many as LayerSet::kMaxLayers needs; the flags follow.
+inline constexpr int kLayerBits = std::bit_width(static_cast<unsigned>(LayerSet::kMaxLayers - 1));
+inline constexpr std::uint32_t kLayerMask = (1u << kLayerBits) - 1;
+inline constexpr std::uint32_t kMarker = 1u << kLayerBits;          ///< Pixel-sized marker at (x0, y0).
+inline constexpr std::uint32_t kFixed = 1u << (kLayerBits + 1);     ///< Fixed object (drawn hatched / dimmer).
+inline constexpr std::uint32_t kUnplaced = 1u << (kLayerBits + 2);  ///< Location not meaningful yet.
+inline constexpr std::uint32_t kNdr = 1u << (kLayerBits + 3);       ///< Wire whose width is not its layer's default.
 /// Rectangles only: metal that is not a signal wire, in its layer's color but
 /// filled with a pattern (wires are solid), at any size on screen.
-inline constexpr std::uint32_t kPgMetal = 1u << 12;   ///< Power/ground: wide diagonal stripes.
-inline constexpr std::uint32_t kObsMetal = 1u << 13;  ///< Obstruction: thin crossed lines.
-/// Wires carry their width in the top 20 bits (so an Instance stays 20 bytes):
+inline constexpr std::uint32_t kPgMetal = 1u << (kLayerBits + 4);   ///< Power/ground: wide diagonal stripes.
+inline constexpr std::uint32_t kObsMetal = 1u << (kLayerBits + 5);  ///< Obstruction: thin crossed lines.
+/// Wires carry their width in the bits above kNdr (so an Instance stays 20 bytes):
 /// in DBU, or in 1/256 DBU if the highest bit is set (an assumed width need not
 /// be whole). 0 = no width (die outline, rows, grid lines). The segment shader
 /// decodes it too.
-inline constexpr int kWidthShift = 12;
-inline constexpr std::uint32_t kFineWidth = 1u << 19;
+inline constexpr int kWidthShift = kLayerBits + 4;
+inline constexpr std::uint32_t kFineWidth = 1u << (31 - kWidthShift);
 inline constexpr std::uint32_t kMaxWidth = kFineWidth - 1;
 inline constexpr std::uint32_t make(int layer, std::uint32_t flags = 0) {
   return static_cast<std::uint32_t>(layer) | flags;
@@ -158,7 +161,7 @@ struct DetailOptions {
   /// Only nets with a non-default routing rule (Net::rule).
   bool only_ndr = false;
   /// Display layers whose wires are wanted (LayerSet::visible_mask()).
-  std::uint32_t layer_mask = 0xffffffffu;
+  LayerSet::Mask layer_mask = LayerSet::Mask().set();
   /// The router's routes; without them there are no wires or vias.
   std::shared_ptr<const RouteShapes> routes;
   /// Power/ground metal to include (layers of layer_mask only); null = none.
@@ -195,6 +198,8 @@ std::shared_ptr<Detail> build_detail(const Scene& scene, const DetailOptions& o)
 /// Wires of one net on all layers (for highlighting a selection), placed as
 /// in Detail.
 void net_wires(const RouteShapes& routes, Id net, const Scene& scene, std::vector<Instance>& wires);
+/// Which wire of the net is drawn as `w`; -1: none.
+int wire_index(const RouteShapes& routes, Id net, const Scene& scene, const Instance& w);
 
 /// The pin that drives a net: an Output pin (of a cell, or an input port
 /// of the design, which the readers store as Output). If there is none, an inout pin, else the first pin. kInvalidId without pins.

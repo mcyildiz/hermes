@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "hermes/db/layer_limits.hpp"
 #include "hermes/core/types.hpp"
 #include "hermes/db/changes.hpp"
 #include "hermes/db/floorplan.hpp"
@@ -69,7 +70,7 @@ struct Net {
   /// Routing layers (indices into Design::routing_layers()) the router keeps
   /// the net's wires on, except for the way to its pins; -1 = no limit on that
   /// side. From the input or a layer assignment step.
-  std::int8_t min_layer = -1, max_layer = -1;
+  LayerOrNone min_layer = {}, max_layer = {};
   LayersBy layers_by = LayersBy::User;
   /// Non-default routing rule (index into Design::route_rules()), or
   /// kInvalidId for the layers' default widths. Input data, like weight.

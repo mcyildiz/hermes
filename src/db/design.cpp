@@ -236,11 +236,13 @@ void Design::set_rows(std::vector<Row> rows) {
 }
 
 void Design::set_route_grid(RouteGrid g) {
+  check_layer_count(g.num_layers);
   route_grid_ = std::move(g);
   pending_.floorplan = true;
 }
 
 void Design::set_routing_layers(std::vector<RoutingLayer> layers) {
+  check_layer_count(static_cast<long long>(layers.size()));
   routing_layers_ = std::move(layers);
   pending_.floorplan = true;
 }
@@ -605,7 +607,7 @@ void Design::set_net_rule(Id net, Id rule) {
 
 void Design::set_net_layers(Id net, int min_layer, int max_layer, LayersBy by) {
   check_net(net);
-  const int n = static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(routing_layers_.size(), static_cast<std::size_t>(std::max(0, route_grid_.num_layers))), 127));
+  const int n = static_cast<int>(std::min<std::size_t>(std::max<std::size_t>(routing_layers_.size(), static_cast<std::size_t>(std::max(0, route_grid_.num_layers))), kMaxRoutingLayers));
   if (min_layer < -1 || max_layer < -1 || min_layer >= n || max_layer >= n || (max_layer >= 0 && min_layer > max_layer))
     throw std::invalid_argument("set_net_layers: no such layers");
   const Net& now = nets_[static_cast<std::size_t>(net)];
@@ -615,8 +617,8 @@ void Design::set_net_layers(Id net, int min_layer, int max_layer, LayersBy by) {
   if (now.min_layer == min_layer && now.max_layer == max_layer && now.layers_by == by) return;
   record(kNetLayers, net, static_cast<Id>(now.layers_by), now.min_layer, now.max_layer);
   Net& e = edit_nets()[static_cast<std::size_t>(net)];
-  e.min_layer = static_cast<std::int8_t>(min_layer);
-  e.max_layer = static_cast<std::int8_t>(max_layer);
+  e.min_layer = min_layer;
+  e.max_layer = max_layer;
   e.layers_by = by;
   pending_.net_records = true;
   if (tracking_active()) {
@@ -815,8 +817,8 @@ void Design::undo_one(const UndoRecord& r) {
       }
       break;
     case kNetLayers:
-      edit_nets()[r.id].min_layer = static_cast<std::int8_t>(r.a);
-      edit_nets()[r.id].max_layer = static_cast<std::int8_t>(r.b);
+      edit_nets()[r.id].min_layer = static_cast<int>(r.a);
+      edit_nets()[r.id].max_layer = static_cast<int>(r.b);
       edit_nets()[r.id].layers_by = static_cast<LayersBy>(r.aux);
       pending_.net_records = true;
       if (track) {

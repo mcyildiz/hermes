@@ -743,8 +743,8 @@ std::vector<OutSection> detail::design_sections(const Design& d, const SaveOptio
   if (!d.cell_edge_rules().empty()) s.push_back(out_blob("cell.edge_rules", edge_rules_blob(d.cell_edge_rules())));
   if (d.library()) s.push_back(out_blob("cell.library", library_blob(*d.library())));
   if (std::any_of(nets.begin(), nets.end(), [](const Net& n) { return n.has_layers() || n.layers_by != LayersBy::User; })) {
-    s.push_back(out_col<std::int8_t>("net.min_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].min_layer; }));
-    s.push_back(out_col<std::int8_t>("net.max_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].max_layer; }));
+    s.push_back(out_col<std::int8_t>("net.min_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].min_layer.raw(); }));
+    s.push_back(out_col<std::int8_t>("net.max_layer", nets.size(), kNoFilter, [nets](std::size_t i) { return nets[i].max_layer.raw(); }));
     s.push_back(out_col<std::uint8_t>("net.layers_by", nets.size(), kNoFilter, [nets](std::size_t i) { return static_cast<std::uint8_t>(nets[i].layers_by); }));
   }
   if (d.master_shapes()) s.push_back(out_blob("cell.master_shapes", master_shapes_blob(*d.master_shapes())));
@@ -1225,8 +1225,8 @@ Design load_design(const std::string& path, const LoadOptions& opts, DesignFileI
   });
   sinks["net.weight"] = field_sink<double>(nets, nn, "net.weight", [](Net& n, double w) { n.weight = w; });
   sinks["net.flags"] = field_sink<std::uint8_t>(nets, nn, "net.flags", [](Net& n, std::uint8_t f) { n.removed = f & 1; });
-  sinks["net.min_layer"] = field_sink<std::int8_t>(nets, nn, "net.min_layer", [](Net& n, std::int8_t l) { n.min_layer = l; }, false);
-  sinks["net.max_layer"] = field_sink<std::int8_t>(nets, nn, "net.max_layer", [](Net& n, std::int8_t l) { n.max_layer = l; }, false);
+  sinks["net.min_layer"] = field_sink<std::int8_t>(nets, nn, "net.min_layer", [](Net& n, std::int8_t l) { n.min_layer = LayerOrNone::of_raw(l); }, false);
+  sinks["net.max_layer"] = field_sink<std::int8_t>(nets, nn, "net.max_layer", [](Net& n, std::int8_t l) { n.max_layer = LayerOrNone::of_raw(l); }, false);
   sinks["net.layers_by"] = field_sink<std::uint8_t>(nets, nn, "net.layers_by", [](Net& n, std::uint8_t f) { n.layers_by = static_cast<LayersBy>(std::min<int>(f, 2)); }, false);
   sinks["net.own_layers"] = field_sink<std::uint8_t>(nets, nn, "net.own_layers", [](Net& n, std::uint8_t f) { n.layers_by = f ? LayersBy::Hermes : LayersBy::User; }, false);  // files of 2026-12-30
   sinks["net.rule"] = field_sink<Id>(nets, nn, "net.rule", [](Net& n, Id r) { n.rule = r; }, false);

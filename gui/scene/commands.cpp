@@ -280,7 +280,7 @@ std::string route_text(const RouteStepResult& r, double dbu_per_um) {
                               g.cancelled ? " (cancelled)" : "", um_text(g.wirelength, dbu_per_um), overflow_text(g),
                               g.max_utilization, g.vias, r.seconds);
   if (r.kept.nets > 0) t += std::format("; fixed wires of {} net{} stayed", r.kept.nets, r.kept.nets == 1 ? "" : "s");
-  if (r.kept.moved > 0) t += std::format(", {} with pins that moved or changed since and may be unconnected", r.kept.moved);
+  if (r.kept.open > 0) t += std::format(", {} of these nets are not connected ({} pins without a wire)", r.kept.open, r.kept.open_pins);
   return t;
 }
 
@@ -336,7 +336,7 @@ std::string delete_args() {
 std::string wire_status_args() {
   std::string t;
   for (const WireStatusInfo& s : wire_statuses()) t += (t.empty() ? "[" : "|") + std::string(s.name);
-  return t + "] [<net>... | selected | region=x0,y0,x1,y1 | all]";
+  return t + "] [<net>... | selected | clicked | region=x0,y0,x1,y1 | all]";
 }
 
 /// Names of cells or nets in a step's argument: a,b,c; "selected" stands for
@@ -1157,13 +1157,13 @@ CommandRegistry::CommandRegistry() {
          return ok("deleting " + std::string(type->name) + " ...");
        }});
   add({"wire_status", wire_status_args(),
-       "Set the status of the wires of nets, by name, the selected ones, by region (microns: every net with a wire that touches it) or all; "
-       "without a status, show it. " + [] {
+       "Set the status of wires: all wires and vias of nets, by name, the selected ones or all; the one wire that was clicked; or by region "
+       "(microns: the wires that touch it and the vias inside). Without a status, show how many have which. " + [] {
          std::string t;
          for (const WireStatusInfo& s : wire_statuses()) t += std::format("{}{}: {}", t.empty() ? "" : ". ", s.name, s.help);
          return t;
        }() + ". Routing goes around fixed wires, placement and global_route leave them, 'delete' too unless fixed=yes. They do not follow "
-       "cells that move",
+       "cells that move: global_route joins the pins to them with new wires",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          const std::string usage = "usage: wire_status " + wire_status_args();
          WireStatusRequest q;
@@ -1172,11 +1172,16 @@ CommandRegistry::CommandRegistry() {
          if (a.size() > 1) q.set = parse_wire_status(a[1]);
          if (q.set) ++i;
          if (i == a.size()) {
-           if (q.set) return fail("say which nets; " + usage);
+           if (q.set) return fail("say which wires; " + usage);
            q.all = true;
-         } else if (a[i] == "all" || a[i].starts_with("region=")) {
+         } else if (a[i] == "all" || a[i] == "clicked" || a[i].starts_with("region=")) {
            if (a.size() > i + 1) return fail("'" + a[i] + "' goes alone; " + usage);
            Rect r;
+           if (a[i] == "clicked") {
+             const auto w = c.view.clicked();
+             if (!w) return fail("no wire was clicked");
+             q.wires = {{w->first, false, {w->second}, {}}};
+           } else
            if (a[i] == "all") q.all = true;
            else if (!parse_region(a[i].substr(7), dbu_per_um(c.session), r, &why)) return fail(why);
            else q.area = r;

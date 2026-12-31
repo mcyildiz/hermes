@@ -217,10 +217,10 @@ void test_detail_window() {
   int top = R.stack().num_layers() - 1;
   while (top > 0 && R.wires_on(top) == 0) --top;
   for (int l : {1, top}) {
-    o.layer_mask = 1u << (LayerSet::kFirstMetal + l);
+    o.layer_mask.reset().set(static_cast<std::size_t>(LayerSet::kFirstMetal + l));
     CHECK(build_detail(*sc, o)->wires.size() == R.wires_on(l) && R.wires_on(l) > 0);
   }
-  o.layer_mask = ~0u;
+  o.layer_mask.set();
   // Budget.
   o.max_segments = 10;
   auto small_det = build_detail(*sc, o);
@@ -257,9 +257,9 @@ void test_pg_layer() {
   o.window = die;
   o.pg = make_tech_info(d)->pg;
   CHECK(o.pg == d.pg());
-  o.layer_mask = ~0u;
+  o.layer_mask.set();
   CHECK(build_detail(*sc, o)->pg.size() == 3);
-  o.layer_mask = 1u << (LayerSet::kFirstMetal + 1);
+  o.layer_mask.reset().set(LayerSet::kFirstMetal + 1);
   CHECK(build_detail(*sc, o)->pg.size() == 1);
   o.pg = nullptr;
   CHECK(build_detail(*sc, o)->pg.empty());
@@ -1303,9 +1303,35 @@ void test_delete() {
 
 // The status of wires: shown and set by name and region; delete, place and
 // global_route leave fixed wires.
+// The last of as many routing layers as hermes takes: its switch, its style and
+// its wires.
+void test_most_layers() {
+  LayerStack st;
+  for (int i = 0; i < kMaxRoutingLayers; ++i) {
+    LayerInfo l;
+    l.name = "M" + std::to_string(i + 1);
+    l.dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+    st.layers.push_back(l);
+  }
+  LayerSet ls;
+  ls.set_metals(st);
+  const int top = ls.find("M" + std::to_string(kMaxRoutingLayers));
+  CHECK(ls.size() == LayerSet::kMaxLayers && top == LayerSet::kMaxLayers - 1 && ls.visible_metals().none());
+  ls[top].visible = true;
+  CHECK(ls.visible_mask()[static_cast<std::size_t>(top)] && ls.visible_metals().count() == 1 && ls.visible_metals()[kMaxRoutingLayers - 1]);
+  const std::uint32_t w = style::make_wire(top, 140.0, true);
+  CHECK(style::layer_of(w) == top && style::width_of(w) == 140.0 && style::is_ndr(w) && (w & (style::kMarker | style::kFixed | style::kUnplaced)) == 0);
+}
+
+/// A view where a wire was clicked.
+struct ClickView : StubView {
+  std::optional<std::pair<Id, std::uint32_t>> wire;
+  std::optional<std::pair<Id, std::uint32_t>> clicked() const override { return wire; }
+};
+
 void test_wire_status() {
   Session s;
-  StubView v;
+  ClickView v;
   CommandContext ctx{s, v};
   CommandRegistry reg;
   const auto run = [&](std::vector<std::string> lines) {
@@ -1328,23 +1354,34 @@ void test_wire_status() {
     const auto it = std::find_if(l.rbegin(), l.rend(), [](const LogLine& x) { return x.channel == "cmd"; });
     return it == l.rend() ? std::string() : it->text;
   };
+  const auto is = [&](Id n, WireStatus want) {  // all of them
+    const auto c = s.wire_status(n);
+    if (c.empty()) return false;
+    for (const WireStatusInfo& i : wire_statuses())
+      if (i.status != want && c.wires[static_cast<std::size_t>(i.status)] + c.vias[static_cast<std::size_t>(i.status)] > 0) return false;
+    return true;
+  };
   run({"wire_status"});
-  CHECK(!s.wire_status(0));
+  CHECK(s.wire_status(0).empty());
   run({"global_route"});
   Id a = 0;
   while (wires(a).size() < 12) ++a;
   Id b = a + 1;
   while (wires(b).size() < 12) ++b;
   const std::string A(s.snapshot()->net_name(a)), B(s.snapshot()->net_name(b));
-  CHECK(s.wire_status(a) == WireStatus::Global);
+  CHECK(is(a, WireStatus::Global));
   for (const char* bad : {"wire_status fixed", "wire_status nosuchnet", "wire_status fixed nosuchnet", "wire_status fixed all n1", "wire_status fixed region=1,2"})
     CHECK(!reg.run(ctx, bad).ok && !s.busy());
   const auto before = s.routes();
   run({"wire_status fixed " + A});
-  CHECK(s.wire_status(a) == WireStatus::Fixed && s.wire_status(b) == WireStatus::Global && s.routes() == before && !s.routes_stale());
+  CHECK(is(a, WireStatus::Fixed) && is(b, WireStatus::Global) && s.routes() == before && !s.routes_stale());
   run({"wire_status " + A});
   CHECK(last().find("fixed") != std::string::npos);
   const auto w = wires(a);
+  const auto starts = [&](Id n) {
+    const auto x = wires(n);
+    return x.size() >= w.size() && std::equal(w.begin(), w.end(), x.begin());
+  };
 
   // Deleting.
   run({"delete routes " + A});
@@ -1352,34 +1389,59 @@ void test_wire_status() {
   run({"delete nets " + A + "," + B});
   CHECK(!s.snapshot()->net(a).removed && s.snapshot()->net(b).removed && wires(a) == w);
   run({"undo", "delete routes all"});
-  CHECK(wires(a) == w && wires(b).empty() && s.wire_status(a) == WireStatus::Fixed && !s.usage());
+  CHECK(wires(a) == w && wires(b).empty() && is(a, WireStatus::Fixed) && !s.usage());
   run({"global_route"});
-  CHECK(!s.last_route()->incremental && wires(a) == w && !wires(b).empty() && s.last_route()->kept.nets == 1 && s.last_route()->kept.moved == 0);
+  CHECK(!s.last_route()->incremental && wires(a) == w && !wires(b).empty() && s.last_route()->kept.nets == 1 && s.last_route()->kept.open == 0);
   run({"delete routes fixed=yes " + A});
-  CHECK(wires(a).empty() && !s.wire_status(a));
+  CHECK(wires(a).empty() && s.wire_status(a).empty());
   run({"undo"});
-  CHECK(wires(a) == w && s.wire_status(a) == WireStatus::Fixed);
+  CHECK(wires(a) == w && is(a, WireStatus::Fixed));
   run({"delete routes all fixed=yes"});
   CHECK(!s.routes());
   run({"undo", "delete nets all fixed=yes", "undo"});
-  CHECK(wires(a) == w && s.wire_status(a) == WireStatus::Fixed);
+  CHECK(wires(a) == w && is(a, WireStatus::Fixed));
   run({"delete insts all fixed=yes"});  // the nets have no pins now
   CHECK(wires(a) == w && wires(b).empty());
   run({"undo"});
 
   // Placement moves the cells away; the wires stay, also on screen.
   run({"place"});
-  CHECK(wires(a) == w && wires(b).empty() && s.wire_status(a) == WireStatus::Fixed && !s.usage());
+  CHECK(wires(a) == w && wires(b).empty() && is(a, WireStatus::Fixed) && !s.usage());
   run({"timing engine=wire", "global_route", "timing"});
-  CHECK(wires(a) == w && !wires(b).empty() && s.last_route()->kept.moved == 1);
+  CHECK(starts(a) && wires(a).size() > w.size() && !wires(b).empty() && s.last_route()->kept.open == 0);  // joined to the pins
   run({"wire_status global " + A});
-  CHECK(s.routes_stale() && s.wire_status(a) == WireStatus::Global);
+  CHECK(s.routes_stale() && is(a, WireStatus::Global));
   run({"global_route"});
   CHECK(!s.routes_stale() && wires(a) != w && s.last_route()->kept.nets == 0);
   run({"wire_status fixed region=5,5,15,15", "wire_status"});
-  CHECK(last().find(" 0 fixed") == std::string::npos);
+  CHECK(last().find(" fixed ") != std::string::npos);
   run({"wire_status fixed all", "delete routes all"});
   CHECK(!wires(a).empty() && !wires(b).empty());
+  log::set_level("", log::Level::Warn);
+
+  // One wire, as after a click, and those in an area.
+  log::set_level("", log::Level::Info);
+  run({"wire_status global all", "global_route mode=full"});
+  CHECK(s.wire_status(a).text().find("fixed") == std::string::npos && !reg.run(ctx, "wire_status fixed clicked").ok);
+  v.wire = {a, 2};
+  run({"wire_status fixed clicked"});
+  CHECK(s.wire_status(a).wires[2] == 1 && s.wire_status(a).vias[2] == 0 && s.wire_status(a, 2) == WireStatus::Fixed && s.wire_status(a, 1) == WireStatus::Global);
+  CHECK(last().starts_with("1 wire and 0 vias of 1 net now fixed") && is(b, WireStatus::Global));
+  const auto all = wires(a);
+  const std::vector<int> third(all.begin() + 8, all.begin() + 12);
+  run({"delete routes all"});
+  CHECK(wires(a) == third && wires(b).empty() && is(a, WireStatus::Fixed));
+  run({"undo"});
+  CHECK(wires(a) == all);
+  run({"place", "global_route"});
+  CHECK(std::equal(third.begin(), third.end(), wires(a).begin()) && wires(a).size() > 4 && s.wire_status(a, 0) == WireStatus::Fixed && s.last_route()->kept.open == 0);
+  run({"wire_status global clicked", "wire_status global all", "global_route"});
+  CHECK(is(a, WireStatus::Global));
+  run({"wire_status fixed region=5,5,15,15"});
+  std::size_t part = 0;
+  for (Id n = 0; n < static_cast<Id>(s.snapshot()->num_nets()); ++n)
+    if (const auto c = s.wire_status(n); !c.empty()) part += c.wires[2] > 0 && c.wires[0] > 0;
+  CHECK(part > 0);  // only the wires there, not their nets
   log::set_level("", log::Level::Warn);
 }
 
@@ -1424,18 +1486,18 @@ void test_overflow_view() {
   CHECK(q.congestion.total_overflow > 0);
   const int L = t.num_layers();
   for (int l = 0; l < L; ++l) {
-    const ScalarImage img = overflow_image(t, 1u << l);
+    const ScalarImage img = overflow_image(t, LayerMask().set(static_cast<std::size_t>(l)));
     double over = 0;
     for (const float x : img.values) over += x > 0 ? x : 0;
     CHECK(std::abs(over - q.congestion.layers[static_cast<std::size_t>(l)].overflow) <= 1e-4 * (1 + over));
   }
-  std::uint32_t dir[2] = {0, 0};
-  for (int l = 0; l < L; ++l) dir[t.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical] |= 1u << l;
+  LayerMask dir[2];
+  for (int l = 0; l < L; ++l) dir[t.stack.layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical].set(static_cast<std::size_t>(l));
   const ScalarImage h = overflow_image(t, dir[0]), w = overflow_image(t, dir[1]), both = overflow_image(t, dir[0] | dir[1]);
   for (std::size_t k = 0; k < both.values.size(); ++k) {
     float sum = 0;
     for (int l = 0; l < L; ++l)
-      if ((dir[0] >> l) & 1u) sum += t.demand[static_cast<std::size_t>(l)][k] - t.capacity[static_cast<std::size_t>(l)][k];
+      if (dir[0][static_cast<std::size_t>(l)]) sum += t.demand[static_cast<std::size_t>(l)][k] - t.capacity[static_cast<std::size_t>(l)][k];
     CHECK(h.values[k] == kNoTracks || std::abs(h.values[k] - sum) < 1e-2f);
     CHECK(both.values[k] == std::max(h.values[k], w.values[k]));
   }
@@ -1517,6 +1579,7 @@ int main() {
       {"step_commands", test_step_commands},
       {"region_commands", test_region_commands},
       {"delete", test_delete},
+      {"most_layers", test_most_layers},
       {"wire_status", test_wire_status},
       {"route_standalone", test_route_standalone},
       {"overflow_view", test_overflow_view},

@@ -74,7 +74,7 @@ struct TaskOutput {
   std::shared_ptr<const RouteShapes> routes;
   std::shared_ptr<const RouteUsage3D> usage;
   std::uint64_t routes_version = 0;
-  std::shared_ptr<const WireStatuses> statuses;  ///< As routes, after every task. Null: all global.
+  std::shared_ptr<const StoredWires> statuses;  ///< As routes, after every task. Null: all global.
   /// How to take back what the task did (start_undoable()).
   std::shared_ptr<UndoStep> undo;
   /// Logged (channel "cmd") and shown in the console when the task ends.
@@ -178,8 +178,17 @@ class Session {
   /// The global router's routes as of the last finished task. Null without
   /// routes, and while a task that moves cells runs.
   std::shared_ptr<const RouteShapes> routes() const { return busy() && job_edits_ ? nullptr : routes_; }
-  /// Status of the wires of a net in routes(); none without wires.
-  std::optional<WireStatus> wire_status(Id net) const;
+  /// How many wires and vias of a net in routes() have each WireStatus; empty
+  /// without wires.
+  struct WireStatusCount {
+    std::vector<std::size_t> wires, vias;
+    bool empty() const { return wires.empty(); }
+    /// "3 fixed, 12 global"; vias too.
+    std::string text() const;
+  };
+  WireStatusCount wire_status(Id net) const;
+  /// Status of wire k of the net, as routes() counts them.
+  WireStatus wire_status(Id net, std::size_t k) const { return statuses_ ? statuses_->of_wire(net, k) : WireStatus::Global; }
   /// Track demand and capacity of those routes, per layer and GCell.
   std::shared_ptr<const RouteUsage3D> usage() const { return busy() && job_edits_ ? nullptr : usage_; }
   /// The design changed after the last global route.
@@ -235,7 +244,7 @@ class Session {
   std::shared_ptr<const TimingStepResult> timing_;
   std::shared_ptr<const RouteShapes> routes_;
   std::shared_ptr<const RouteUsage3D> usage_;
-  std::shared_ptr<const WireStatuses> statuses_;
+  std::shared_ptr<const StoredWires> statuses_;
   std::uint64_t routes_version_ = 0;
   int job_threads_ = 0;
   // Job outputs, filled on the job thread, picked up by poll().

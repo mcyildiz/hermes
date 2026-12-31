@@ -72,7 +72,7 @@ bool LayerAdherence::measure(Id net, NetAdherence& out) const {
   if (sta_) out.slack = sta_->net_slack(net);
   const double um = d.dbu_per_micron() > 0 ? 1.0 / d.dbu_per_micron() : 0.001;
   const auto layers = d.routing_layers();
-  const int hi = x.max_layer < 0 ? static_cast<int>(layers.size()) - 1 : x.max_layer;
+  const int hi = x.max_layer < 0 ? static_cast<int>(layers.size()) - 1 : int{x.max_layer};
   const auto layer = [&](int l) { return static_cast<std::size_t>(l) < layer_.size() ? layer_[static_cast<std::size_t>(l)] : l; };
   std::vector<int> mine[2];  // layers of the range: horizontal, vertical
   for (int l = std::max<int>(0, x.min_layer); l <= std::min(hi, static_cast<int>(layers.size()) - 1); ++l) mine[layers[static_cast<std::size_t>(l)].dir == LayerDir::Vertical].push_back(l);

@@ -2,6 +2,7 @@
 
 #include "gui/scene/layer_info.hpp"
 
+#include <numeric>
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -285,10 +286,30 @@ bool Session::start_wire_status(WireStatusRequest req, std::string* why) {
       false, why);
 }
 
-std::optional<WireStatus> Session::wire_status(Id net) const {
+Session::WireStatusCount Session::wire_status(Id net) const {
+  WireStatusCount c;
   const auto r = routes();
-  if (!r || (r->wires(net).empty() && r->vias(net).empty())) return std::nullopt;
-  return statuses_ ? statuses_->of(net) : WireStatus::Global;
+  if (!r || (r->wires(net).empty() && r->vias(net).empty())) return c;
+  c.wires.assign(wire_statuses().size(), 0);
+  c.vias = c.wires;
+  if (const std::size_t i = statuses_ ? statuses_->find(net) : StoredWires::kNone; i != StoredWires::kNone)
+    statuses_->each(
+        i, [&](const WireShape&, WireStatus s) { ++c.wires[static_cast<std::size_t>(s)]; }, [&](const ViaStack&, WireStatus s) { ++c.vias[static_cast<std::size_t>(s)]; });
+  // Wires that are not stored there are global.
+  constexpr auto g = static_cast<std::size_t>(WireStatus::Global);
+  c.wires[g] += r->wires(net).size() - std::accumulate(c.wires.begin(), c.wires.end(), std::size_t{0});
+  c.vias[g] += r->vias(net).size() - std::accumulate(c.vias.begin(), c.vias.end(), std::size_t{0});
+  return c;
+}
+
+std::string Session::WireStatusCount::text() const {
+  std::string t;
+  for (const WireStatusInfo& i : wire_statuses()) {
+    const auto k = static_cast<std::size_t>(i.status);
+    if (empty() || wires[k] + vias[k] == 0) continue;
+    t += std::format("{}{}: {} wires, {} vias", t.empty() ? "" : "\n", i.name, wires[k], vias[k]);
+  }
+  return t;
 }
 
 bool Session::launch(std::string kind, SessionTask task, Effect effect, std::string* why) {

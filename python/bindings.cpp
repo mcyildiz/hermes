@@ -1078,8 +1078,8 @@ PYBIND11_MODULE(_hermes, m) {
   py::class_<Net>(m, "Net")
       .def_readonly("weight", &Net::weight)
       .def_property_readonly("rule", [](const Net& n) { return opt(n.rule); })
-      .def_readonly("min_layer", &Net::min_layer)
-      .def_readonly("max_layer", &Net::max_layer)
+      .def_property_readonly("min_layer", [](const Net& n) { return int{n.min_layer}; })
+      .def_property_readonly("max_layer", [](const Net& n) { return int{n.max_layer}; })
       .def_property_readonly("user_layers", &Net::user_layers, "The layers are from the user, not from assign_layers.")
       .def_readonly("removed", &Net::removed);
 

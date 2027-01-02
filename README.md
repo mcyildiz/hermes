@@ -618,7 +618,7 @@ patches, wires of `SUBNET`s. Not kept, with a warning that counts them: diagonal
 | Option | Default | |
 |---|---|---|
 | `io.user.def.wires`, `io.user.hdb.wires` | true | read and write the wires of nets |
-| `io.user.def.global_wires`, `io.user.hdb.global_wires` | false | write also the wires of the global router (in a DEF they are `ROUTED`, so detailed when read) |
+| `io.user.def.global_wires`, `io.user.hdb.global_wires` | false | write also the wires of the global router, which are else left out for every net, even one with other wires (in a DEF they are `ROUTED`, so detailed when read) |
 | `gr.user.keep_detailed` | true | `global_route` leaves nets whose detailed wires connect all pins |
 
 The wires belong to the router, not to `Design`: `DefReadOptions::wires` and
@@ -1583,8 +1583,8 @@ New kinds of objects: `hermes/flow/delete.hpp`.
 
 ### Wire status
 
-Every wire and every via has its own status. The net inspector counts them, and shows
-that of the wire that was clicked with a button to fix or free it.
+Every wire and every via has its own status. The net inspector counts them, a stack of
+vias as one per cut layer like `global_route` and DEF do, and shows that of the wire that was clicked with a button to fix or free it.
 
 | Status | |
 |---|---|

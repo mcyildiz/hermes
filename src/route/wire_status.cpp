@@ -31,12 +31,12 @@ std::optional<WireStatus> parse_wire_status(std::string_view name) {
   return std::nullopt;
 }
 
-void StoredWires::add_net(const StoredWires& o, std::size_t i, bool only_kept) {
+void StoredWires::add_net(const StoredWires& o, std::size_t i, bool (*want)(WireStatus)) {
   begin_net(o.d_.nets[i].net, o.d_.nets[i].place);
   const auto [w0, w1] = o.span(i, &Net::wire, o.d_.wires.size());
   for (std::size_t k = w0; k < w1; ++k) {
     const Mark m = o.d_.wire_marks[k];
-    if (only_kept && !wire_kept(m.get())) continue;
+    if (want && !want(m.get())) continue;
     // Only the first piece of a wire is in the list.
     if (is_odd(m, o.d_.wires[k].own_rule != 0) && (k == w0 || o.d_.wires[k - 1].length != PackedWire::kMaxLength)) d_.odd.push_back({static_cast<std::uint32_t>(d_.wires.size()), o.form(k)});
     d_.wires.push_back(o.d_.wires[k]);
@@ -44,9 +44,18 @@ void StoredWires::add_net(const StoredWires& o, std::size_t i, bool only_kept) {
   }
   const auto [v0, v1] = o.span(i, &Net::via, o.d_.vias.size());
   for (std::size_t k = v0; k < v1; ++k)
-    if (!only_kept || wire_kept(o.d_.via_status[k])) add(o.d_.vias[k], o.d_.via_status[k]);
+    if (!want || want(o.d_.via_status[k])) add(o.d_.vias[k], o.d_.via_status[k]);
   for (const WirePatch& p : o.patches(i))
-    if (!only_kept || wire_kept(p.status)) d_.patches.push_back(p);
+    if (!want || want(p.status)) d_.patches.push_back(p);
+}
+
+StoredWires StoredWires::without_global() const {
+  StoredWires out(from(), vertical());
+  for (std::size_t i = 0; i < d_.nets.size(); ++i) {
+    out.add_net(*this, i, [](WireStatus s) { return s != WireStatus::Global; });
+    if (out.net_empty()) out.drop_net();
+  }
+  return out;
 }
 
 void StoredWires::shrink() {
@@ -192,8 +201,8 @@ StoredWires::Totals StoredWires::totals() const {
         Totals t = zero;
         for (std::size_t i = lo; i < hi; ++i) {
           std::array<bool, kStatuses.size()> any{};
-          const auto put = [&](std::vector<std::size_t>& to, WireStatus s) { ++to[static_cast<std::size_t>(s)], any[static_cast<std::size_t>(s)] = true; };
-          each(i, [&](const WireShape&, WireStatus s) { put(t.wires, s); }, [&](const ViaStack&, WireStatus s) { put(t.vias, s); });
+          const auto put = [&](std::vector<std::size_t>& to, WireStatus s, std::size_t k = 1) { to[static_cast<std::size_t>(s)] += k, any[static_cast<std::size_t>(s)] = true; };
+          each(i, [&](const WireShape&, WireStatus s) { put(t.wires, s); }, [&](const ViaStack& q, WireStatus s) { put(t.vias, s, q.count()); });
           for (const WirePatch& p : patches(i)) put(t.patches, p.status);
           for (std::size_t s = 0; s < any.size(); ++s) t.nets[s] += any[s];
         }

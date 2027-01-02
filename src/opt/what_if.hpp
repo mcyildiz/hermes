@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "hermes/db/geometry.hpp"
@@ -34,8 +36,10 @@ struct NetPins {
   std::vector<Id> pins;
   std::vector<TimingModel::NetPin> at;
 
-  bool read(const OptContext& c, Id net) {
+  /// `hold`: with the input capacitances for early signals.
+  bool read(const OptContext& c, Id net, bool hold = false) {
     const Design& d = c.design;
+    const TimingModel& m = hold ? *c.hold : *c.model;
     pins.clear();
     at.clear();
     const Id drv = c.model->driver(net);
@@ -45,7 +49,7 @@ struct NetPins {
     for (Id p : d.net_pins(net))
       if (p != drv) {
         pins.push_back(p);
-        at.push_back({pin_location(d, p), c.model->pin_cap(p)});
+        at.push_back({pin_location(d, p), m.pin_cap(p)});
       }
     return true;
   }
@@ -93,8 +97,83 @@ inline bool affordable(const OptOptions& o, const Slacks& was, const Slacks& is)
   return is.worst >= floor && was.worst - is.worst <= o.spend_slack * (was.worst - floor);
 }
 
+inline const TimingModel::Buffer* buffer_of(const TimingModel& m, Id master) {
+  for (const TimingModel::Buffer& b : m.buffers())
+    if (b.master == master) return &b;
+  return nullptr;
+}
+
+/// The net with these buffers in it, by the tables: each(i, signal) for pins
+/// 1.. of `net`. False: a buffer has too much load, or nothing to drive.
+template <class Fn>
+bool buffered_net(const TimingModel& m, const NetPins& net, const TimingModel::WireClass& cls, const std::vector<NewBuffer>& bufs, double& length, Fn&& each) {
+  // Who drives each sink: index into bufs + 1.
+  std::vector<int> by(net.pins.size(), 0);
+  std::vector<std::pair<Id, int>> moved;
+  for (std::size_t b = 0; b < bufs.size(); ++b)
+    for (Id p : bufs[b].sinks) moved.push_back({p, static_cast<int>(b) + 1});
+  std::sort(moved.begin(), moved.end());
+  for (std::size_t i = 1; i < net.pins.size(); ++i) {
+    const auto it = std::lower_bound(moved.begin(), moved.end(), std::pair{net.pins[i], 0});
+    if (it != moved.end() && it->first == net.pins[i]) by[i] = it->second;
+  }
+  std::vector<Signal> in(bufs.size());
+  std::vector<TimingModel::NetPin> at;
+  std::vector<int> what;  // sink index, or -1 - buffer
+  TimingModel::Wires w;
+  Signal drv, s;
+  length = 0.0;
+  for (std::size_t k = 0; k <= bufs.size(); ++k) {
+    const TimingModel::Buffer* cell = nullptr;
+    at.clear();
+    what.clear();
+    if (k == 0) {
+      at.push_back(net.at[0]);
+    } else {
+      cell = buffer_of(m, bufs[k - 1].master);
+      if (!cell) return false;
+      at.push_back({bufs[k - 1].at, {}});
+    }
+    for (std::size_t i = 1; i < net.pins.size(); ++i)
+      if (by[i] == static_cast<int>(k)) at.push_back(net.at[i]), what.push_back(static_cast<int>(i));
+    for (std::size_t b = k; b < bufs.size(); ++b)
+      if (bufs[b].parent + 1 == static_cast<int>(k)) {
+        if (const auto* x = buffer_of(m, bufs[b].master)) at.push_back({bufs[b].at, x->cap});
+        else return false;
+        what.push_back(-1 - static_cast<int>(b));
+      }
+    if (what.empty()) return false;
+    m.wires(at, cls, w);
+    length += w.length;
+    if (cell && std::max(w.load.total(0), w.load.total(1)) > m.max_load(cell->master)) return false;
+    if (!(cell ? m.drive(*cell, in[k - 1], w.load, drv) : m.drive(net.pins[0], kInvalidId, {}, w.load, drv))) return false;
+    for (std::size_t i = 0; i < what.size(); ++i) {
+      m.at_sink(drv, &w.tau[i * 2], s);
+      if (what[i] >= 0) each(static_cast<std::size_t>(what[i]), s);
+      else in[static_cast<std::size_t>(-1 - what[i])] = s;
+    }
+  }
+  return true;
+}
+
+/// Names of the cells of fix_hold.
+inline constexpr std::string_view kHoldCell = "opt_hold_";
+/// Puts buffers into a net. Cells are named `cell` and a number.
+void insert_buffers(OptContext& c, Id net, const std::vector<NewBuffer>& buffers, std::string_view cell);
+
+/// A change that is for something else must not take hold slack below the
+/// target. `real`: see target_for(). slacks(target) gives those before and after.
+template <class Fn>
+bool hold_allows(const OptContext& c, double real, Fn&& slacks) {
+  std::pair<Slacks, Slacks> s = slacks(c.options.hold_slack);
+  const double off = static_cast<double>(s.first.worst) - real;
+  if (std::isfinite(off) && off > 0.05) s = slacks(c.options.hold_slack + off);
+  return s.second.negative >= s.first.negative - 1e-3;
+}
+
 void register_sizing();
 void register_buffering();
+void register_hold();
 void register_layers();
 
 }  // namespace hermes::opt

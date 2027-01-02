@@ -611,6 +611,9 @@ std::string optimization_text(const OptResult& r) {
                      s.seconds, s.note.empty() ? "" : "  ", s.note);
   t += std::format("{} cells resized, {} buffers added, {} removed, {} nets with a layer range, cell area {:+.2f}% ({:+.1f} um^2), {:.2f} s{}", r.cells_resized, r.buffers_added,
                    r.buffers_removed, r.nets_on_layers, r.cell_area > 0 ? 100.0 * r.area / r.cell_area : 0.0, r.area, r.seconds, r.cancelled ? ", stopped early" : "");
+  if (r.hold_after.endpoints > 0)
+    t += std::format("\nhold: worst slack {:.2f} -> {:.2f} ps, TNS {:.1f} -> {:.1f} ps, {} -> {} of {} endpoints fail", r.hold_before.worst_slack, r.hold_after.worst_slack,
+                     r.hold_before.tns, r.hold_after.tns, r.hold_before.violations, r.hold_after.violations, r.hold_after.endpoints);
   return t;
 }
 

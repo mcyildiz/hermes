@@ -42,6 +42,7 @@ void built_in() {
     opt::register_sizing();
     opt::register_buffering();
     opt::register_layers();
+    opt::register_hold();
   });
 }
 
@@ -59,11 +60,12 @@ bool matches(std::string_view p, std::string_view s) {
 
 const OptionArea<OptOptions> kOptOptions("opt", "Timing optimization", 45, [](auto& o) {
   using T = OptOptions;
-  o.user("steps", &T::steps, "Operations in this order: size_up, size_down, buffer, remove_buffers, assign_layers, release_layers, and place, route, timing").shorts({"steps"});
+  o.user("steps", &T::steps, "Operations in this order: size_up, size_down, buffer, remove_buffers, assign_layers, release_layers, fix_hold, release_hold, and place, route, timing").shorts({"steps"});
   o.user("place", &T::place, "Find legal places for changed cells: never (only where steps says so), step (after each operation) or batch (after each batch of changes)");
   o.user("route", &T::route, "Route changed nets: never (only where steps says so), step or batch");
   o.user("dont_use", &T::dont_use, "Library cells not to pick (* and ? allowed), besides those the library says");
   o.user("target_slack", &T::target_slack, "Slack to reach, ps");
+  o.user("hold_slack", &T::hold_slack, "Hold slack to reach with fix_hold, ps; it needs sta.user.hold = true");
   o.user("keep_slack", &T::keep_slack, "Slack that size_down, remove_buffers and release_layers leave, ps", at_least(0));
   o.user("max_growth", &T::max_growth, "Most that the std cells may grow together, as a share of their area", at_least(0));
   o.user("layer_group", &T::layer_group, "Lowest and highest layer for assign_layers; empty: the fastest pair of layers");
@@ -73,6 +75,7 @@ const OptionArea<OptOptions> kOptOptions("opt", "Timing optimization", 45, [](au
   o.debug("layer_groups", &T::layer_groups, "How many pairs of layers assign_layers may use, fastest first", at_least(1));
   o.debug("rounds", &T::rounds, "Most batches of one operation", at_least(1));
   o.debug("max_fanout", &T::max_fanout, "Nets with more sinks get no buffer tree", at_least(1));
+  o.debug("max_delays", &T::max_delays, "fix_hold: most delay cells in a row", at_least(1));
   o.debug("buffer_sizes", &T::buffer_sizes, "Different buffers to try", at_least(1));
   o.priv("area_price", &T::area_price, "Slack that 1 um^2 must bring, ps summed over the nets around", at_least(0));
   o.priv("layer_price", &T::layer_price, "Slack that 1 um of a net on fast layers must bring, ps", at_least(0));
@@ -128,6 +131,7 @@ class Runner {
     r.ran = true;
     prepare();
     r.before = c_.sta->summary();
+    r.hold_before = hold();
     r.cell_area = area_;
     const std::size_t cells = d.num_cells();
     const double left = c_.area_left;
@@ -146,6 +150,7 @@ class Runner {
     }
     r.cancelled = cancelled();
     r.after = c_.sta->summary();
+    r.hold_after = hold();
     r.area = left - c_.area_left;
     for (std::size_t i = cells; i < d.num_cells(); ++i) r.buffers_added += !d.cells()[i].removed;
     for (std::size_t i = 0; i < cells; ++i) {
@@ -160,6 +165,8 @@ class Runner {
  private:
   bool cancelled() const { return c_.ctl && c_.ctl->cancelled(); }
 
+  TimingSummary hold() const { return c_.hold ? c_.sta->summary(true) : TimingSummary{}; }
+
   /// Timing of the design as it is. False: there is no model.
   bool update() {
     const auto t = Clock::now();
@@ -169,6 +176,7 @@ class Runner {
     if (!sta) return false;
     sta->update(c_.design);
     c_.model = sta->model();
+    c_.hold = c_.model ? c_.model->hold() : nullptr;
     timing_seconds_ += since(t);
     return c_.model != nullptr;
   }
@@ -236,6 +244,7 @@ class Runner {
       x.fixed = std::max(0.0, at[0] - x.per_load * load[0]);
       c_.buffers.push_back(x);
     }
+    if (c_.hold) find_delays();
     if (needs_usage_) {
       usage();
       find_groups();
@@ -244,6 +253,44 @@ class Runner {
     std::string text;
     for (const auto& b : c_.buffers) text += std::format("{}{}", text.empty() ? "" : ", ", names.name(b.cell.master));
     HLOG_INFO(log_opt, "std cells {:.1f} um^2, may grow by {:.1f}; buffers: {}", area_, c_.area_left, text.empty() ? "none" : text);
+  }
+
+  /// Buffers as delays: those with the most delay for their area, and the quickest one for small gaps.
+  void find_delays() {
+    Signal early, late;
+    early.slew = late.slew = {20.0f, 20.0f};
+    early.arrival.assign(c_.hold->timing_values(), 0.0f);
+    late.arrival.assign(c_.model->timing_values(), 0.0f);
+    std::vector<OptContext::Delay> all;
+    for (const TimingModel::Buffer& b : c_.model->buffers()) {
+      if (!c_.usable(b.master)) continue;
+      DriverLoad l;
+      l.c_near[0] = l.c_near[1] = 2.0f * std::max(b.cap[0], b.cap[1]);
+      OptContext::Delay x{b};
+      Signal out;
+      const auto time = [&](const TimingModel& m, const Signal& in, bool first) {
+        double t = first ? std::numeric_limits<double>::infinity() : 0.0;
+        if (m.drive(b, in, l, out))
+          for (float v : out.arrival)
+            if (std::isfinite(v)) t = first ? std::min(t, static_cast<double>(v)) : std::max(t, static_cast<double>(v));
+        return t;
+      };
+      x.early = time(*c_.hold, early, true);
+      x.late = time(*c_.model, late, false);
+      x.area = c_.area_of(b.master);
+      if (std::isfinite(x.early) && x.early > 0) all.push_back(x);
+    }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.area != b.area ? a.area < b.area : a.early != b.early ? a.early > b.early : a.cell.master < b.cell.master; });
+    const auto quick = std::min_element(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.late < b.late; });
+    double most = 0.0;
+    std::string text;
+    for (auto it = all.begin(); it != all.end(); ++it) {
+      if (it->early <= most && it != quick) continue;
+      most = std::max(most, it->early);
+      c_.delays.push_back(*it);
+      text += std::format("{}{} ({:.0f} ps)", text.empty() ? "" : ", ", c_.design.master_names().name(it->cell.master), it->early);
+    }
+    HLOG_INFO(log_opt, "delays for hold: {}", text.empty() ? "none" : text);
   }
 
   void adherence() {
@@ -288,6 +335,7 @@ class Runner {
     OptStepReport s;
     s.name = name;
     s.before = c_.sta->summary();
+    s.hold_before = hold();
     const auto t = Clock::now();
     timing_seconds_ = 0.0;
     if (name == "place" && hooks_.place) hooks_.place();
@@ -296,12 +344,16 @@ class Runner {
     update();
     if (name != "timing") usage();
     s.after = c_.sta->summary();
+    s.hold_after = hold();
     s.timing_seconds = timing_seconds_;
     s.seconds = since(t);
     finish(std::move(s), r);
   }
 
   void finish(OptStepReport s, OptResult& r) {
+    if (s.hold_after.endpoints > 0)
+      s.note += std::format("{}hold: worst slack {:.2f} -> {:.2f} ps, TNS {:.1f} -> {:.1f} ps, {} -> {} fail", s.note.empty() ? "" : "; ", s.hold_before.worst_slack,
+                            s.hold_after.worst_slack, s.hold_before.tns, s.hold_after.tns, s.hold_before.violations, s.hold_after.violations);
     HLOG_INFO(log_opt, "{:<14} {} changes in {} batches ({} undone, {} targets): worst slack {:.2f} -> {:.2f} ps, TNS {:.1f} -> {:.1f} ps, {} -> {} fail, area {:+.2f} um^2, wire {:+.0f} um, {:.3f} s ({:.3f} trying, {:.3f} timing){}{}",
               s.name, s.changes, s.batches, s.undone, s.targets, s.before.worst_slack, s.after.worst_slack, s.before.tns, s.after.tns, s.before.violations,
               s.after.violations, s.area, s.wire, s.seconds, s.evaluate_seconds, s.timing_seconds, s.note.empty() ? "" : "; ", s.note);
@@ -311,7 +363,10 @@ class Runner {
 
   /// The sinks of the nets of a change with their slacks, to see how it did.
   using Sinks = std::vector<std::pair<Id, double>>;
-  double miss(Id pin) const { return std::min(0.0, c_.sta->pin_slack(pin) - c_.options.target_slack); }
+  double miss(Id pin) const {
+    const double setup = std::min(0.0, c_.sta->pin_slack(pin) - c_.options.target_slack);
+    return for_hold_ ? setup + std::min(0.0, c_.sta->pin_slack(pin, true) - c_.options.hold_slack) : setup;
+  }
   Sinks sinks(const OptChange& x) const {
     Sinks s;
     for (Id n : x.nets) {
@@ -334,12 +389,21 @@ class Runner {
     const OptOptions& o = c_.options;
     OptStepReport s;
     s.name = name;
-    s.before = c_.sta->summary();
+    s.before = s.after = c_.sta->summary();
+    s.hold_before = s.hold_after = hold();
+    if (op.needs_hold() && !c_.hold) {
+      s.note = "no hold checks: they need sta.user.hold = true";
+      finish(std::move(s), r);
+      return;
+    }
+    for_hold_ = op.for_hold();
+    const double target = for_hold_ ? o.hold_slack : o.target_slack;
     const auto t0 = Clock::now();
     const double left = c_.area_left;
     timing_seconds_ = 0.0;
     std::unordered_set<Id> blocked;
-    TimingSummary now = s.before;
+    TimingSummary now = s.before, now_hold = s.hold_before;
+    bool no_area = false;
     std::vector<std::uint8_t> taken;
     // Targets without a good change: left out until something next to them changes.
     std::unordered_set<Id> nothing;
@@ -355,6 +419,7 @@ class Runner {
     for (int round = 0; round < o.rounds && !cancelled(); ++round) {
       // Try everything.
       const auto t1 = Clock::now();
+      op.begin_round(c_);
       std::vector<Id> targets = op.targets(c_);
       if (op.targets_nets() && c_.fixed_wires) std::erase_if(targets, [&](Id n) { return c_.fixed_wires(n); });
       std::erase_if(targets, [&](Id t) { return blocked.contains(t) || nothing.contains(t); });
@@ -382,7 +447,7 @@ class Runner {
         }
       });
       known.clear();
-      for (std::size_t i = 0; i < found.size(); ++i)
+      for (std::size_t i = 0; i < found.size() && !for_hold_; ++i)  // the value of a delay depends on more than its net
         if (found[i].score > 0.0) known.emplace(found[i].target, Known{found[i], std::move(slacks[i])});
       for (const OptChange& x : found)
         if (!(x.score > 0.0)) nothing.insert(x.target);
@@ -395,7 +460,11 @@ class Runner {
       double grow = 0.0;
       for (OptChange& x : found) {
         if (std::any_of(x.nets.begin(), x.nets.end(), [&](Id n) { return taken[idx(n)] != 0; })) continue;
-        if (x.area > 0 && grow + x.area > c_.area_left) continue;
+        if (x.area > 0 && grow + x.area > c_.area_left) {
+          no_area = true;
+          continue;
+        }
+        if (op.must_wait(c_, x)) continue;
         if (!op.reserve(c_, x)) {
           blocked.insert(x.target);
           continue;
@@ -411,7 +480,7 @@ class Runner {
       // Apply them and look at the timing. If that is no better, take them back
       // and try the two halves, those first that did well where they are; a bad
       // change is soon alone.
-      const TimingSummary start = now;
+      const TimingSummary start = for_hold_ ? now_hold : now;
       std::vector<OptChange> done;
       std::vector<std::vector<OptChange>> todo;
       todo.push_back(std::move(batch));
@@ -425,24 +494,31 @@ class Runner {
         }
         std::vector<Sinks> before;
         for (const OptChange& x : part) before.push_back(sinks(x));
-        const TimingSummary was = now;
+        const TimingSummary was = now, was_hold = now_hold;
         Transaction undo(d);
         for (const OptChange& x : part) op.apply(c_, x);
         if (o.place == "batch" && hooks_.place) hooks_.place();
         update();
         now = c_.sta->summary();
-        if (op.for_timing() ? improved(now, was) : as_good(now, was, o.target_slack)) {
+        now_hold = hold();
+        // Delays are made to leave target_slack for setup. Where two of them add up on a path it
+        // can be a little less: no reason to take thousands back, as long as half of it is there.
+        const bool good_enough = for_hold_         ? improved(now_hold, was_hold) && as_good(now, was, 0.5 * o.target_slack)
+                                 : op.for_timing() ? improved(now, was)
+                                                   : as_good(now, was, o.target_slack) && (!c_.hold || as_good(now_hold, was_hold, o.hold_slack));
+        if (good_enough) {
           undo.commit();
           std::move(part.begin(), part.end(), std::back_inserter(done));
           continue;
         }
-        HLOG_DEBUG_ID(log_opt, "OPT-0001", "{}: {} changes undone: worst slack {:.3f} -> {:.3f} ps, TNS {:.2f} -> {:.2f} ps", name, part.size(), was.worst_slack,
-                      now.worst_slack, was.tns, now.tns);
+        HLOG_DEBUG_ID(log_opt, "OPT-0001", "{}: {} changes undone: worst slack {:.3f} -> {:.3f} ps, TNS {:.2f} -> {:.2f} ps; hold: {:.3f} -> {:.3f}, {:.2f} -> {:.2f}", name,
+                      part.size(), was.worst_slack, now.worst_slack, was.tns, now.tns, was_hold.worst_slack, now_hold.worst_slack, was_hold.tns, now_hold.tns);
         std::vector<std::pair<double, std::size_t>> gains;
         for (std::size_t i = 0; i < part.size(); ++i) gains.push_back({gain(before[i]), i});
         undo.rollback();
         update();
         now = c_.sta->summary();
+        now_hold = hold();
         if (part.size() == 1) {
           blocked.insert(part[0].target);
           ++s.undone;
@@ -477,19 +553,24 @@ class Runner {
         usage();
         update();
         now = c_.sta->summary();
+        now_hold = hold();
       }
       if (op.for_timing()) {
-        if (now.violations == 0 && now.worst_slack >= o.target_slack) break;
-        if (now.tns - start.tns < o.min_gain * std::abs(start.tns) && now.worst_slack - start.worst_slack < o.min_gain * std::abs(start.worst_slack)) break;
+        const TimingSummary& x = for_hold_ ? now_hold : now;
+        if (x.violations == 0 && x.worst_slack >= target) break;
+        if (x.tns - start.tns < o.min_gain * std::abs(start.tns) && x.worst_slack - start.worst_slack < o.min_gain * std::abs(start.worst_slack)) break;
       } else if (batch.size() * 200 < s.changes) {
         break;
       }
     }
     s.after = now;
+    s.hold_after = now_hold;
     s.area = left - c_.area_left;
     s.timing_seconds = timing_seconds_;
     s.seconds = since(t0);
     s.note = op.note();
+    if (for_hold_ && now_hold.violations > 0) s.note = no_area ? "opt.user.max_growth leaves no area for more delays" : "no more delays that leave enough setup slack";
+    for_hold_ = false;
     finish(std::move(s), r);
   }
 
@@ -498,6 +579,7 @@ class Runner {
   double area_ = 0.0;
   double timing_seconds_ = 0.0;
   bool needs_usage_ = false;
+  bool for_hold_ = false;       // the operation at work
   std::uint64_t usage_at_ = 0;  // Design::version() of the map
   std::vector<Id> masters_;
   std::vector<std::uint8_t> gone_;

@@ -46,19 +46,17 @@ struct Surroundings {
   }
 
   /// Worst slack of the pins whose slacks with() adds up, as they are.
-  double real(const OptContext& c, bool registers) const {
+  double real(const OptContext& c, bool registers, bool hold = false) const {
     double w = std::numeric_limits<double>::infinity();
     for (const Net& n : nets)
       for (std::size_t i = 1; i < n.net.pins.size(); ++i)
-        if (!n.own[i] || registers) w = std::min(w, c.sta->pin_slack(n.net.pins[i]));
+        if (!n.own[i] || registers) w = std::min(w, c.sta->pin_slack(n.net.pins[i], hold));
     return w;
   }
 
   /// Slacks around the cell if it were `master`. False: it cannot drive its load.
   /// `as_is`: it is that already, whatever its load.
-  bool with(const OptContext& c, Id cell, Id master, bool registers, Slacks& out, bool as_is = false) {
-    const TimingModel& m = *c.model;
-    (void)cell;
+  bool with(const TimingModel& m, Id master, bool registers, double target, Slacks& out, bool as_is = false) {
     thread_local TimingModel::Wires w;
     thread_local Signal drv, at;
     thread_local std::vector<Signal> kept;
@@ -136,14 +134,14 @@ class Sizing : public OptOperation {
       if (!ready) {
         if (!s.read(c, cell)) return false;
         s.target = c.options.target_slack;
-        s.with(c, cell, now, registers, was, true);
+        s.with(*c.model, now, registers, s.target, was, true);
         if (up_)
-          if (const double t = target_for(c, was.worst, s.real(c, registers)); t > s.target) s.target = t, s.with(c, cell, now, registers, was, true);
+          if (const double t = target_for(c, was.worst, s.real(c, registers)); t > s.target) s.target = t, s.with(*c.model, now, registers, t, was, true);
         if (up_ && was.negative >= 0) return false;
         ready = true;
       }
       Slacks is;
-      if (!s.with(c, cell, m, registers, is)) continue;
+      if (!s.with(*c.model, m, registers, s.target, is)) continue;
       double score;
       if (up_) {
         score = is.negative - was.negative - c.options.area_price * std::max(grow, 0.0);
@@ -151,6 +149,14 @@ class Sizing : public OptOperation {
       } else {
         if (!affordable(c.options, was, is)) continue;
         score = -grow;
+        if (score <= best.score) continue;
+        if (c.hold && !hold_allows(c, s.real(c, registers, true), [&](double target) {
+              std::pair<Slacks, Slacks> h;
+              s.with(*c.hold, now, registers, target, h.first, true);
+              if (!s.with(*c.hold, m, registers, target, h.second)) h.second.negative = -std::numeric_limits<double>::infinity();
+              return h;
+            }))
+          continue;
       }
       if (score <= best.score) continue;
       best.score = score;

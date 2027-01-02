@@ -773,15 +773,16 @@ CommandRegistry::CommandRegistry() {
          return ok("layer adherence started in the background" + keep_options(c, st));
        }});
 
-  add({"optimize", "[steps=NAME[,NAME...]] [place=never|step|batch] [route=never|step|batch]",
+  add({"optimize", "[steps=NAME[,NAME...]] [place=never|step|batch] [route=never|step|batch] [hold=1]",
        "Timing optimization of the placed design. The steps run in the order given, any number of times: size_up, size_down, buffer, "
-       "remove_buffers, assign_layers (fast routing layers for a net), release_layers, and place (legal places for changed cells), route "
+       "remove_buffers, assign_layers (fast routing layers for a net), release_layers, fix_hold (delays where signals come too early; needs hold checks: "
+       "hold=1), release_hold, and place (legal places for changed cells), route "
        "(changed nets) and timing. place= and route= do that after every step or batch of changes, too. Needs sta.user.engine = graph; "
        "options in the area opt",
        true, [](CommandContext& c, const std::vector<std::string>& a) {
          StepArgs st;
          std::string why;
-         if (!parse_step(c, a, {"steps"}, {"opt"}, {"place", "route"}, st, &why)) return fail(why);
+         if (!parse_step(c, a, {"steps", "hold"}, {"opt", "sta"}, {"place", "route"}, st, &why)) return fail(why);
          for (const char* k : {"place", "route"})
            if (st.has(k)) st.cfg.set(std::string("opt.user.") + k, st.own[k], a[0]);
          const double s = dbu_per_um(c.session);

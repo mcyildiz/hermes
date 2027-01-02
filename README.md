@@ -1079,6 +1079,7 @@ runs after placement with `flow.user.optimize = true` (off by default).
 | `size_up` | Stronger gates of the same function | `size_down`: smaller ones where the timing allows it |
 | `buffer` | Trees of buffers in slow nets; a buffer in front of the sinks that can wait | `remove_buffers`, also those of the input netlist |
 | `assign_layers` | A range of fast routing layers for a net, if the congestion map has room | `release_layers` |
+| `fix_hold` | Delays (weak buffers, delay cells) where signals come too early, out of spare setup slack | `release_hold`: those that hold does not need any more |
 | `place` | Legal places for changed cells (`incremental_place`) | |
 | `route` | New routes for changed nets (incremental global route) | |
 | `timing` | A line in the log | |
@@ -1106,6 +1107,32 @@ change since they were routed, and estimates the others.
 
 The result does not depend on the number of threads. Everything can be undone
 with a `Transaction` around it.
+
+### Hold
+
+`fix_hold` needs hold checks: `sta.user.hold = true`, or `optimize hold=1`. It is in
+the default steps before each of the last two `place`, and does nothing without them.
+
+- It works on nets with a hold slack below `opt.user.hold_slack` (3 ps). For each one it
+  tries rows of up to `opt.debug.max_delays` delay cells in front of all, half or one of the
+  sinks that are too early. The cells are the buffers of the library with the most delay
+  for their area, and the quickest one for small gaps (`opt.user.dont_use` counts).
+- Early times say what a delay brings, late times what it costs. Each delay leaves
+  `opt.user.target_slack` for setup, and takes nothing where there is less already. Where
+  that leaves no room the endpoint stays, and the log says so. Several delays on one path
+  can take a little more; a batch that leaves less than half of the target is undone.
+- A delay counts once for each failing endpoint behind it (`TimingModel::endpoints_behind`),
+  so one that helps many goes before one for each. Two delays on the same failing path are
+  never in one batch.
+- The cells are named `opt_hold_<n>`. `release_hold` takes out those, and only those, that
+  hold can do without, e.g. after another change.
+
+With hold checks on, `size_down`, `remove_buffers`, `release_layers` and `release_hold` must not
+harm hold. `size_up`, `buffer` and `assign_layers` may: setup goes first, and `fix_hold` comes after
+them. Without hold checks `remove_buffers` leaves the `opt_hold_` cells alone.
+
+Clocks are ideal, so **the skew between registers is not in the hold slack**. Until the
+engine has propagated clocks, `set_clock_uncertainty -hold` in the SDC has to stand for it.
 
 ### Layers
 
@@ -1188,7 +1215,7 @@ older placement: -2.3 ps, area +0.3%, 6 s. With a clock that cannot be met
 (750 ps): TNS -127564 against -147459, but worst slack -158.7 against -151.1.
 
 Not there yet: sizing and buffering in one step, moving pins or gates of a
-path, hold fixing, inverter pairs, sizing for slew limits. `max_growth` (10%)
+path, inverter pairs, sizing for slew limits. `max_growth` (10%)
 limits the area.
 
 ## QoR report

@@ -51,8 +51,8 @@ class GraphSta final : public StaEngine {
   /// 1 for the worst negative slack, 0 for nets that meet their constraint.
   double net_criticality(Id net) const override;
   TimingSummary summary(bool hold = false) const override;
-  double pin_slack(Id pin) const override;
-  double net_slack(Id net) const override;
+  double pin_slack(Id pin, bool hold = false) const override;
+  double net_slack(Id net, bool hold = false) const override;
   std::vector<TimingPath> worst_paths(const Design& design, std::size_t count) const override;
   void set_wires(const WireSource* wires) override;
   const TimingModel* model() const override;

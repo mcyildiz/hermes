@@ -377,7 +377,7 @@ It reads NLDM tables and handles generated clocks, latency, uncertainty, input a
 
 Missing: propagated clocks (all clocks are ideal), clock gating checks, latch time borrowing, `-through`, and signal integrity. SDC commands that have no effect are listed in a warning.
 
-## Timing optimization {#optimize k="optimize sizing buffering gate size buffer layer assignment repair_timing fix timing area"}
+## Timing optimization {#optimize k="optimize sizing buffering gate size buffer layer assignment repair_timing fix timing area hold fix_hold release_hold delay"}
 
 `optimize` changes a placed design until it meets timing or nothing helps. It needs `sta.user.engine = graph`. Run it after `place`, and best after `global_route`, so that it works on real wires.
 
@@ -386,6 +386,7 @@ Missing: propagated clocks (all clocks are ideal), clock gating checks, latch ti
 | `size_up` | Stronger gates | `size_down` |
 | `buffer` | Buffers in slow nets | `remove_buffers`, also those of the input netlist |
 | `assign_layers` | A range of fast layers for a net, if there is room | `release_layers` |
+| `fix_hold` | Delay cells where signals come too early; setup keeps its target slack | `release_hold` |
 | `place`, `route` | Legal places for changed cells, new routes for changed nets | |
 | `timing` | A line in the log | |
 
@@ -394,6 +395,7 @@ Without arguments the full list of steps in `opt.user.steps` runs. Choose your o
 ```
 optimize steps=size_down,size_up,buffer,place,route
 optimize route=batch place=batch
+optimize hold=1 steps=fix_hold,place,route
 ```
 
 `place=` and `route=` can be `never` (only where `steps` says so), `step` or `batch`.
@@ -401,13 +403,16 @@ optimize route=batch place=batch
 | Option | Default | |
 |---|---|---|
 | `opt.user.target_slack` | 3 | Slack to reach, ps |
+| `opt.user.hold_slack` | 3 | Hold slack to reach with `fix_hold`, ps |
 | `opt.user.max_growth` | 0.1 | Most that cell area may grow |
 | `opt.user.dont_use` | none | Library cells not to pick, `*` allowed |
 | `opt.user.layer_group` | fastest pair | Lowest and highest layer for `assign_layers` |
 | `opt.user.layer_room` | 0.8 | How full `assign_layers` may make those layers |
 | `flow.user.optimize` | false | Run it inside `flow`, after placement |
 
-Hold fixing and combined sizing and buffering are not there yet. A `place` or `optimize` step ends the undo history, so save first if you may want to go back.
+**Hold.** `fix_hold` is part of the default steps, but works only with hold checks on: `hold=1`, or `sta.user.hold = true`. With them on, steps that save area also leave hold alone. Clocks are ideal, so the skew between registers is not in the hold slack. Use `set_clock_uncertainty -hold` in the SDC to stand for it.
+
+Combined sizing and buffering is not there yet. A `place` or `optimize` step ends the undo history, so save first if you may want to go back.
 
 ### Layer adherence {#adherence k="layer_adherence layers kept min_layer max_layer layer group adherence from driver 1st loss"}
 
@@ -724,7 +729,7 @@ Needs CMake 3.20 or newer and a C++20 compiler; on macOS also `brew install glfw
 ## What is missing {#limits k="limitations not implemented future missing coming roadmap"}
 
 - Detailed routing. The `flow` step for it says it is skipped.
-- Hold fixing, and sizing with buffering in one step.
+- Sizing with buffering in one step.
 - Propagated clocks, clock gating checks and latch borrowing.
 - A Verilog reader. Netlists come from DEF, Bookshelf or `.hdb`.
 - Diagonal wires and mask colors of a routed DEF are not kept.

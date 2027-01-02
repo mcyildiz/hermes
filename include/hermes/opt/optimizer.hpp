@@ -8,6 +8,11 @@
 //   remove_buffers  buffers out where the timing allows it
 //   assign_layers   fast routing layers for nets that need them (Net::min_layer)
 //   release_layers  back to any layer
+//   fix_hold        delays where signals come too early, out of the setup slack
+//   release_hold    delays of fix_hold out where hold does not need them
+//
+// With hold checks on (sta.user.hold), what saves area must not harm hold
+// either. Operations for setup may: fix_hold comes after them.
 //
 // Each works on the design as it finds it, so they can run in any order, any
 // number of times, with placement and routing in between ("place" and "route"
@@ -50,17 +55,19 @@ struct OptOptions {
   /// Operations, "place" (legal places for changed cells), "route" (new routes
   /// for changed nets) and "timing" (a line in the log), in this order.
   std::vector<std::string> steps{"remove_buffers", "size_down", "assign_layers", "size_up", "buffer", "size_up", "remove_buffers",
-                                 "size_down",      "place",     "route",         "size_up", "buffer", "place",   "route",
-                                 "size_up",        "buffer",    "place",         "route"};
+                                 "size_down",      "place",     "route",         "size_up", "buffer", "fix_hold", "place", "route",
+                                 "size_up",        "buffer",    "fix_hold",      "place",   "route"};
   /// When to place and route besides that: "never", "step" (after each operation) or "batch" (after each batch of changes).
   std::string place = "never", route = "never";
   std::vector<std::string> dont_use;     ///< Library cells not to pick; '*' and '?' allowed.
   double target_slack = 3.0;             ///< ps. Slack below this is worked on; a little more than 0, as routing changes timing.
+  double hold_slack = 3.0;               ///< ps. The same for fix_hold, which keeps target_slack for setup.
   double keep_slack = 10.0;              ///< ps. size_down, remove_buffers and release_layers leave this much.
   double spend_slack = 0.25;             ///< ... and take at most this share of the slack in one change.
   double area_price = 2.0;               ///< Slack (ps, summed over the nets around) that 1 um^2 must bring.
   double wire_price = 0.05;              ///< The same for 1 um of wire. A change that saves wire gains as much.
   double buffer_price = 0.5;             ///< The same for a buffer, besides its area.
+  int max_delays = 8;                    ///< Most delay cells that fix_hold puts in a row.
   double max_growth = 0.10;              ///< Most that all std cells together may grow, as a share of their area.
   int rounds = 20;                       ///< Most batches of one operation.
   double min_gain = 0.002;               ///< An operation ends when a batch improves TNS by less than this share.
@@ -123,6 +130,7 @@ struct OptContext {
   RunControl* ctl = nullptr;
   const TimingModel* model = nullptr;   ///< Of the last timing update.
   const StaEngine* sta = nullptr;
+  const TimingModel* hold = nullptr;    ///< Early times. Null: no hold checks.
   std::shared_ptr<const RouteUsage3D> usage;
   std::shared_ptr<const LayerAdherence> adherence;  ///< Of nets whose routes fit them. Null: not known.
   std::function<bool(Id)> fixed_wires;  ///< OptHooks::fixed_wires; may be empty.
@@ -137,6 +145,13 @@ struct OptContext {
     double area = 0.0;                   ///< um^2.
   };
   std::vector<Buffer> buffers;          ///< Weakest first.
+  /// A buffer that fix_hold may pick as a delay, with what it adds to early and late signals, about.
+  struct Delay {
+    TimingModel::Buffer cell;
+    double early = 0.0, late = 0.0;      ///< ps.
+    double area = 0.0;                   ///< um^2.
+  };
+  std::vector<Delay> delays;            ///< Smallest first. Only with hold checks.
 
   bool usable(Id master) const;         ///< In the LEF and the Liberty files, and not in dont_use.
   double area_of(Id master) const;      ///< um^2.
@@ -152,6 +167,12 @@ class OptOperation {
   virtual ~OptOperation() = default;
   /// true: makes timing better at some cost. false: saves area or tracks and must not make timing worse.
   virtual bool for_timing() const = 0;
+  /// It repairs hold: for_timing() is true, and setup must not get worse.
+  virtual bool for_hold() const { return false; }
+  /// It does nothing without hold checks.
+  virtual bool needs_hold() const { return for_hold(); }
+  /// Before targets(), each time.
+  virtual void begin_round(OptContext& /*c*/) {}
   /// Cells or nets worth a look.
   virtual std::vector<Id> targets(const OptContext& c) const = 0;
   virtual bool targets_nets() const = 0;   ///< false: cells.
@@ -160,6 +181,8 @@ class OptOperation {
   /// Last check before a change joins the batch, best score first, one at a
   /// time: for what changes share besides nets, such as routing tracks.
   virtual bool reserve(OptContext& /*c*/, const OptChange& /*change*/) { return true; }
+  /// Before that: would it do the same work as a change that is in the batch? It gets another chance in the next one.
+  virtual bool must_wait(const OptContext& /*c*/, const OptChange& /*change*/) const { return false; }
   virtual void begin_batch(OptContext& /*c*/) {}
   /// It reads OptContext::usage.
   virtual bool needs_usage() const { return false; }
@@ -182,6 +205,7 @@ struct OptStepReport {
   std::size_t undone = 0;      ///< Tried and taken back.
   int batches = 0;
   TimingSummary before, after;
+  TimingSummary hold_before, hold_after;   ///< No endpoints: no hold checks.
   double area = 0.0;           ///< Growth, um^2.
   double wire = 0.0;           ///< Growth of the estimated wires by its changes, um.
   double seconds = 0.0;
@@ -194,6 +218,7 @@ struct OptResult {
   std::string why_not;         ///< When it did not.
   std::vector<OptStepReport> steps;
   TimingSummary before, after;
+  TimingSummary hold_before, hold_after;
   double cell_area = 0.0, area = 0.0;  ///< Of the std cells before, and what was added.
   std::size_t buffers_added = 0, buffers_removed = 0, cells_resized = 0, nets_on_layers = 0;
   bool cancelled = false;

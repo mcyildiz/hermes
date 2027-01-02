@@ -94,9 +94,9 @@ class StaEngine {
     if (!hold) s.wns = wns(), s.tns = tns();
     return s;
   }
-  /// Worst setup slack of the paths through a pin or net, ps; infinity: not known or not constrained.
-  virtual double pin_slack(Id /*pin*/) const { return std::numeric_limits<double>::infinity(); }
-  virtual double net_slack(Id /*net*/) const { return std::numeric_limits<double>::infinity(); }
+  /// Worst setup (or hold) slack of the paths through a pin or net, ps; infinity: not known or not constrained.
+  virtual double pin_slack(Id /*pin*/, bool /*hold*/ = false) const { return std::numeric_limits<double>::infinity(); }
+  virtual double net_slack(Id /*net*/, bool /*hold*/ = false) const { return std::numeric_limits<double>::infinity(); }
   /// The worst path of each of the `count` worst endpoints, worst first.
   virtual std::vector<TimingPath> worst_paths(const Design& /*design*/, std::size_t /*count*/) const { return {}; }
   /// Wires to use from the next update() on; null: estimate them from the pin

@@ -1353,8 +1353,13 @@ struct GraphSta::State : DesignListener {
   }
   float drive_resistance(Id master) const { return master >= 0 && idx(master) < strength.size() ? strength[idx(master)] : 0.0f; }
   std::span<const Buffer> buffers() const { return buffer_list; }
-  std::size_t timing_values() const { return static_cast<std::size_t>(side[0].groups) * 2; }
+  // For late signals, or early ones.
+  template <bool Early>
+  const Side& of() const { return side[Early ? 1 : 0]; }
+  template <bool Early>
+  std::size_t timing_values() const { return static_cast<std::size_t>(of<Early>().groups) * 2; }
   Id driver_of(Id net) const { return net >= 0 && idx(net) < level.size() && level[idx(net)] >= 0 ? driver[idx(net)] : kInvalidId; }
+  template <bool Early>
   std::array<float, 2> pin_cap(Id pin, Id master) const {
     const Id c = seen->pins()[idx(pin)].cell;
     if (c == kInvalidId) {
@@ -1365,11 +1370,12 @@ struct GraphSta::State : DesignListener {
     if (lib_pin[idx(pin)] == 0xffff) return {0.0f, 0.0f};
     const int l = master == kInvalidId ? cell_lib[idx(c)] : master_lib[idx(master)];
     const TimingCellPin& p = lib->cells[idx(l)].pins[lib_pin[idx(pin)]];
-    return {p.cap[0], p.cap[1]};
+    return Early ? std::array{p.min_cap[0], p.min_cap[1]} : std::array{p.cap[0], p.cap[1]};
   }
+  template <bool Early>
   Signal signal(Id pin) const {
-    const Side& s = side[0];
-    const std::size_t k = timing_values();
+    const Side& s = of<Early>();
+    const std::size_t k = timing_values<Early>();
     const auto a = s.arrival.begin() + static_cast<std::ptrdiff_t>(idx(pin) * k);
     return {{s.slew[idx(pin) * 2], s.slew[idx(pin) * 2 + 1]}, {a, a + static_cast<std::ptrdiff_t>(k)}};
   }
@@ -1380,14 +1386,15 @@ struct GraphSta::State : DesignListener {
     for (const auto& p : pins) s.pins.push_back({p.at, {p.cap[0], p.cap[1]}});
     out.length = estimated_net(s, w, near(), um, out.load, out.tau);
   }
+  template <bool Early>
   bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const {
-    const Side& s = side[0];
+    const Side& s = of<Early>();
     const Design& d = *seen;
-    const std::size_t k = timing_values();
+    const std::size_t k = timing_values<Early>();
     out.arrival.resize(k);
     const Id cell = d.pins()[idx(drv)].cell;
     const std::int32_t l = cell == kInvalidId ? -1 : master == kInvalidId ? cell_lib[idx(cell)] : master_lib[idx(master)];
-    drive_net<false>(
+    drive_net<Early>(
         d, net_of(d, drv), drv, l, load,
         [&](Id from) {
           for (const Changed& c : changed)
@@ -1397,19 +1404,20 @@ struct GraphSta::State : DesignListener {
         [](std::uint32_t, float) {}, out.arrival.data(), out.slew.data());
     return out.slew[0] >= 0 || out.slew[1] >= 0;
   }
+  template <bool Early>
   bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const {
     const TimingCell& c = lib->cells[idx(master_lib[idx(b.master)])];
     out.slew = {kNoSlew, kNoSlew};
-    out.arrival.assign(in.arrival.size(), -kInf);
+    out.arrival.assign(in.arrival.size(), Early ? kInf : -kInf);
     float total[2] = {kNoSlew, kNoSlew};
     for (const TimingArc& a : c.arcs) {
       const std::size_t i = a.in_rise, o = a.out_rise;
       if (in.slew[i] < 0) continue;
       float delay, os, ot;
-      arc_values<false>(a, in.slew[i], load, delay, os, ot);
-      for (std::size_t g = 0; g < in.arrival.size(); g += 2) out.arrival[g + o] = std::max(out.arrival[g + o], in.arrival[g + i] + delay);
-      out.slew[o] = std::max(out.slew[o], os);
-      total[o] = std::max(total[o], ot);
+      arc_values<Early>(a, in.slew[i], load, delay, os, ot);
+      for (std::size_t g = 0; g < in.arrival.size(); g += 2) out.arrival[g + o] = worse<Early>(out.arrival[g + o], in.arrival[g + i] + delay);
+      out.slew[o] = out.slew[o] < 0 ? os : worse<Early>(out.slew[o], os);
+      total[o] = total[o] < 0 ? ot : worse<Early>(total[o], ot);
     }
     for (int e = 0; e < 2; ++e) {
       float& x = out.slew[static_cast<std::size_t>(e)];
@@ -1426,11 +1434,12 @@ struct GraphSta::State : DesignListener {
       for (std::size_t g = e; g < drv.arrival.size(); g += 2) out.arrival[g] = drv.arrival[g] + w.delay;
     }
   }
+  template <bool Early>
   float slack(Id sink, const Signal& x, Id master) const {
-    const Side& s = side[0];
+    const Side& s = of<Early>();
     const Design& d = *seen;
-    const std::size_t k = timing_values();
-    float extra[2] = {0.0f, 0.0f};  // what the slew costs behind the pin
+    const std::size_t k = timing_values<Early>();
+    float extra[2] = {0.0f, 0.0f};  // what the slew adds behind the pin: to the delay, or to a check (hold: takes off)
     const std::uint16_t q = lib_pin[idx(sink)];
     if (q != 0xffff) {
       const std::size_t c = idx(d.pins()[idx(sink)].cell);
@@ -1439,7 +1448,7 @@ struct GraphSta::State : DesignListener {
       const float* old = &s.slew[idx(sink) * 2];
       bool seen_arc[2] = {false, false};
       const auto take = [&](int e, float v) {
-        extra[e] = seen_arc[e] ? std::max(extra[e], v) : v;
+        extra[e] = seen_arc[e] ? worse<Early>(extra[e], v) : v;
         seen_arc[e] = true;
       };
       for (std::uint32_t i = info[l].from_begin[q]; i < info[l].from_begin[q + 1u]; ++i) {
@@ -1450,20 +1459,21 @@ struct GraphSta::State : DesignListener {
         const Id n = net_of(d, out);
         if (n == kInvalidId || driver[idx(n)] != out || level[idx(n)] < 0) continue;
         const float load = s.load[idx(n)].total(a.out_rise);
-        take(a.in_rise, lib->worst(a.delay[0], x.slew[e], load) - lib->worst(a.delay[0], old[e], load));
+        const auto delay = [&](float slew) { return Early ? lib->best(a.delay[1], slew, load) : lib->worst(a.delay[0], slew, load); };
+        take(a.in_rise, delay(x.slew[e]) - delay(old[e]));
       }
       const TimingCell& next = master == kInvalidId ? t : lib->cells[idx(master_lib[idx(master)])];
       if (role[idx(sink)] >= 0)
         for (const Capture& y : captures[idx(endpoints[idx(role[idx(sink)])].captures)])
-          if (!y.hold && y.check >= 0)
+          if (y.hold == Early && y.check >= 0)
             for (int e = 0; e < 2; ++e)
               if (y.data[e] && x.slew[idx(e)] >= 0 && old[e] >= 0)
-                take(e, lib->worst(next.checks[idx(y.check)].margin, x.slew[idx(e)], y.clock_slew) - lib->worst(t.checks[idx(y.check)].margin, old[e], y.clock_slew));
+                take(e, (Early ? -1.0f : 1.0f) * (lib->worst(next.checks[idx(y.check)].margin, x.slew[idx(e)], y.clock_slew) - lib->worst(t.checks[idx(y.check)].margin, old[e], y.clock_slew)));
     }
     float w = kInf;
     const float* need = s.need.data() + idx(sink) * k;
     for (std::size_t i = 0; i < k; ++i)
-      if (std::isfinite(x.arrival[i]) && std::isfinite(need[i])) w = std::min(w, need[i] - x.arrival[i] - extra[i & 1]);
+      if (std::isfinite(x.arrival[i]) && std::isfinite(need[i])) w = std::min(w, Early ? x.arrival[i] + extra[i & 1] - need[i] : need[i] - x.arrival[i] - extra[i & 1]);
     return w;
   }
 
@@ -1474,7 +1484,7 @@ struct GraphSta::State : DesignListener {
     if (q == 0xffff) return 0.0f;
     const Side& s = side[0];
     const Design& d = *seen;
-    const std::size_t k = timing_values(), c = idx(d.pins()[idx(sink)].cell), l = static_cast<std::size_t>(cell_lib[c]);
+    const std::size_t k = timing_values<false>(), c = idx(d.pins()[idx(sink)].cell), l = static_cast<std::size_t>(cell_lib[c]);
     float sum = 0.0f;
     for (std::uint32_t i = info[l].from_begin[q]; i < info[l].from_begin[q + 1u]; ++i) {
       const TimingArc& a = lib->cells[l].arcs[info[l].from_arcs[i]];
@@ -1494,33 +1504,108 @@ struct GraphSta::State : DesignListener {
     return sum;
   }
 
+  template <bool Early>
+  void endpoints_behind(double below, std::vector<float>& weight) const {
+    const Side& s = of<Early>();
+    const Design& d = *seen;
+    const std::size_t k = timing_values<Early>();
+    const auto limit = static_cast<float>(below);
+    weight.assign(d.num_pins(), 0.0f);
+    const auto fails = [&](std::size_t from, std::size_t out, int in, int o, float delay) {
+      const float *a = s.arrival.data() + from * k, *n = s.need.data() + out * k;
+      for (std::size_t g = 0; g < k; g += 2) {
+        const float x = a[g + idx(in)] + delay, r = n[g + idx(o)];
+        if (std::isfinite(x) && std::isfinite(r) && (Early ? x - r : r - x) < limit) return true;
+      }
+      return false;
+    };
+    std::vector<float> share(driver.size(), 0.0f);  // per net: what is behind it, for each of the inputs of its driver that fail
+    /// What is behind the cell of a pin on this level.
+    const auto through = [&](Id p, std::int32_t at) {
+      float w = 0.0f;
+      const std::uint16_t q = lib_pin[idx(p)];
+      if (q == 0xffff) return w;
+      const std::size_t c = idx(d.pins()[idx(p)].cell);
+      const auto l = static_cast<std::size_t>(cell_lib[c]);
+      Id done = kInvalidId;  // arcs to the same output follow each other
+      for (std::uint32_t i = info[l].from_begin[q]; i < info[l].from_begin[q + 1u]; ++i) {
+        const std::uint32_t ai = info[l].from_arcs[i];
+        const TimingArc& a = lib->cells[l].arcs[ai];
+        const Id out = pin_of[pin_base[c] + a.to];
+        if (out == kInvalidId || out == done || s.slew[idx(p) * 2 + a.in_rise] < 0 || is_off(c, ai)) continue;
+        const Id n = net_of(d, out);
+        if (n == kInvalidId || driver[idx(n)] != out || level[idx(n)] <= at || !(share[idx(n)] > 0)) continue;
+        if (fails(idx(p), idx(out), a.in_rise, a.out_rise, s.arc_delay[arc_base[c] + ai])) w += share[idx(n)], done = out;
+      }
+      return w;
+    };
+    const auto do_net = [&](Id net) {
+      const Id drv = driver[idx(net)];
+      float sum = through(drv, level[idx(net)]);  // of adders: one output can start another
+      for (Id p : pins_of(d, net)) {
+        if (p == drv) continue;
+        float w = through(p, level[idx(net)]);
+        if (const std::int32_t r = role[idx(p)]; r >= 0 && s.slack[idx(r)] < limit) w += 1.0f;
+        weight[idx(p)] = w;
+        sum += w;
+      }
+      const Id cell = d.pins()[idx(drv)].cell;
+      weight[idx(drv)] = sum;
+      if (!(sum > 0) || cell == kInvalidId) return;
+      const std::size_t c = idx(cell);
+      const auto l = static_cast<std::size_t>(cell_lib[c]);
+      const std::uint16_t q = lib_pin[idx(drv)];
+      int inputs_failing = 0;
+      Id last = kInvalidId;
+      for (std::uint32_t i = info[l].arcs_to[q]; i < info[l].arcs_to[q + 1u]; ++i) {
+        const TimingArc& a = lib->cells[l].arcs[i];
+        const Id from = pin_of[pin_base[c] + a.from];
+        if (from == kInvalidId || from == last || a.clocked || is_off(c, i) || !live(d, from, level[idx(net)]) || s.slew[idx(from) * 2 + a.in_rise] < 0) continue;
+        if (fails(idx(from), idx(drv), a.in_rise, a.out_rise, s.arc_delay[arc_base[c] + i])) ++inputs_failing, last = from;
+      }
+      share[idx(net)] = inputs_failing > 0 ? sum / static_cast<float>(inputs_failing) : 0.0f;
+    };
+    for (std::size_t l = levels(); l-- > 0;) run(level_nets(l), [&](std::size_t, Id n) { do_net(n); });
+  }
+
+  template <bool Early>
   struct Model final : TimingModel {
     const State& s;
     explicit Model(const State& state) : s(state) {}
+    const TimingModel* hold() const override { return s.side[1].on ? &s.hold_answers : nullptr; }
+    void next_nets(Id net, std::vector<Id>& out) const override {
+      if (net >= 0 && idx(net) < s.level.size() && s.level[idx(net)] >= 0) s.for_fanout(*s.seen, net, [&](Id n) { if (s.level[idx(n)] > s.level[idx(net)]) out.push_back(n); });
+    }
+    void previous_nets(Id net, std::vector<Id>& out) const override {
+      if (net >= 0 && idx(net) < s.level.size() && s.level[idx(net)] >= 0) s.for_fanin(*s.seen, net, [&](Id n) { out.push_back(n); });
+    }
+    void endpoints_behind(double below, std::vector<float>& weight) const override { s.template endpoints_behind<Early>(below, weight); }
     std::span<const Id> alternatives(Id master) const override { return s.alternatives(master); }
     bool dont_use(Id master) const override { return s.dont_use(master); }
     float max_load(Id master) const override { return s.max_load(master); }
     float drive_resistance(Id master) const override { return s.drive_resistance(master); }
     std::span<const Buffer> buffers() const override { return s.buffers(); }
-    std::size_t timing_values() const override { return s.timing_values(); }
+    std::size_t timing_values() const override { return s.template timing_values<Early>(); }
     Id driver(Id net) const override { return s.driver_of(net); }
     bool on_clock(Id net) const override { return net >= 0 && idx(net) < s.net_tags.size() && s.net_tags[idx(net)] >= 0; }
-    std::array<float, 2> pin_cap(Id pin, Id master) const override { return s.pin_cap(pin, master); }
-    Signal signal(Id pin) const override { return s.signal(pin); }
+    std::array<float, 2> pin_cap(Id pin, Id master) const override { return s.template pin_cap<Early>(pin, master); }
+    Signal signal(Id pin) const override { return s.template signal<Early>(pin); }
     WireClass wire_class(int min_layer, int max_layer) const override { return s.wire_class(min_layer, max_layer); }
     void wires(std::span<const NetPin> pins, const WireClass& w, Wires& out) const override { s.wires_of(pins, w, out); }
-    bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const override { return s.drive(drv, master, changed, load, out); }
-    bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const override { return s.drive(b, in, load, out); }
+    bool drive(Id drv, Id master, std::span<const Changed> changed, const DriverLoad& load, Signal& out) const override { return s.template drive<Early>(drv, master, changed, load, out); }
+    bool drive(const Buffer& b, const Signal& in, const DriverLoad& load, Signal& out) const override { return s.template drive<Early>(b, in, load, out); }
     void at_sink(const Signal& drv, const float* tau, Signal& out) const override { s.at_sink(drv, tau, out); }
-    float slack(Id sink, const Signal& x, Id master) const override { return s.slack(sink, x, master); }
-    float harm(Id sink, const Signal& x, double target) const override { return s.harm(sink, x, target); }
+    float slack(Id sink, const Signal& x, Id master) const override { return s.template slack<Early>(sink, x, master); }
+    float harm(Id sink, const Signal& x, double target) const override { return Early ? 0.0f : s.harm(sink, x, target); }
     double shortest_period() const override {
       double p = 0.0;
       for (const SdcClock& c : s.sdc.clocks)
         if (c.period > 0 && (p == 0.0 || c.period < p)) p = c.period;
       return p;
     }
-  } answers{*this};
+  };
+  Model<false> answers{*this};
+  Model<true> hold_answers{*this};
 
   // --- Updates -----------------------------------------------------------------------------
 
@@ -1816,9 +1901,9 @@ void GraphSta::update(const Design& design) { st_->update(design); }
 
 const TimingModel* GraphSta::model() const { return st_->seen && !st_->everything ? &st_->answers : nullptr; }
 
-double GraphSta::net_slack(Id net) const {
+double GraphSta::net_slack(Id net, bool hold) const {
   if (net < 0 || idx(net) >= st_->level.size() || st_->level[idx(net)] < 0) return std::numeric_limits<double>::infinity();
-  return st_->slack_at(st_->side[0], st_->driver[idx(net)], false);
+  return st_->slack_at(st_->side[hold ? 1 : 0], st_->driver[idx(net)], hold);
 }
 
 double GraphSta::net_criticality(Id net) const {
@@ -1830,9 +1915,10 @@ double GraphSta::net_criticality(Id net) const {
 
 TimingSummary GraphSta::summary(bool hold) const { return st_->sum[hold ? 1 : 0]; }
 
-double GraphSta::pin_slack(Id pin) const {
-  if (pin < 0 || idx(pin) * 2 >= st_->side[0].slew.size()) return std::numeric_limits<double>::infinity();
-  return st_->slack_at(st_->side[0], pin, false);
+double GraphSta::pin_slack(Id pin, bool hold) const {
+  const Side& s = st_->side[hold ? 1 : 0];
+  if (pin < 0 || idx(pin) * 2 >= s.slew.size()) return std::numeric_limits<double>::infinity();
+  return st_->slack_at(s, pin, hold);
 }
 
 std::vector<TimingPath> GraphSta::worst_paths(const Design& design, std::size_t count) const {

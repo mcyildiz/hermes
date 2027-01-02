@@ -75,7 +75,8 @@ std::string library_text() {
         const bool clock = i == "CK";
         s += std::format("pin({}) {{ direction : input; capacitance : {}; {}", i, cap, clock ? "clock : true;" : "");
         if (ff && !clock)
-          s += "timing() { related_pin : \"CK\"; timing_type : setup_rising; rise_constraint(c) { values(\"8\"); } fall_constraint(c) { values(\"8\"); } }";
+          s += "timing() { related_pin : \"CK\"; timing_type : setup_rising; rise_constraint(c) { values(\"8\"); } fall_constraint(c) { values(\"8\"); } }"
+               "timing() { related_pin : \"CK\"; timing_type : hold_rising; rise_constraint(c) { values(\"3\"); } fall_constraint(c) { values(\"3\"); } }";
         s += "}\n";
         if (ff && !clock) continue;
         const char* sense = ff ? "non_unate" : std::strcmp(k.name, "INV") == 0 ? "negative_unate" : "positive_unate";
@@ -95,7 +96,10 @@ const std::filesystem::path& folder() {
     const auto d = std::filesystem::temp_directory_path() / std::format("hermes_opt_test_{}", std::chrono::steady_clock::now().time_since_epoch().count());
     std::filesystem::create_directories(d);
     std::ofstream(d / "sizes.lib") << library_text();
-    for (int p : {120, 300, 100000}) std::ofstream(d / std::format("{}.sdc", p)) << std::vformat(kSdc, std::make_format_args(p));
+    for (int p : {120, 300, 100000}) {
+      std::ofstream(d / std::format("{}.sdc", p)) << std::vformat(kSdc, std::make_format_args(p));
+      for (int early : {0, 60}) std::ofstream(d / std::format("{}_{}.sdc", p, early)) << std::vformat(kSdc, std::make_format_args(p)) << "set_clock_uncertainty -hold " << early << " a\n";
+    }
     return d;
   }();
   return dir;
@@ -106,6 +110,14 @@ TimingOptions timing(int period) {
   o.engine = "graph";
   o.liberty = {(folder() / "sizes.lib").string()};
   o.sdc = (folder() / std::format("{}.sdc", period)).string();
+  return o;
+}
+
+/// With hold checks, and this much more that signals have to stay.
+TimingOptions hold_timing(int period, int early) {
+  TimingOptions o = timing(period);
+  o.hold = true;
+  o.sdc = (folder() / std::format("{}_{}.sdc", period, early)).string();
   return o;
 }
 
@@ -261,6 +273,8 @@ struct Bench {
     c->update(d);
     b->update(d);
     eng.timing.routed_wires = true;
+    const TimingSummary x = c->summary(true), y = b->summary(true);
+    if (eng.timing.hold && !(std::abs(x.tns - y.tns) < 1e-3 * (1 + std::abs(y.tns)) && std::abs(x.worst_slack - y.worst_slack) < 1e-2)) return false;
     return std::abs(c->tns() - b->tns()) < 1e-3 * (1 + std::abs(b->tns())) && std::abs(c->wns() - b->wns()) < 1e-2;
   }
 };
@@ -316,14 +330,15 @@ void test_changes_against_new_engine() {
 }
 
 /// What the model says about the design as it is, and about another size, is what the engine finds.
-void test_model_is_right() {
+void model_is_right(bool hold) {
   Bench b(300);
+  if (hold) b.eng.timing = hold_timing(300, 60);
   b.d.set_tracking(true);
   b.d.flush();
   StaEngine* sta = b.eng.sta(b.d);
   sta->update(b.d);
   const auto predict = [&](Id net, Id master, double& worst) {
-    const TimingModel& m = *sta->model();
+    const TimingModel& m = hold ? *sta->model()->hold() : *sta->model();
     std::vector<TimingModel::NetPin> at{{pin_location(b.d, m.driver(net)), {}}};
     std::vector<Id> pins;
     for (Id p : b.d.net_pins(net))
@@ -344,9 +359,9 @@ void test_model_is_right() {
     double w = 0;
     const Id net = static_cast<Id>(n);
     if (sta->model()->driver(net) == kInvalidId || b.d.net_pins(net).size() < 2 || !predict(net, kInvalidId, w)) continue;
-    if (!std::isfinite(sta->net_slack(net)) || w > 1e20) continue;
+    if (!std::isfinite(sta->net_slack(net, hold)) || w > 1e20) continue;
     ++checked;
-    if (std::abs(w - sta->net_slack(net)) > 0.02) CHECK(false && "net as it is");
+    if (std::abs(w - sta->net_slack(net, hold)) > 0.02) CHECK(false && "net as it is");
   }
   CHECK(checked > 500);
   // An AND has the same input capacitance in all sizes: only its output changes.
@@ -366,7 +381,7 @@ void test_model_is_right() {
     b.d.flush();
     sta->update(b.d);
     if (!predict(net, kInvalidId, before)) continue;
-    const double after = sta->net_slack(net);
+    const double after = sta->net_slack(net, hold);
     if (!std::isfinite(after)) continue;
     ++ands;
     CHECK(std::abs(before - after) < 0.05);
@@ -377,6 +392,13 @@ void test_model_is_right() {
     CHECK(predict(net, big, say) && std::abs(say - after) < 2.0);  // the wires on its pins moved a little
   }
   CHECK(ands >= 10);
+}
+void test_model_is_right() {
+  model_is_right(false);
+  model_is_right(true);
+  Bench b(300);
+  b.eng.sta(b.d)->update(b.d);
+  CHECK(b.eng.sta(b.d)->model()->hold() == nullptr);  // no hold checks asked for
 }
 
 void test_each_alone() {
@@ -770,6 +792,141 @@ void test_layers_given_up() {
   CHECK(given_up() == k);  // they do not get layers again
 }
 
+std::size_t count_cells(const Design& d, std::string_view start) {
+  std::size_t k = 0;
+  for (std::size_t i = 0; i < d.num_cells(); ++i) k += !d.cells()[i].removed && d.cell_name(static_cast<Id>(i)).starts_with(start);
+  return k;
+}
+
+/// Every failing endpoint counts once in all: what is at the starts of the paths adds up to their number.
+void test_endpoints_behind() {
+  for (const bool hold : {false, true}) {
+    Bench b(hold ? 300 : 120);
+    b.eng.timing = hold_timing(hold ? 300 : 120, 60);
+    StaEngine* sta = b.eng.sta(b.d);
+    sta->update(b.d);
+    const TimingModel& m = hold ? *sta->model()->hold() : *sta->model();
+    std::vector<float> w;
+    m.endpoints_behind(0.0, w);
+    CHECK(w.size() == b.d.num_pins());
+    double starts = 0;
+    for (std::size_t n = 0; n < b.d.num_nets(); ++n) {
+      const Id p = m.driver(static_cast<Id>(n));
+      if (p == kInvalidId) continue;
+      double sinks = 0;
+      for (Id q : b.d.net_pins(static_cast<Id>(n))) {
+        if (q != p) sinks += w[static_cast<std::size_t>(q)];
+        if (w[static_cast<std::size_t>(q)] > 0) CHECK(sta->pin_slack(q, hold) < 1e-3);
+      }
+      CHECK(std::abs(sinks - w[static_cast<std::size_t>(p)]) < 1e-3 * (1 + sinks));
+      const Id c = b.d.pin(p).cell;
+      if (c == kInvalidId || b.d.cell_master(c).starts_with("FF")) starts += sinks;
+    }
+    const auto fail = static_cast<double>(sta->summary(hold).violations);
+    std::fprintf(stderr, "  %s: %.0f endpoints fail, %.2f at the starts\n", hold ? "hold" : "setup", fail, starts);
+    CHECK(fail > 20 && std::abs(starts - fail) < 0.01 * fail);
+  }
+}
+
+void test_fix_hold() {
+  for (const int period : {100000, 300}) {
+    Bench b(period);
+    b.eng.timing = hold_timing(period, 60);
+    const auto logic = function_of(b.d);
+    OptOptions o;
+    o.max_growth = 1.0;
+    const OptResult r = b.run({"fix_hold", "place"}, o);
+    const OptStepReport& s = r.steps[0];
+    std::fprintf(stderr, "  period %d: %zu changes, %zu delays, hold %.1f -> %.1f ps, %zu -> %zu fail; setup %.1f -> %.1f ps, TNS %.0f -> %.0f\n", period, s.changes,
+                 count_cells(b.d, "opt_hold_"), s.hold_before.worst_slack, s.hold_after.worst_slack, s.hold_before.violations, s.hold_after.violations, s.before.worst_slack,
+                 s.after.worst_slack, s.before.tns, s.after.tns);
+    CHECK(s.hold_before.violations > 50 && s.changes > 0 && count_cells(b.d, "opt_hold_") == r.buffers_added);
+    CHECK(s.after.tns >= s.before.tns - 0.1 && s.after.worst_slack >= std::min(s.before.worst_slack, o.target_slack) - 0.1);
+    if (period == 100000) CHECK(s.hold_after.violations == 0);
+    else CHECK(s.hold_after.tns > 0.5 * s.hold_before.tns);
+    CHECK(function_of(b.d) == logic);
+    CHECK(b.timing_is_right());
+    std::string why;
+    CHECK(check_legal(b.d, 1000, &why));
+  }
+  // Without hold checks it does nothing, and says why.
+  Bench b(300);
+  const std::string before = picture(b.d);
+  const OptResult r = b.run({"fix_hold", "release_hold"});
+  CHECK(r.ran && r.steps[0].changes == 0 && r.steps[0].note.find("sta.user.hold") != std::string::npos && r.steps[1].note == r.steps[0].note);
+  CHECK(picture(b.d) == before);
+}
+
+/// The delays go when hold does not need them, and only then. What saves area keeps hold.
+void test_release_hold() {
+  Bench b(100000);
+  b.eng.timing = hold_timing(100000, 60);
+  const auto logic = function_of(b.d);
+  OptOptions o;
+  o.max_growth = 1.0;
+  o.rounds = 100;
+  CHECK(b.run({"fix_hold"}, o).hold_after.violations == 0);
+  const std::size_t all = count_cells(b.d, "opt_hold_");
+  const OptResult keep = b.run({"release_hold", "remove_buffers", "size_down"}, o);
+  CHECK(keep.hold_after.violations == 0);
+  CHECK(count_cells(b.d, "opt_hold_") * 2 > all);
+  const std::size_t needed = count_cells(b.d, "opt_hold_");
+  // Nobody looks at hold: they stay.
+  b.eng.timing = timing(100000);
+  b.run({"remove_buffers"}, o);
+  CHECK(count_cells(b.d, "opt_hold_") == needed);
+  // Nothing more to wait for: they go, and only they.
+  b.eng.timing = hold_timing(100000, 0);
+  const std::size_t cells = count_cells(b.d, "");
+  b.run({"release_hold"}, o);
+  const std::size_t left = count_cells(b.d, "opt_hold_");
+  std::fprintf(stderr, "  %zu delays, %zu needed, %zu left without the need\n", all, needed, left);
+  CHECK(left * 20 < needed && cells - count_cells(b.d, "") == needed - left);
+  CHECK(function_of(b.d) == logic);
+  CHECK(b.timing_is_right());
+}
+
+/// Hold steps between all others, in any order.
+void test_hold_in_any_order() {
+  const std::vector<std::string> all{"assign_layers", "size_up", "buffer", "remove_buffers", "size_down", "release_layers", "fix_hold", "release_hold", "place", "route"};
+  for (unsigned seed = 1; seed <= 4; ++seed) {
+    Bench b(seed % 2 ? 300 : 120, 800, seed);
+    b.eng.timing = hold_timing(seed % 2 ? 300 : 120, 60);
+    const auto logic = function_of(b.d);
+    std::mt19937 rng(seed);
+    std::vector<std::string> steps{"fix_hold"};
+    for (int i = 0; i < 9; ++i) steps.push_back(all[rng() % all.size()]);
+    steps.insert(steps.end(), {"fix_hold", "place", "route"});
+    const OptResult r = b.run(steps);
+    for (const OptStepReport& s : r.steps)
+      if (s.name == "remove_buffers" || s.name == "size_down" || s.name == "release_hold") CHECK(s.hold_after.tns >= s.hold_before.tns - 0.05 * std::abs(s.hold_before.tns) - 0.5);
+    CHECK(function_of(b.d) == logic);
+    CHECK(b.timing_is_right());
+    std::string why;
+    CHECK(check_legal(b.d, 1000, &why));
+  }
+}
+
+void test_hold_threads_and_undo() {
+  std::string first;
+  for (int t : {1, 3, 8}) {
+    par::set_num_threads(t);
+    Bench b(300, 1000);
+    b.eng.timing = hold_timing(300, 60);
+    b.d.set_tracking(true);
+    b.d.flush();
+    const std::string before = picture(b.d);
+    Transaction undo(b.d);
+    b.run({"size_up", "fix_hold", "place", "remove_buffers", "size_down", "fix_hold", "release_hold", "place"});
+    if (t == 1) first = picture(b.d);
+    else CHECK(picture(b.d) == first);
+    CHECK(picture(b.d) != before);
+    undo.rollback();
+    CHECK(picture(b.d) == before);
+  }
+  par::set_num_threads(0);
+}
+
 class Mark final : public OptOperation {
  public:
   bool for_timing() const override { return false; }
@@ -787,7 +944,7 @@ void test_plug_in_and_errors() {
   register_opt_operation("mark", "a test", [] { return std::make_unique<Mark>(); });
   Bench b(100000, 300);
   CHECK(b.run({"mark"}).steps[0].changes == 3);
-  CHECK(opt_operations().size() == 7);
+  CHECK(opt_operations().size() == 9);
   CHECK(throws([&] { b.run({"size_sideways"}); }, "there are size_up"));
   OptOptions o;
   o.route = "always";
@@ -843,6 +1000,11 @@ int main(int argc, char** argv) {
       {"user_layers_stay", test_user_layers_stay},
       {"layer_adherence", test_layer_adherence},
       {"layers_given_up", test_layers_given_up},
+      {"endpoints_behind", test_endpoints_behind},
+      {"fix_hold", test_fix_hold},
+      {"release_hold", test_release_hold},
+      {"hold_in_any_order", test_hold_in_any_order},
+      {"hold_threads_and_undo", test_hold_threads_and_undo},
       {"plug_in_and_errors", test_plug_in_and_errors},
       {"in_the_flow", test_in_the_flow},
   };

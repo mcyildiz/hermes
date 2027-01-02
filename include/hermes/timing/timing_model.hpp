@@ -11,7 +11,8 @@
 //
 // Units: ps, fF, kohm. Pairs are [falling edge, rising edge].
 // Times come per group of paths that share their constraints: [group * 2 + edge],
-// timing_values() of them. Only setup (late) times.
+// timing_values() of them. A model is about setup (late times); the one that
+// hold() returns answers the same questions with early times and hold slacks.
 
 #include <array>
 #include <limits>
@@ -47,6 +48,10 @@ class TimingModel {
  public:
   virtual ~TimingModel() = default;
 
+  /// The same for hold: earliest times, slack against the hold checks. Null:
+  /// the engine does not look at hold.
+  virtual const TimingModel* hold() const { return nullptr; }
+
   // --- Library cells, by Design::master_names() id ---------------------------------
   /// Cells that do the same with the same pins, itself included, from the
   /// weakest to the strongest. Empty: not known.
@@ -76,6 +81,15 @@ class TimingModel {
   /// Input capacitance of a pin, or what it would be if its cell were `master`.
   virtual std::array<float, 2> pin_cap(Id pin, Id master = kInvalidId) const = 0;
   virtual Signal signal(Id pin) const = 0;
+  /// Adds the nets that a net reaches through one gate, and those that reach
+  /// it. Not through registers. A net can come more than once.
+  virtual void next_nets(Id /*net*/, std::vector<Id>& /*out*/) const {}
+  virtual void previous_nets(Id /*net*/, std::vector<Id>& /*out*/) const {}
+  /// Per pin: about how many endpoints with a slack below `below` are helped
+  /// by a change of the slack there. 1 for such an endpoint. In front of a
+  /// gate it is that behind it, divided by the inputs that are too slow (for
+  /// hold: too fast), as all of them have to change. Empty: not known.
+  virtual void endpoints_behind(double /*below*/, std::vector<float>& weight) const { weight.clear(); }
 
   // --- What if --------------------------------------------------------------------------
   /// Wires. Without a range of layers: as for any net.
@@ -112,7 +126,7 @@ class TimingModel {
   virtual float slack(Id sink, const Signal& s, Id master = kInvalidId) const = 0;
   /// What this signal does to other paths: the slowest edge at an input of a
   /// gate gives the slew behind it, also for paths through another input. ps
-  /// of slack below `target` they lose, about; 0 if nothing.
+  /// of slack below `target` they lose, about; 0 if nothing. Not counted for hold.
   virtual float harm(Id sink, const Signal& s, double target) const = 0;
 };
 

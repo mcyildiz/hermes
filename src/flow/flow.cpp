@@ -187,7 +187,7 @@ std::string flow_options_json(const FlowOptions& o) {
     j.key("steps").begin_array();
     for (const std::string& s : o.optimization.steps) j.value(s);
     j.end_array();
-    j.kv("place", o.optimization.place).kv("route", o.optimization.route).kv("target_slack", o.optimization.target_slack);
+    j.kv("place", o.optimization.place).kv("route", o.optimization.route).kv("target_slack", o.optimization.target_slack).kv("hold_slack", o.optimization.hold_slack);
     j.kv("keep_slack", o.optimization.keep_slack).kv("max_growth", o.optimization.max_growth).kv("layer_room", o.optimization.layer_room);
     j.end_object();
   }

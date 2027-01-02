@@ -66,6 +66,7 @@ add_library(hermes_core
   src/opt/optimizer.cpp
   src/opt/sizing.cpp
   src/opt/buffering.cpp
+  src/opt/hold.cpp
   src/opt/layers.cpp
   src/place/congestion.cpp
   src/place/density_screen.cpp

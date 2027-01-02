@@ -1570,8 +1570,11 @@ was clicked, `wire_status fixed region=10,10,20,20` those that touch the area an
 inside. `wire_status global ...` frees them, and `wire_status` alone counts them. Fixed wires:
 
 * stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), which take
-  the other wires of the net. Other nets see their tracks as used. The congestion
-  estimate inside `place` does not.
+  the other wires of the net. Other nets see their tracks as used, in `place` as well: its
+  congestion estimate, the quick L/Z pass of detailed placement and the search for
+  spots with too few tracks. A net with fixed wires counts there with these wires and
+  an estimate of what it still needs. If you fix the wires of a finished block, fix its cells too:
+  cells placed somewhere else leave the wires behind, where they only take tracks.
 * are part of the net's route: the router makes the rest, joined to them. If cells
   move, they stay, and `global_route` joins the pins to them with new wires.
 * keep their net as it is in `optimize`: no buffers in it, no other layers.
@@ -1581,7 +1584,12 @@ pin's shapes on its layer; a pin without shapes is a point
 on the lowest metal. Wires are joined where they touch on a layer, and through vias. This is checked only for
 nets with such wires, after reading them and when pins or wires changed. `wire_status` says how many nets are open.
 
-`undo` does not take back `wire_status`. DEF and `.hdb` files store it, see
+`undo` takes back `wire_status`, in order with moves and deletes. If a route
+was made in between, nets with new wires stay as they are. The step keeps only what changed:
+4 bytes per net when global wires become fixed, about 32 when fixed ones become detailed. When wires
+are set free it keeps them as they were, about 400 bytes per net (adaptec2), until the history ends.
+
+DEF and `.hdb` files store the status, see
 [Wires of nets in files](#wires-of-nets-in-files). Designs with only `global`
 wires need no memory for it. Else it is one byte per net, and for each net with other wires
 24 bytes and 13 per wire and via (about 130 per net).

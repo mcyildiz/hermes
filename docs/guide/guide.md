@@ -482,13 +482,15 @@ wire_status
 
 Every wire and via has its own status: `global` (from the global router), `detailed` (from a routed DEF, or set by you) or `fixed`. The first two commands fix all wires of nets, the third only the wire you clicked, the fourth the wires that touch the area and the vias inside. The fifth frees wires, and the last counts the wires of each status. The net inspector shows the counts, and the status of the clicked wire with a button (**Fix this wire**) to fix or free it.
 
-Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used. The router makes the rest of the net and joins it to them. If cells move, fixed wires stay where they are, and `global_route` joins the pins to them with new wires. `optimize` puts no buffers in nets with fixed wires and does not change their layers.
+Fixed wires stay through `place`, a full `global_route` and `delete` (without `fixed=yes`), and other nets see their tracks as used, also in the congestion estimates of `place`. The router makes the rest of the net and joins it to them. If cells move, fixed wires stay where they are, and `global_route` joins the pins to them with new wires. `optimize` puts no buffers in nets with fixed wires and does not change their layers.
 
-`undo` does not take back a status. `.def` and `.hdb` files keep detailed and fixed wires, see [Wires in files](#wire-files).
+If you fix the wires of a finished block, fix its cells too. Otherwise `place` moves the cells away and the old wires only take up tracks.
+
+`undo` takes back a change of status. `.def` and `.hdb` files keep detailed and fixed wires, see [Wires in files](#wire-files).
 
 ### Moving and undo {#undo k="undo revert move cell drag ctrl-z history"}
 
-Cmd (Ctrl) + drag moves the selected cell, as does `move <cell> x y` (lower-left corner, microns). `undo` or Cmd (Ctrl) + Z takes back moves and deletes, one at a time. Steps that place cells, and `optimize`, end the history. For an Undo button in the toolbar: `set gui.user.undo_button true`, or the same option in `hermes.cfg` to keep it.
+Cmd (Ctrl) + drag moves the selected cell, as does `move <cell> x y` (lower-left corner, microns). `undo` or Cmd (Ctrl) + Z takes back moves, deletes and changes of wire status, one at a time. Steps that place cells, and `optimize`, end the history. For an Undo button in the toolbar: `set gui.user.undo_button true`, or the same option in `hermes.cfg` to keep it.
 
 After deleting or moving, `global_route` reroutes only what changed. Deleting a macro makes the next one a full route.
 

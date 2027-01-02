@@ -1490,6 +1490,14 @@ void App::render() {
       r.draw_segments(BufferId::SelWires, 0, nw, s);
       s.color = kSelect;
       if (clicked_wire && nw) r.draw_segments(BufferId::SelWires, nw - 1, 1, s);
+      // The cuts again, where the highlight went over them.
+      if (nw && detail_wanted_ && detail_ && layers.visible(LayerSet::kVias) && r.size(BufferId::Vias) <= 200000) {
+        DrawStyle v = st;
+        v.visible_mask.reset();
+        v.visible_mask.set(LayerSet::kVias);
+        v.border_px = std::max(1.0f, ui_scale * 0.75f);
+        r.draw_rects(BufferId::Vias, 0, r.size(BufferId::Vias), v);
+      }
       s.outline_only = true;
       s.border_px = 2.0f;
       s.grow_px = 2.0f;

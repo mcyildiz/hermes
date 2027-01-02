@@ -546,7 +546,8 @@ IncrementalPlaceResult IncrementalPlacer::place(Design& design, std::span<const 
 namespace {
 
 /// Cells to take out of `area` until at most `most` nets must cross its border.
-std::vector<Id> cells_to_move(const Design& d, const Rect& area, double most, std::span<const Id> cells) {
+/// `kept`: nets that have their tracks already; may be null.
+std::vector<Id> cells_to_move(const Design& d, const Rect& area, double most, std::span<const Id> cells, const KeptTracks* kept) {
   // Per net: its pins' cells inside, and whether it has a pin outside.
   struct NetSide {
     int inside = 0;  // cells and other pins in the area
@@ -568,6 +569,7 @@ std::vector<Id> cells_to_move(const Design& d, const Rect& area, double most, st
   double crossing = 0.0;
   std::vector<Id> seen;
   for (std::size_t k = 0; k < ids.size(); ++k) {
+    if (kept && kept->crosses(ids[k])) continue;
     seen.clear();
     for (Id p : d.net_pins(ids[k])) {
       if (!area.contains(pin_location(d, p))) {
@@ -590,6 +592,7 @@ std::vector<Id> cells_to_move(const Design& d, const Rect& area, double most, st
       const Id n = d.pin(p).net;
       if (n == kInvalidId || std::find(last, last + m, n) != last + m) continue;
       if (m < 32) last[m++] = n;
+      if (kept && kept->crosses(n)) continue;
       const NetSide& s = nets[slot(n)];
       if (s.outside && s.inside == 1) ++g;
       if (!s.outside && s.inside > 1) --g;
@@ -634,6 +637,7 @@ std::vector<Id> cells_to_move(const Design& d, const Rect& area, double most, st
       const Id n = d.pin(p).net;
       if (n == kInvalidId || std::find(seen.begin(), seen.end(), n) != seen.end()) continue;
       seen.push_back(n);
+      if (kept && kept->crosses(n)) continue;
       NetSide& s = nets[slot(n)];
       --s.inside;
       s.outside = true;
@@ -693,6 +697,7 @@ DenseSpotFixResult fix_dense_spots(Design& design, const GlobalRouter& router, c
   r.overflow_before = r.overflow_after = now.overflow;
   if (now.spots.empty()) return r;
   design.own_cells();
+  const auto kept = router.kept_tracks(design, router.gcell_grid(design));
   for (r.rounds = 0; r.rounds < opts.rounds && !now.spots.empty(); ++r.rounds) {
     if (ctl && ctl->cancelled()) break;
     // The worst window of each place.
@@ -708,7 +713,7 @@ DenseSpotFixResult fix_dense_spots(Design& design, const GlobalRouter& router, c
       cells.clear();
       for (Id i = 0; i < static_cast<Id>(design.num_cells()); ++i)
         if (const Cell& c = design.cells()[idx(i)]; !c.removed && c.bbox().overlaps(p.area)) cells.push_back(i);
-      const std::vector<Id> go = cells_to_move(design, p.area, opts.usable * p.tracks, cells);
+      const std::vector<Id> go = cells_to_move(design, p.area, opts.usable * p.tracks, cells, kept.get());
       out.insert(out.end(), go.begin(), go.end());
     }
     std::sort(out.begin(), out.end());

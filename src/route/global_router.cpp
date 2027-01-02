@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <stdexcept>
@@ -556,6 +557,14 @@ struct GlobalRouter::State {
   std::unordered_map<Id, Held> held;   // of the nets with kFixed and not kWhole
   bool keep_detailed = true;           // GlobalRouterOptions::keep_detailed, as `hold` has it
   bool loosened = false;               // `stored` has wires that are outdated
+  /// GlobalRouter::kept_tracks() of `wires`, made when placement first asks.
+  struct KeptCache {
+    std::mutex lock;
+    std::shared_ptr<const StoredWires> wires;
+    std::vector<bool> routable;  // layers
+    std::shared_ptr<const KeptTracks> tracks;
+  };
+  mutable KeptCache kept_cache;
   LayerStack kept_stack;  // these two only without a graph
   BinGrid kept_grid;
   std::uint8_t hold_of(Id net) const { return hold.empty() ? std::uint8_t{0} : hold[static_cast<std::size_t>(net)]; }
@@ -2856,7 +2865,7 @@ KeptRoutes take_kept(GlobalRouter::State& s) {
 /// its layer at every GCell border it crosses; nets with nothing but kept
 /// wires that still reach their pins have the route of `old` if the GCells are
 /// the same. Of all other wires nothing is stored any more.
-void place_kept(GlobalRouter::State& s, const Design& d, KeptRoutes old) {
+void place_kept(GlobalRouter::State& s, const Design& d, KeptRoutes old, bool quick) {
   const std::size_t nn = s.edges.size();
   s.held.clear();
   if (!s.stored) {
@@ -2906,9 +2915,9 @@ void place_kept(GlobalRouter::State& s, const Design& d, KeptRoutes old) {
       s.recompute_box(net, pins);
     }
   });
+  s.loosened = s.loosened || hold != s.hold;
   s.hold = std::move(hold);
-  s.loosened = true;
-  s.tidy();
+  if (!quick) s.tidy();  // `quick`: gone soon, not worth a copy
   for (std::size_t k = 0; k < nets.size(); ++k)
     if ((s.hold_of(nets[k]) & (kFixed | kWhole)) == kFixed) s.held.emplace(nets[k], std::move(held[k]));
   std::erase_if(nets, [&](Id n) { return s.hold_of(n) == 0; });
@@ -3262,13 +3271,42 @@ CongestionMap GlobalRouter::make_map(const Design& design) const {
   return map;
 }
 
+std::shared_ptr<const KeptTracks> GlobalRouter::kept_tracks(const Design& design, const BinGrid& grid) const {
+  const std::shared_ptr<const StoredWires> wires = st_->tidied();
+  if (!wires) return nullptr;
+  const LayerStack stack = layer_stack_for(design, usage_options(opts_, grid));
+  std::vector<bool> routable;
+  for (const LayerInfo& l : stack.layers) routable.push_back(l.routable);
+  State::KeptCache& c = st_->kept_cache;
+  const std::lock_guard g(c.lock);
+  if (!c.tracks || c.wires != wires || c.routable != routable || c.tracks->grid().nx() != grid.nx() || c.tracks->grid().ny() != grid.ny() || c.tracks->grid().region() != grid.region()) {
+    const auto t0 = Clock::now();
+    c.tracks = nullptr;
+    c.tracks = std::make_shared<const KeptTracks>(design, *wires, stack, grid);
+    c.wires = wires;
+    c.routable = routable;
+    HLOG_VERBOSE(log_grt, "tracks of fixed wires: {:.1f} MB, {:.3f} s", static_cast<double>(c.tracks->memory_bytes()) / 1e6, since(t0));
+  }
+  return c.tracks->empty() ? nullptr : c.tracks;
+}
+
 void GlobalRouter::estimate_congestion(const Design& design, CongestionMap& map) const {
-  estimate_rudy(design, map);
-  if (opts_.capacity_per_gcell > 0.0) return;
+  const auto kept = kept_tracks(design, map.grid());
+  if (kept) {
+    const RudyNets other = kept->still_needed(design);
+    estimate_rudy(design, map, &other);
+  } else {
+    estimate_rudy(design, map);
+  }
+  if (opts_.capacity_per_gcell > 0.0) {
+    if (kept) kept->add_to(map, false);
+    return;
+  }
   // RUDY deposits wire length; a GCell's tracks are used by length / GCell
   // side (half the wire taken as horizontal, half vertical).
   const double bw = static_cast<double>(map.grid().bin_width()), bh = static_cast<double>(map.grid().bin_height());
   map.scale_demand(0.5 * (1.0 / bw + 1.0 / bh));
+  if (kept) kept->add_to(map, true);
 }
 
 RouteGraph GlobalRouter::empty_graph(const Design& design, bool via_room) const {
@@ -3279,12 +3317,23 @@ RouteGraph GlobalRouter::empty_graph(const Design& design, bool via_room) const 
 }
 
 DenseSpots GlobalRouter::dense_spots(const Design& design, const DenseSpotOptions& o) const {
-  const RouteGraph g = empty_graph(design, o.vias);
+  RouteGraph g = empty_graph(design, o.vias);
   const BinGrid& grid = g.grid();
+  const auto kept = kept_tracks(design, grid);
+  if (kept) kept->take_from(g);
   const ShortWires direct(design, g.stack(), TrackMap(design, g.stack(), g.h_layers(), g.v_layers()), direct_reach(design, opts_, grid));
-  if (!direct.on() || o.drop) return find_dense_spots(design, g, o);
+  if (o.drop || (!direct.on() && !kept)) return find_dense_spots(design, g, o);
   DenseSpotOptions with = o;
-  with.drop = [&](Id net, std::vector<int>& nodes) { direct.drop(design, grid, net, nodes); };
+  with.drop = [&](Id net, std::vector<int>& nodes) {
+    if (kept && kept->has(net)) {
+      if (kept->crosses(net)) return nodes.clear();
+      nodes.push_back(kept->nodes(net).front());  // all its kept wires are in this one
+      std::sort(nodes.begin(), nodes.end());
+      nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+      return;
+    }
+    if (direct.on()) direct.drop(design, grid, net, nodes);
+  };
   return find_dense_spots(design, g, with);
 }
 
@@ -4260,6 +4309,8 @@ NegotiateStats negotiate(GlobalRouter::State& s, const Design& d, const GlobalRo
 
 namespace {
 
+std::unique_ptr<GlobalRouter::State> only_kept(const GlobalRouter::State& s);
+
 /// Empty routes on a new graph for the design as it is now.
 void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRouterOptions& o, const BinGrid& grid, bool quick = false) {
   const auto t0 = Clock::now();
@@ -4269,6 +4320,8 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   NetTimings timing;
   if (!quick && o.pin_timing && s.ask_pins) timing = s.ask_pins(false);
   if (!quick) warn_grid_options(design, o, grid);
+  s.kept_cache.tracks = nullptr;
+  s.kept_cache.wires = nullptr;
   KeptRoutes kept = take_kept(s);
   s.g = RouteGraph(design, grid, usage_options(o, grid));
   s.g.set_full_cost(static_cast<float>(o.full_cost));
@@ -4290,7 +4343,7 @@ void start_routes(GlobalRouter::State& s, const Design& design, const GlobalRout
   if (quick) s.prio = {};
   else set_groups(s, design, o, slack);
   set_crit(s, design, o, timing);
-  place_kept(s, design, std::move(kept));
+  place_kept(s, design, std::move(kept), quick);
   s.macro_key = macro_key(design);
   s.obs_key = obs_key(design, s.g.stack());
   s.trial = false;
@@ -5000,7 +5053,7 @@ GlobalRouteResult GlobalRouter::route(const Design& design, RunControl* ctl) {
   return res;
 }
 
-RouteDemand GlobalRouter::pattern_demand(const Design& design, double gcell_rows) const {
+RouteDemand GlobalRouter::pattern_demand(const Design& design, double gcell_rows, const GlobalRouter* kept) const {
   const auto t0 = Clock::now();
   GlobalRouterOptions o = opts_;
   if (gcell_rows > 0.0) {
@@ -5008,7 +5061,8 @@ RouteDemand GlobalRouter::pattern_demand(const Design& design, double gcell_rows
     o.gcell_tracks = 0.0;
     o.grid_x = o.grid_y = 0;
   }
-  const GlobalRouter own(o);
+  GlobalRouter own(o);
+  if (const State& from = kept ? *kept->st_ : *st_; from.stored) own.st_ = only_kept(from);
   State& s = *own.st_;
   start_routes(s, design, o, own.gcell_grid(design), true);
   const std::vector<Id> order = net_order(s, design, true);
@@ -5685,6 +5739,26 @@ GlobalRouter::RemovedRoutes::RemovedRoutes(RemovedRoutes&&) noexcept = default;
 GlobalRouter::RemovedRoutes& GlobalRouter::RemovedRoutes::operator=(RemovedRoutes&&) noexcept = default;
 std::size_t GlobalRouter::RemovedRoutes::nets() const { return data_ ? data_->nets : 0; }
 
+namespace {
+/// Gives a net without a route its kept wires, as they are stored, with their
+/// tracks. `whole`: they are all it needs, else the next update() adds the rest.
+void lay_kept(GlobalRouter::State& s, const Design& design, Id n, bool whole) {
+  const auto i = static_cast<std::size_t>(n);
+  Held h = make_held(s, n, whole);
+  add(s, n, h.edges, h.layers.data());
+  if (!whole) s.held[n] = std::move(h);
+  std::vector<int> pins;
+  pin_nodes(s, design, n, pins);
+  s.recompute_box(n, pins);
+  if (counts_stacks(s.g)) {
+    std::vector<std::uint32_t> st;
+    net_stacks(s.g, scratch(s.g), pins, pin_masks(s, design, n, pins), s.edges[i], s.layers[i], st);
+    set_stacks(s, n, std::move(st));
+  }
+  measure_nets(s, design, std::span(&n, 1));
+}
+}  // namespace
+
 GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(const Design& design, std::span<const Id> nets, bool with_kept) {
   State& s = *st_;
   RemovedRoutes out;
@@ -5728,19 +5802,7 @@ GlobalRouter::RemovedRoutes GlobalRouter::remove_routes(const Design& design, st
     if (rest) {
       s.set_hold(n, kStored | kFixed);
       s.loosened = true;
-      if (s.routed) {
-        const Held& h = s.held[n] = make_held(s, n);
-        add(s, n, h.edges, h.layers.data());
-        std::vector<int> pins;
-        pin_nodes(s, design, n, pins);
-        s.recompute_box(n, pins);
-        if (counts_stacks(s.g)) {
-          std::vector<std::uint32_t> st;
-          net_stacks(s.g, scratch(s.g), pins, pin_masks(s, design, n, pins), s.edges[i], s.layers[i], st);
-          set_stacks(s, n, std::move(st));
-        }
-        measure_nets(s, design, std::span(&n, 1));
-      }
+      if (s.routed) lay_kept(s, design, n, false);
     } else {
       s.forget(n);
     }
@@ -5757,11 +5819,16 @@ std::unique_ptr<GlobalRouter::State> only_kept(const GlobalRouter::State& s) {
   auto out = std::make_unique<GlobalRouter::State>();
   if (!s.stored) return out;
   out->hold = s.hold;
+  bool fewer = s.loosened;
   for (std::size_t n = 0; n < out->hold.size(); ++n)
-    if (std::uint8_t& h = out->hold[n]; h != 0 && !s.all_fixed(static_cast<Id>(n))) h = (h & kFixed) != 0 ? kStored | kFixed : 0;
+    if (std::uint8_t& h = out->hold[n]; h != 0 && !s.all_fixed(static_cast<Id>(n))) {
+      const std::uint8_t now = (h & kFixed) != 0 ? kStored | kFixed : 0;
+      fewer = fewer || now != h;
+      h = now;
+    }
   out->keep_detailed = s.keep_detailed;
   out->stored = s.stored;
-  out->loosened = true;
+  out->loosened = fewer;  // else the two share them
   out->tidy();
   if (!out->stored) return out;
   out->kept_stack = s.stack();
@@ -6097,12 +6164,59 @@ std::size_t GlobalRouter::open_pins(const Design& design, Id net) const {
   return has_wires(net) && net_live(design, net) ? find_opens(design, *st_, net, real_route(design, *st_, net)).pins : design.net_pins(net).size();
 }
 
-GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to) { return change_status(design, nets, {}, to); }
-GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const WirePick> wires, WireStatus to) { return change_status(design, {}, wires, to); }
+GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to, StatusUndo* undo) { return change_status(design, nets, {}, nullptr, to, undo); }
+GlobalRouter::StatusChange GlobalRouter::set_wire_status(const Design& design, std::span<const WirePick> wires, WireStatus to, StatusUndo* undo) { return change_status(design, {}, wires, nullptr, to, undo); }
 
-GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std::span<const Id> of_nets, std::span<const WirePick> of_wires, WireStatus to) {
+/// A status for each wire and each via of some nets, and which wires those are.
+struct GlobalRouter::StatusMarks {
+  std::vector<Id> nets;
+  std::vector<std::uint64_t> wires;  // wires_hash()
+  std::vector<std::size_t> begin;    // of each net, in `marks`, and the end
+  std::vector<WireStatus> marks;     // the net's wires, then its vias
+};
+struct GlobalRouter::StatusUndo::Data {
+  /// A net that gave up wires: its route on the graph, and what is not in `stored`.
+  struct Given {
+    Id net;
+    std::uint8_t hold, hold_then;  // before and after the change
+    std::uint64_t key, place, edges;
+  };
+  std::vector<Id> global;  // all their wires were Global
+  StatusMarks marked;      // the same wires with another status
+  std::vector<Given> given;
+  std::shared_ptr<const StoredWires> stored;  // the wires of `given`
+  std::uint64_t made = 0;  // State::made; 0: without a graph
+};
+GlobalRouter::StatusUndo::StatusUndo() = default;
+GlobalRouter::StatusUndo::~StatusUndo() = default;
+GlobalRouter::StatusUndo::StatusUndo(StatusUndo&&) noexcept = default;
+GlobalRouter::StatusUndo& GlobalRouter::StatusUndo::operator=(StatusUndo&&) noexcept = default;
+std::size_t GlobalRouter::StatusUndo::nets() const { return data_ ? data_->global.size() + data_->marked.nets.size() + data_->given.size() : 0; }
+std::size_t GlobalRouter::StatusUndo::memory_bytes() const {
+  if (!data_) return 0;
+  const auto of = [](const auto& v) { return v.capacity() * sizeof(v[0]); };
+  const StatusMarks& m = data_->marked;
+  return sizeof(Data) + of(data_->global) + of(m.nets) + of(m.wires) + of(m.begin) + of(m.marks) + of(data_->given) + (data_->stored ? data_->stored->memory_bytes() : 0);
+}
+
+namespace {
+std::uint64_t edges_hash(const GlobalRouter::State& s, Id net) {
+  std::uint64_t h = 0x65;
+  const auto n = static_cast<std::size_t>(net);
+  for (std::size_t k = 0; k < s.edges[n].size(); ++k) h = mix(h, static_cast<std::uint64_t>(s.edges[n][k]) << 8 | s.layers[n][k]);
+  return h;
+}
+std::uint64_t wires_hash(const LocalRoute& r) {
+  std::uint64_t h = mix(r.wires.size(), r.vias.size());
+  for (const WireSegment& w : r.wires) h = mix(mix(mix(h, static_cast<std::uint64_t>(w.a.x)), static_cast<std::uint64_t>(w.a.y)), static_cast<std::uint64_t>(w.b.x - w.a.x + w.b.y - w.a.y) << 8 | static_cast<std::uint64_t>(w.layer));
+  for (const ViaShape& v : r.vias) h = mix(mix(h, static_cast<std::uint64_t>(v.at.x)), static_cast<std::uint64_t>(v.at.y) << 8 | static_cast<std::uint64_t>(v.from));
+  return h;
+}
+}  // namespace
+
+GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std::span<const Id> of_nets, std::span<const WirePick> of_wires, const StatusMarks* marks, WireStatus to, StatusUndo* undo) {
   State& s = *st_;
-  const Picks picks{of_nets, of_wires};
+  const Picks picks{marks ? std::span<const Id>(marks->nets) : of_nets, of_wires};
   StatusChange total;
   s.tidy();
   std::vector<std::uint32_t> order;
@@ -6124,6 +6238,7 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
     StatusChange c;
     std::vector<std::pair<Id, std::uint8_t>> hold;  // what changes
     std::vector<Id> released;                        // all Global now
+    StatusUndo::Data was;                            // with `undo`
   };
   std::vector<Part> parts((nn + kBlock - 1) / kBlock);
   std::vector<StoredWires> stores(parts.size(), StoredWires(from, vertical));
@@ -6141,12 +6256,28 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
       const LocalRoute& r = real_route(design, s, net);
       statuses_of(s, net, r, w, v);
       std::size_t asked = 0, wires = 0, vias = 0;
-      bool freed = false;
+      bool freed = false, to_global = false;
+      const WireStatus* mark = nullptr;  // of its wires, then its vias
+      if (marks) {
+        const std::size_t m = order[begin[k]];
+        if (marks->begin[m + 1] - marks->begin[m] != w.size() + v.size() || marks->wires[m] != wires_hash(r)) {
+          ++p.c.lost;
+          continue;
+        }
+        mark = &marks->marks[marks->begin[m]];
+      }
+      const std::size_t old = p.was.marked.marks.size();
+      if (undo) {
+        p.was.marked.marks.insert(p.was.marked.marks.end(), w.begin(), w.end());
+        p.was.marked.marks.insert(p.was.marked.marks.end(), v.begin(), v.end());
+      }
       const auto set = [&](std::vector<WireStatus>& of, std::size_t i, std::size_t& changed) {
         ++asked;
-        if (of[i] == to) return;
-        freed = freed || (wire_kept(of[i]) && !wire_kept(to));
-        of[i] = to;
+        const WireStatus now = !mark ? to : mark[&of == &v ? w.size() + i : i];
+        if (of[i] == now) return;
+        freed = freed || (wire_kept(of[i]) && !wire_kept(now));
+        to_global = to_global || now == WireStatus::Global;
+        of[i] = now;
         ++changed;
       };
       for (std::size_t q = begin[k]; q < begin[k + 1]; ++q) {
@@ -6155,10 +6286,12 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
       }
       if (asked == 0 || wires + vias == 0) {
         ++(asked == 0 ? p.c.no_wires : p.c.same);
+        p.was.marked.marks.resize(old);
         continue;
       }
       if (s.routed && s.hold_of(net) == 0 && std::find(s.layers[n].begin(), s.layers[n].end(), kNoLayer) != s.layers[n].end()) {
         ++p.c.no_layers;
+        p.was.marked.marks.resize(old);
         continue;
       }
       ++p.c.nets;
@@ -6167,12 +6300,25 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
       const auto count = [&](auto&& f) { return std::count_if(w.begin(), w.end(), f) + std::count_if(v.begin(), v.end(), f); };
       const auto shapes = static_cast<std::ptrdiff_t>(w.size() + v.size()), kept = count(wire_kept), global = count([](WireStatus q) { return q == WireStatus::Global; });
       // Without a graph there is no way to make wires that are not kept.
-      const bool whole = s.routed || ((s.hold_of(net) & kWhole) != 0 && (!freed || to != WireStatus::Global));
+      const bool whole = s.routed || ((s.hold_of(net) & kWhole) != 0 && (!freed || !to_global));
       const std::uint64_t place = s.routed ? s.place[n] : s.stored->nets()[s.stored->find(net)].place;
       // Wires that were read may not reach the pins (place 0): there is more to route.
       const bool all = whole && (kept == shapes || (opts_.keep_detailed && global == 0)) && (place != 0 || s.is_kept(net));
       p.c.released += freed && !all;
-      if (global == shapes || (!whole && kept == 0)) {
+      const bool none = global == shapes || (!whole && kept == 0);  // left to store
+      if (undo) {
+        const std::uint8_t h = s.hold_of(net);
+        if (h != 0 && (h & kWhole) != 0 && whole && !none) {
+          p.was.marked.nets.push_back(net);
+          p.was.marked.wires.push_back(wires_hash(r));
+          p.was.marked.begin.push_back(old);
+        } else {
+          p.was.marked.marks.resize(old);
+          if (h == 0) p.was.global.push_back(net);
+          else p.was.given.push_back({net, h, 0, s.routed ? s.key[n] : 0, place, s.routed ? edges_hash(s, net) : 0});
+        }
+      }
+      if (none) {
         p.hold.push_back({net, 0});
         if (s.routed) p.released.push_back(net);
         continue;
@@ -6193,9 +6339,42 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
         }
     }
   });
+  if (undo && std::any_of(parts.begin(), parts.end(), [](const Part& p) { return p.c.nets > 0; })) {
+    undo->data_ = std::make_unique<StatusUndo::Data>();
+    StatusUndo::Data& u = *undo->data_;
+    u.made = s.routed ? s.made : 0;
+    std::size_t global = 0, marked = 0, all = 0, given = 0;
+    for (const Part& p : parts) global += p.was.global.size(), marked += p.was.marked.nets.size(), all += p.was.marked.marks.size(), given += p.was.given.size();
+    u.global.reserve(global);
+    u.marked.nets.reserve(marked);
+    u.marked.wires.reserve(marked);
+    u.marked.begin.reserve(marked + 1);
+    u.marked.marks.reserve(all);
+    u.given.reserve(given);
+    const auto take = [](auto& from_, auto& out) {
+      out.insert(out.end(), from_.begin(), from_.end());
+      from_ = {};
+    };
+    for (Part& p : parts) {
+      for (std::size_t b : p.was.marked.begin) u.marked.begin.push_back(u.marked.marks.size() + b);
+      take(p.was.global, u.global);
+      take(p.was.marked.nets, u.marked.nets);
+      take(p.was.marked.wires, u.marked.wires);
+      take(p.was.marked.marks, u.marked.marks);
+      take(p.was.given, u.given);
+    }
+    u.marked.begin.push_back(u.marked.marks.size());
+    if (given > 0 && given == s.stored->nets().size()) u.stored = s.stored;
+    else if (given > 0) {
+      std::vector<Id> ids;
+      for (const StatusUndo::Data::Given& g : u.given) ids.push_back(g.net);
+      u.stored = StoredWires::merge(s.stored.get(), [&](Id n) { return std::binary_search(ids.begin(), ids.end(), n) ? 2 : 0; }, {});
+    }
+  }
   std::vector<Id> released;
   bool any = false;
   for (const Part& p : parts) {
+    total.lost += p.c.lost;
     total.nets += p.c.nets, total.wires += p.c.wires, total.vias += p.c.vias;
     total.same += p.c.same, total.no_wires += p.c.no_wires, total.no_layers += p.c.no_layers, total.released += p.c.released;
     for (const auto& [n, h] : p.hold) {
@@ -6228,7 +6407,94 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
       s.dirty.mark(n);
       total.outdated += (h & kAll) == 0 && !route_is_current(design, n);
     }
+  if (undo && undo->data_)
+    for (StatusUndo::Data::Given& g : undo->data_->given) g.hold_then = s.hold_of(g.net);
   return total;
+}
+
+GlobalRouter::StatusRestored GlobalRouter::restore_statuses(const Design& design, StatusUndo undo) {
+  StatusRestored r;
+  if (!undo.data_) return r;
+  State& s = *st_;
+  StatusUndo::Data& u = *undo.data_;
+  s.tidy();
+  const auto take = [&](const StatusChange& c) {
+    r.nets += c.nets;
+    r.outdated += c.outdated;
+    r.lost += c.lost;
+    r.wires = r.wires || c.released > 0;
+  };
+  if (!u.global.empty()) take(change_status(design, u.global, {}, nullptr, WireStatus::Global, nullptr));
+  if (!u.marked.nets.empty()) take(change_status(design, {}, {}, &u.marked, WireStatus::Global, nullptr));
+  if (u.given.empty()) return r;
+
+  // Nets that gave up wires: these come back.
+  r.wires = true;
+  s.hold.resize(std::max(s.hold.size(), s.routed ? s.edges.size() : design.num_nets()), 0);
+  std::vector<Id> same, laid;
+  std::vector<std::uint64_t> place;  // of `laid`
+  std::vector<StoredWires> old;
+  old.emplace_back(u.stored->from(), u.stored->vertical());
+  for (const StatusUndo::Data::Given& g : u.given) {
+    const Id n = g.net;
+    const auto i = static_cast<std::size_t>(n);
+    const std::size_t at = u.stored->find(n);
+    if (i >= s.hold.size() || at == StoredWires::kNone || !net_live(design, n)) {
+      ++r.lost;
+      continue;
+    }
+    if ((s.routed ? s.made : 0) == u.made && s.hold[i] == g.hold_then && (!s.routed || edges_hash(s, n) == g.edges)) {
+      old[0].add_net(*u.stored, at, false);
+      s.hold[i] = g.hold;
+      if (s.routed) s.key[i] = g.key, s.place[i] = g.place;
+      same.push_back(n);
+      continue;
+    }
+    if ((g.hold & kFixed) == 0) {  // detailed wires that were replaced
+      ++r.lost;
+      continue;
+    }
+    old[0].add_net(*u.stored, at, true);
+    const bool all = (g.hold & kAll) != 0 && u.stored->all_of(at, wire_kept);
+    s.hold[i] = static_cast<std::uint8_t>(kStored | kFixed | (all ? kWhole | kAll : 0));
+    laid.push_back(n);
+    place.push_back(all ? g.place : 0);
+  }
+  r.nets += same.size() + laid.size();
+  const auto in = [](const std::vector<Id>& v, Id n) { return std::binary_search(v.begin(), v.end(), n); };
+  s.stored = StoredWires::merge(s.stored.get(), [&](Id n) { return s.hold_of(n) == 0 || in(same, n) || in(laid, n) ? 0 : 2; }, old);
+  if (!s.stored) s.hold.clear();
+  for (Id n : same) s.held.erase(n);
+  for (Id n : laid) s.held.erase(n);
+  if (!s.routed) return r;
+  for (Id n : same) {
+    if ((s.hold_of(n) & (kFixed | kWhole)) == kFixed) s.held[n] = make_held(s, n);
+    s.dirty.mark(n);
+  }
+  measure_nets(s, design, same);
+  for (std::size_t k = 0; k < laid.size(); ++k) {
+    const Id n = laid[k];
+    const auto i = static_cast<std::size_t>(n);
+    rip(s, n);
+    set_local(s, n, {});
+    set_stacks(s, n, {});
+    s.key[i] = 0;
+    s.place[i] = place[k];
+    bool whole = (s.hold_of(n) & kWhole) != 0;
+    if (whole && pins_moved(design, s, n)) {
+      if (all_joined(design, s, n)) {
+        s.place[i] = place_key(design, n);
+      } else {
+        whole = false;
+        s.hold[i] = kStored | kFixed;
+        s.place[i] = 0;
+      }
+    }
+    lay_kept(s, design, n, whole);
+    s.dirty.mark(n);
+    r.outdated += !whole;
+  }
+  return r;
 }
 
 namespace {

@@ -31,12 +31,13 @@ struct Sums {
 }  // namespace
 
 DensityScreen density_screen(const Design& d, const GlobalRouter& router, const RowArea& rows, int max_size, double usable, double closed) {
-  const RouteGraph graph = router.empty_graph(d);
+  RouteGraph graph = router.empty_graph(d);
   DensityScreen r;
   r.grid = graph.grid();
   const BinGrid& g = r.grid;
   const int nx = g.nx(), ny = g.ny();
   const std::size_t N = g.size();
+  const auto kept = router.kept_tracks(d, g);  // their nets have their tracks
 
   std::vector<double> open(N, 0.0), cells(N, 0.0), macro(N, 0.0);  // free row area, std cells, movable macro area
   const auto add = [&](const Rect& q, std::vector<double>& to, double f) {
@@ -71,7 +72,7 @@ DensityScreen density_screen(const Design& d, const GlobalRouter& router, const 
     std::vector<std::pair<int, int>> at;
     std::vector<int> tile;
     for (std::size_t n = lo; n < hi; ++n) {
-      if (d.net(static_cast<Id>(n)).removed) continue;
+      if (d.net(static_cast<Id>(n)).removed || (kept && kept->crosses(static_cast<Id>(n)))) continue;
       at.clear();
       for (Id p : d.net_pins(static_cast<Id>(n))) at.push_back(g.bin_of(pin_location(d, p)));
       for (std::size_t l = 0; l < side.size(); ++l) {
@@ -121,6 +122,7 @@ DensityScreen density_screen(const Design& d, const GlobalRouter& router, const 
     open_h = high(h);
     open_v = high(v);
   }
+  if (kept) kept->take_from(graph);
 
   r.cells_per_area.assign(N, std::numeric_limits<float>::infinity());
   for (int k = 2; k <= std::min({max_size, nx, ny}); k = (k & (k - 1)) ? k / 3 * 4 : k / 2 * 3) {

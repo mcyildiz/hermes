@@ -88,6 +88,7 @@ add_library(hermes_core
   src/route/tracks.cpp
   src/route/wire_parts.cpp
   src/route/wire_status.cpp
+  src/route/kept_tracks.cpp
   src/route/pin_access.cpp
   src/route/pin_density.cpp
   src/route/via_generator.cpp

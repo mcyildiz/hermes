@@ -1470,7 +1470,7 @@ void test_wire_status() {
 
   // Deleting.
   run({"delete routes " + A});
-  CHECK(wires(a) == w && s.undo_depth() == 0 && last().find("fixed=yes") != std::string::npos);
+  CHECK(wires(a) == w && s.undo_depth() == 1 && last().find("fixed=yes") != std::string::npos);
   run({"delete nets " + A + "," + B});
   CHECK(!s.snapshot()->net(a).removed && s.snapshot()->net(b).removed && wires(a) == w);
   run({"undo", "delete routes all"});
@@ -1504,8 +1504,27 @@ void test_wire_status() {
   CHECK(!wires(a).empty() && !wires(b).empty());
   log::set_level("", log::Level::Warn);
 
-  // One wire, as after a click, and those in an area.
+  // Undo, with the wires on screen and the deletes in between.
   log::set_level("", log::Level::Info);
+  run({"wire_status global all", "global_route mode=full"});
+  const std::size_t depth = s.undo_depth();
+  const auto shown = s.routes();
+  const auto wa = wires(a);
+  run({"wire_status fixed " + A});
+  CHECK(s.undo_depth() == depth + 1 && s.undo_what() == "wire_status fixed" && is(a, WireStatus::Fixed));
+  run({"wire_status fixed " + A});  // nothing changed: nothing to undo
+  CHECK(s.undo_depth() == depth + 1);
+  run({"wire_status detailed " + A, "delete routes " + A, "undo"});
+  CHECK(is(a, WireStatus::Detailed) && wires(a) == wa);
+  run({"undo"});
+  CHECK(is(a, WireStatus::Fixed) && last().find("undone: wire_status detailed") != std::string::npos);
+  run({"undo"});
+  CHECK(is(a, WireStatus::Global) && s.undo_depth() == depth && !s.routes_stale() && wires(a) == wa && s.routes()->num_wires() == shown->num_wires());
+  run({"wire_status fixed " + A, "wire_status global " + A, "global_route mode=full", "undo"});
+  CHECK(is(a, WireStatus::Fixed) && wires(a) == wa);
+  run({"undo", "timing"});
+
+  // One wire, as after a click, and those in an area.
   run({"wire_status global all", "global_route mode=full"});
   CHECK(s.wire_status(a).text(WireStatus::Fixed).empty() && !reg.run(ctx, "wire_status fixed clicked").ok);
   v.wire = {a, 2};

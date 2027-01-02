@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <span>
 #include <vector>
 
 #include "hermes/db/bin_grid.hpp"
@@ -44,10 +46,16 @@ class CongestionMap {
   std::vector<double> capacity_;
 };
 
+/// Nets that estimate_rudy() does not take as they are.
+struct RudyNets {
+  std::span<const std::uint8_t> skip;  ///< Per net; not 0: left out.
+  std::vector<Rect> boxes;             ///< Other boxes that count like one of a net.
+};
+
 /// RUDY (Rectangular Uniform wire DensitY) estimate: spreads each net's
 /// expected wirelength uniformly over its bounding box. Cheap enough to run
-/// inside the global-placement loop.
-void estimate_rudy(const Design& design, CongestionMap& map);
+/// inside the global-placement loop. `other`: null for all nets as they are.
+void estimate_rudy(const Design& design, CongestionMap& map, const RudyNets* other = nullptr);
 
 /// Derates bin capacity under macros (routing blockage).
 void apply_macro_blockages(const Design& design, CongestionMap& map,

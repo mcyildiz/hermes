@@ -228,7 +228,7 @@ LegalizeStepOptions legalize_options(const Config& cfg) {
   o.detailed_timing = pl.detailed_timing;
   o.timing_price = pl.timing_price();
   if (pl.detailed_congestion)
-    o.detailed.congestion = [router = cfg.of<GlobalRouterOptions>(), rows = pl.detailed_congestion_rows](const Design& d) { return GlobalRouter(router).pattern_demand(d, rows); };
+    o.congestion = [router = cfg.of<GlobalRouterOptions>(), rows = pl.detailed_congestion_rows](const Design& d, const GlobalRouter* kept) { return GlobalRouter(router).pattern_demand(d, rows, kept); };
   return o;
 }
 

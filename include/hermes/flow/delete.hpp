@@ -1,6 +1,6 @@
 #pragma once
 
-// Deleting objects of a design, and undoing edits.
+// Deleting objects of a design, and undoing edits (these, and the status of wires).
 //
 //   UndoStep undo;
 //   DeleteResult r = delete_objects(d, eng, DeleteKind::Routes, {.all = true}, &undo);
@@ -76,9 +76,11 @@ class UndoStep {
  private:
   friend DeleteResult delete_objects(Design&, FlowEngines&, DeleteKind, const DeleteTarget&, UndoStep*, RunControl*);
   friend struct UndoResult undo_edit(Design&, FlowEngines&, UndoStep&);
+  friend WireStatusResult wire_status_design(Design&, FlowEngines&, const WireStatusRequest&, UndoStep*);
   std::string what_;
   std::unique_ptr<Transaction> edits_;
   GlobalRouter::RemovedRoutes removed_;
+  GlobalRouter::StatusUndo statuses_;
   bool fitted_ = false;          ///< The routes fitted the design before.
   std::uint64_t serial_ = 0;     ///< FlowEngines::route_serial() after the edit.
 };
@@ -92,6 +94,8 @@ std::string delete_text(DeleteKind kind, const DeleteResult& r);
 struct UndoResult {
   std::size_t routes = 0;        ///< Nets that have their old route again.
   std::size_t routes_lost = 0;   ///< Nets that do not: all was routed anew in between.
+  GlobalRouter::StatusRestored statuses;  ///< Of wire_status_design().
+  bool same_wires = false;       ///< No wire came, went or changed, and no cell.
   double overflow_added = 0.0;   ///< Tracks, where other nets took the place of the old wires.
   double seconds = 0.0;
 };

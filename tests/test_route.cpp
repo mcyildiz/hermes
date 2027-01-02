@@ -21,6 +21,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/par/parallel.hpp"
 #include "hermes/place/incremental_placer.hpp"
+#include "hermes/place/congestion.hpp"
 #include "hermes/place/legalizer.hpp"
 #include "hermes/place/placer.hpp"
 #include "hermes/qor/qor.hpp"
@@ -2909,6 +2910,250 @@ void test_fixed_wires() {
 }
 
 // Single fixed wires of a net: the router keeps those and makes the rest.
+double total_demand(const CongestionMap& m) {
+  double sum = 0.0;
+  for (int y = 0; y < m.ny(); ++y)
+    for (int x = 0; x < m.nx(); ++x) sum += m.demand(x, y);
+  return sum;
+}
+double total_demand(const RouteDemand& d) { return std::accumulate(d.h_use.begin(), d.h_use.end(), 0.0) + std::accumulate(d.v_use.begin(), d.v_use.end(), 0.0); }
+
+// What placement sees of fixed wires: the tracks they take, once, and only
+// what their nets still need.
+void test_fixed_wires_in_estimates() {
+  Design d = make(6000, 1200);
+  GlobalRouter r(opts());
+  const GlobalRouter empty(opts());
+  r.route(d);
+  // Without fixed wires: as if there were none of this.
+  CongestionMap plain = r.make_map(d), rudy = plain;
+  CHECK(!r.kept_tracks(d, plain.grid()));
+  r.estimate_congestion(d, plain);
+  estimate_rudy(d, rudy);
+  rudy.scale_demand(0.5 * (1.0 / static_cast<double>(rudy.grid().bin_width()) + 1.0 / static_cast<double>(rudy.grid().bin_height())));
+  std::size_t other = 0;
+  for (int y = 0; y < plain.ny(); ++y)
+    for (int x = 0; x < plain.nx(); ++x) other += plain.demand(x, y) != rudy.demand(x, y);
+  CHECK(other == 0);
+  const RouteDemand look = empty.pattern_demand(d), same = r.pattern_demand(d);
+  CHECK(look.h_use == same.h_use && look.v_use == same.v_use && look.h_cap == same.h_cap);
+
+  // All wires fixed: the map has their length, and nothing else.
+  std::vector<Id> all(d.num_nets());
+  std::iota(all.begin(), all.end(), 0);
+  r.set_wire_status(d, all, WireStatus::Fixed);
+  const auto edges = routes(d, r);
+  r.clear_routes();
+  CongestionMap m = r.make_map(d);
+  r.estimate_congestion(d, m);
+  const LayerStack st = layer_stack_for(d);
+  double tracks = 0.0;
+  std::vector<WireSegment> w;
+  for (Id n : all) {
+    w.clear();
+    r.net_shapes(d, n, w);
+    for (const WireSegment& q : w)
+      if (q.layer > 0) tracks += static_cast<double>(length_of(q)) / static_cast<double>(st.layers[static_cast<std::size_t>(q.layer)].dir == LayerDir::Vertical ? m.grid().bin_height() : m.grid().bin_width());
+  }
+  const double fixed = total_demand(m);
+  std::fprintf(stderr, "  tracks in use: %.0f estimated, %.0f with all wires fixed (their length: %.0f)\n", total_demand(plain), fixed, tracks);
+  CHECK(fixed > 0.97 * tracks && fixed < 1.1 * tracks);
+  CHECK(r.kept_tracks(d, m.grid()) == r.kept_tracks(d, m.grid()));  // made once
+  // The quick pass has their edges, no others.
+  std::size_t use = 0;
+  for (const auto& e : edges) use += e.size();
+  const RouteGraph clean = r.empty_graph(d);
+  RouteGraph g = clean;
+  r.kept_tracks(d, m.grid())->take_from(g);
+  double taken = 0.0;
+  for (std::uint32_t e = 0; e < g.num_edges(); ++e) taken += clean.cap(e) - g.cap(e);
+  CHECK(taken > 0.9 * static_cast<double>(use) && taken < 1.1 * static_cast<double>(use));
+  const RouteDemand q = r.pattern_demand(d, 12.0), q0 = empty.pattern_demand(d, 12.0), qk = empty.pattern_demand(d, 12.0, &r);
+  CHECK(q.h_use == qk.h_use && q.v_use == qk.v_use && q.h_use != q0.h_use);
+  // These GCells are larger, and pins of one GCell or two can be joined on M1 there: not with wires that are fixed.
+  const double no_m1 = total_demand(GlobalRouter(opts_no_m1()).pattern_demand(d, 12.0));
+  std::fprintf(stderr, "  quick pass: %.0f with all wires fixed, %.0f with none (%.0f without M1)\n", total_demand(q), total_demand(q0), no_m1);
+  CHECK(total_demand(q) > 0.9 * no_m1 && total_demand(q) < 1.15 * no_m1);
+  // Nets with their tracks are not counted as nets that need one.
+  CHECK(!empty.dense_spots(d, {.max_size = 4, .usable = 0.5}).spots.empty() && r.dense_spots(d, {.max_size = 4, .usable = 0.5}).spots.empty());
+
+  // A cell far away: one wire from the pin to what is there.
+  const Id c = 5;
+  const Point home = d.cell(c).loc, away{d.die().xhi - home.x - 2000, home.y};
+  d.move_cell(c, away);
+  d.flush();
+  CongestionMap far = r.make_map(d);
+  r.estimate_congestion(d, far);
+  const double way = static_cast<double>(std::abs(away.x - home.x)) * 0.5 * (1.0 / static_cast<double>(m.grid().bin_width()) + 1.0 / static_cast<double>(m.grid().bin_height()));
+  std::size_t nets = 0;
+  for (Id p : d.cell_pins(c)) nets += d.pin(p).net != kInvalidId && d.net_pins(d.pin(p).net).size() > 1;
+  CHECK(nets > 0);
+  CHECK(total_demand(far) - fixed > 0.8 * way && total_demand(far) - fixed < 1.3 * way * static_cast<double>(nets));
+  CHECK(total_demand(r.pattern_demand(d, 12.0)) > total_demand(q));
+  d.move_cell(c, home);
+  d.flush();
+
+  // Each wire twice, as in some DEF files: counts once.
+  const auto stored = r.statuses();
+  auto twice = std::make_shared<StoredWires>(stored->from(), stored->vertical());
+  for (std::size_t i = 0; i < stored->nets().size(); ++i) {
+    twice->begin_net(stored->nets()[i].net, 0);
+    for (int k = 0; k < 2; ++k) stored->each(i, [&](const WireShape& x, WireStatus s) { twice->add(x, s); }, [&](const ViaStack& v, WireStatus s) { twice->add(v, s); });
+  }
+  GlobalRouter r2(opts());
+  r2.set_wires(d, twice);
+  CongestionMap m2 = r2.make_map(d);
+  r2.estimate_congestion(d, m2);
+  CHECK(std::abs(total_demand(m2) - fixed) < 1e-6 * fixed);
+
+  // Half of the nets: between the two, not the sum.
+  std::vector<Id> half;
+  for (Id n : all)
+    if (n % 2 == 1) half.push_back(n);
+  r.remove_routes(d, half);
+  CongestionMap mixed = r.make_map(d);
+  r.estimate_congestion(d, mixed);
+  const double lo = std::min(fixed, total_demand(plain)), hi = std::max(fixed, total_demand(plain));
+  CHECK(total_demand(mixed) > 0.95 * lo && total_demand(mixed) < 1.05 * hi);
+
+  // The whole placer with them, all wires in place afterwards; and by part of a net.
+  PlacerOptions po;
+  po.timing_interval = 0;
+  po.max_iterations = 60;
+  const auto before = r.statuses();
+  const PlacementResult pr = MixedSizePlacer(po).run(d, nullptr, &r);
+  CHECK(pr.hpwl > 0.0 && r.statuses()->same_wires(*before) && !r.routed());
+}
+
+// Each change of a status can be taken back: exactly if nothing was routed
+// since, else as far as the wires are still there.
+struct StatusState {
+  std::shared_ptr<const StoredWires> stored;
+  std::vector<std::vector<std::array<Dbu, 5>>> wires;
+  std::vector<std::vector<std::uint32_t>> edges;
+  std::vector<std::uint8_t> kept;
+  double length = 0.0;
+  bool current = false;
+};
+StatusState state_of(const Design& d, const GlobalRouter& r) {
+  StatusState s{r.statuses(), shape_list(d, r), routes(d, r), {}, r.stats().wirelength, r.routes_current(d)};
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); ++n) s.kept.push_back(static_cast<std::uint8_t>(r.has_kept(n) + 2 * r.all_kept(n)));
+  return s;
+}
+bool same_state(const StatusState& a, const StatusState& b, const char* what) {
+  const bool stored = !a.stored || !b.stored ? a.stored == b.stored : a.stored->same_wires(*b.stored) && a.stored->nets().size() == b.stored->nets().size();
+  const bool same = stored && a.wires == b.wires && a.edges == b.edges && a.kept == b.kept && a.length == b.length && a.current == b.current;
+  if (!same) std::fprintf(stderr, "  not as before %s: stored %d, wires %d, edges %d, bits %d, length %d, current %d\n", what, stored, a.wires == b.wires, a.edges == b.edges, a.kept == b.kept, a.length == b.length, a.current == b.current);
+  return same;
+}
+void test_undo_wire_status() {
+  Design d = make(3000, 1200);
+  d.set_tracking(true);
+  GlobalRouter r(opts());
+  r.attach(d);
+  r.route(d);
+  std::mt19937 rng(7);
+  std::vector<Id> all(d.num_nets());
+  std::iota(all.begin(), all.end(), 0);
+  const auto change = [&](int kind, WireStatus to, GlobalRouter::StatusUndo& u) {
+    if (kind == 0) return r.set_wire_status(d, all, to, &u);
+    if (kind == 1) {
+      std::vector<Id> some;
+      for (Id n : all)
+        if (rng() % 3 == 0) some.push_back(n);
+      return r.set_wire_status(d, some, to, &u);
+    }
+    std::vector<GlobalRouter::WirePick> w;
+    for (Id n : all)
+      if (rng() % 2 == 0) w.push_back({n, false, {static_cast<std::uint32_t>(rng() % 4)}, {static_cast<std::uint32_t>(rng() % 3)}});
+    return r.set_wire_status(d, w, to, &u);
+  };
+  // Back step by step, with a graph and without one.
+  for (const bool graph : {true, false}) {
+    std::vector<StatusState> was;
+    std::vector<GlobalRouter::StatusUndo> undo;
+    if (!graph) {
+      GlobalRouter::StatusUndo u;
+      change(2, WireStatus::Fixed, u);
+      r.clear_routes();
+    }
+    for (int i = 0; i < 24; ++i) {
+      was.push_back(state_of(d, r));
+      undo.emplace_back();
+      const auto c = change(i % 7 == 6 ? 0 : 1 + static_cast<int>(rng() % 2), static_cast<WireStatus>(rng() % 3), undo.back());
+      CHECK((c.nets == 0) == (undo.back().nets() == 0) && undo.back().nets() == c.nets);
+      if (graph) CHECK(bits_right(d, r) && usage_consistent(d, r));
+    }
+    while (!was.empty()) {
+      const std::size_t n = undo.back().nets();
+      const auto back = r.restore_statuses(d, std::move(undo.back()));
+      CHECK(back.nets == n && back.lost == 0 && same_state(was.back(), state_of(d, r), "an undo"));
+      if (graph) CHECK(bits_right(d, r) && usage_consistent(d, r));
+      undo.pop_back();
+      was.pop_back();
+    }
+    r.route(d);
+  }
+
+  // What it holds: little where only the status changes.
+  r.set_wire_status(d, all, WireStatus::Global);
+  GlobalRouter::StatusUndo first, second, third;
+  r.set_wire_status(d, all, WireStatus::Fixed, &first);
+  const std::size_t stored = r.statuses()->memory_bytes();
+  r.set_wire_status(d, all, WireStatus::Detailed, &second);
+  r.set_wire_status(d, std::span(&all[9], 1), WireStatus::Global, &third);
+  std::fprintf(stderr, "  undo holds %zu, %zu and %zu bytes; the wires take %zu\n", first.memory_bytes(), second.memory_bytes(), third.memory_bytes(), stored);
+  CHECK(first.memory_bytes() < stored / 10 && second.memory_bytes() < stored / 2 && third.memory_bytes() < 4000);
+  r.restore_statuses(d, std::move(third));
+  r.restore_statuses(d, std::move(second));
+  r.restore_statuses(d, std::move(first));
+  CHECK(!r.statuses());
+
+  // Routed in between. Fixed wires that were set free come back, and the router goes on from them.
+  std::vector<Id> some;
+  for (Id n = 0; n < static_cast<Id>(d.num_nets()); n += 5)
+    if (r.has_wires(n)) some.push_back(n);
+  r.set_wire_status(d, some, WireStatus::Fixed);
+  const auto fixed = shape_list(d, r);
+  const auto intact = [&](const char* after) {
+    std::size_t bad = 0;
+    for (Id n : some) bad += wires_with(r, n, WireStatus::Fixed) != fixed[static_cast<std::size_t>(n)];
+    if (bad) std::fprintf(stderr, "  %zu of %zu nets without their fixed wires after %s\n", bad, some.size(), after);
+    return bad == 0 && bits_right(d, r) && usage_consistent(d, r);
+  };
+  for (const int between : {0, 1, 2, 3}) {
+    GlobalRouter::StatusUndo u;
+    r.set_wire_status(d, some, WireStatus::Global, &u);
+    std::vector<Point> home;
+    for (Id i = 0; i < 200; ++i) home.push_back(d.cell(i).loc);
+    if (between != 0)
+      for (Id i = 0; i < 200; ++i) d.move_cell(i, home[static_cast<std::size_t>((i + 70) % 200)]);
+    d.flush();
+    if (between == 0 || between == 2) r.route(d);
+    else r.update(d);
+    if (between == 3) r.clear_routes();
+    const auto back = r.restore_statuses(d, std::move(u));
+    CHECK(back.nets == some.size() && back.lost == 0 && back.wires);
+    if (r.routed()) CHECK(intact("an undo after routing"));
+    else r.route(d);
+    r.update(d);
+    CHECK(intact("the next route") && open_nets(d, r, "an undo after routing") == 0 && r.routes_current(d));
+    for (Id i = 0; i < 200; ++i) d.move_cell(i, home[static_cast<std::size_t>(i)]);
+    d.flush();
+    r.update(d);
+    CHECK(intact("moving back") && open_nets(d, r, "moving back") == 0);
+  }
+  // Fixing taken back after a route: free again.
+  r.set_wire_status(d, all, WireStatus::Global);
+  GlobalRouter::StatusUndo u;
+  r.set_wire_status(d, some, WireStatus::Fixed, &u);
+  r.route(d);
+  r.restore_statuses(d, std::move(u));
+  CHECK(!r.statuses() && usage_consistent(d, r));
+  r.update(d);
+  CHECK(open_nets(d, r, "taking back a fix") == 0 && r.routes_current(d));
+}
+
 void test_partly_fixed_nets() {
   for (const bool lef : {false, true}) {
     Design d = lef ? lef_like_design() : make(6000, 1200);
@@ -3648,6 +3893,8 @@ int main(int argc, char** argv) {
       {"route_usage_matches_stats", test_route_usage_matches_stats},
       {"fixed_wires", test_fixed_wires},
       {"partly_fixed_nets", test_partly_fixed_nets},
+      {"fixed_wires_in_estimates", test_fixed_wires_in_estimates},
+      {"undo_wire_status", test_undo_wire_status},
       {"connected_by_place", test_connected_by_place},
       {"many_layers", test_many_layers},
       {"typed_vias", test_typed_vias},

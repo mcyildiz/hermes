@@ -1221,7 +1221,7 @@ CommandRegistry::CommandRegistry() {
          if (!c.session.start_wire_status(std::move(q), &why)) return fail(why);
          return ok();
        }});
-  add({"undo", "", "Undo the last edit (move, delete). Steps that place cells or optimize end the history", true,
+  add({"undo", "", "Undo the last edit (move, delete, wire_status). Steps that place cells or optimize end the history", true,
        [](CommandContext& c, const std::vector<std::string>&) {
          std::string why;
          if (!c.session.undo(&why)) return fail(why);

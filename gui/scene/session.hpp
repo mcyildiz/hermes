@@ -76,6 +76,7 @@ struct TaskOutput {
   std::shared_ptr<const RouteUsage3D> usage;
   std::uint64_t routes_version = 0;
   std::shared_ptr<const StoredWires> statuses;  ///< As routes, after every task. Null: all global.
+  bool routes_same = false;  ///< start_undoable(): no wire on screen is another one, only its status.
   /// How to take back what the task did (start_undoable()).
   std::shared_ptr<UndoStep> undo;
   bool via_types_changed = false;  ///< tech() gets the design's new table.

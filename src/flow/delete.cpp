@@ -106,6 +106,7 @@ void UndoStep::keep() {
   if (edits_ && edits_->active()) edits_->commit();
   edits_.reset();
   removed_ = {};
+  statuses_ = {};
 }
 
 DeleteResult delete_objects(Design& design, FlowEngines& eng, DeleteKind kind, const DeleteTarget& target, UndoStep* undo, RunControl* ctl) {
@@ -190,8 +191,9 @@ std::string delete_text(DeleteKind kind, const DeleteResult& r) {
 UndoResult undo_edit(Design& design, FlowEngines& eng, UndoStep& step) {
   const auto t0 = Clock::now();
   UndoResult r;
+  bool any = false;
   if (step.edits_) {
-    const bool any = step.edits_->size() > 0;
+    any = step.edits_->size() > 0;
     step.edits_->rollback();
     step.edits_.reset();
     if (any) design.flush();
@@ -205,6 +207,13 @@ UndoResult undo_edit(Design& design, FlowEngines& eng, UndoStep& step) {
     if (look && r.routes > 0) r.overflow_added = std::max(0.0, eng.router.overflow_in(design.die()) - before);
     if (r.routes > 0) eng.routes_changed();
   }
+  r.same_wires = !any && r.routes == 0;
+  if (step.statuses_.nets() > 0) {
+    r.statuses = eng.router.restore_statuses(design, std::move(step.statuses_));
+    if (r.statuses.wires) eng.routes_changed();
+    if (r.statuses.outdated > 0) eng.routed_version = 0;
+    r.same_wires = r.same_wires && !r.statuses.wires;
+  }
   if (step.fitted_ && same_routes) eng.routed_version = design.version();
   r.seconds = since(t0);
   return r;
@@ -214,6 +223,9 @@ std::string undo_text(const UndoStep& step, const UndoResult& r) {
   std::string t = "undone: " + step.what();
   if (r.routes > 0) t += std::format(", {} the old wires again", count(r.routes, "net has", "nets have"));
   if (r.overflow_added > 0.01) t += std::format(" (overflow +{:.4g}: other wires took their tracks in between)", r.overflow_added);
+  if (r.statuses.nets > 0) t += std::format(", the old status again for the wires of {}", count(r.statuses.nets, "net", "nets"));
+  if (r.statuses.outdated > 0) t += std::format("; the next global_route makes the other wires of {}", count(r.statuses.outdated, "of them", "of them"));
+  if (r.statuses.lost > 0) t += std::format(", but not those of {}: they were routed again in between", count(r.statuses.lost, "net", "nets"));
   if (r.routes_lost > 0) t += std::format(", but not the old wires of {}: the design was routed again in between", count(r.routes_lost, "net", "nets"));
   return t + std::format(", {:.3f} s", r.seconds);
 }

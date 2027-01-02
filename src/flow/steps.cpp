@@ -1,5 +1,7 @@
 #include "hermes/flow/steps.hpp"
 
+#include "hermes/flow/delete.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -267,6 +269,8 @@ LegalizeStepResult legalize_design(Design& design, FlowEngines& eng, LegalizeSte
       d.flush();  // The routes are out of date once cells moved.
       return net_timing_price(d, *eng.sta(d), price);
     };
+  if (opts.congestion && !opts.detailed.congestion)
+    opts.detailed.congestion = [&eng, look = opts.congestion](const Design& d) { return look(d, &eng.router); };
   return legalize_design(design, opts);
 }
 
@@ -317,6 +321,7 @@ LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& op
   if (opts.detailed_placement && !(region && scope.cells.empty())) {
     clock.stage("detailed placement");
     DetailedPlacementOptions dp = opts.detailed;
+    if (opts.congestion && !dp.congestion) dp.congestion = [&](const Design& d) { return opts.congestion(d, nullptr); };
     if (region) {
       dp.cells = scope.cells;
       dp.obstacles = scope.obstacles;
@@ -514,7 +519,7 @@ RouteStepResult reroute_region_design(const Design& design, FlowEngines& eng, co
   return r;
 }
 
-WireStatusResult wire_status_design(const Design& design, FlowEngines& eng, const WireStatusRequest& req) {
+WireStatusResult wire_status_design(Design& design, FlowEngines& eng, const WireStatusRequest& req, UndoStep* undo) {
   WireStatusResult r;
   GlobalRouter& router = eng.router;
   std::vector<Id> nets = req.nets;
@@ -531,11 +536,15 @@ WireStatusResult wire_status_design(const Design& design, FlowEngines& eng, cons
   nets.erase(std::unique(nets.begin(), nets.end()), nets.end());
   const auto count = [](std::size_t n, const char* what) { return std::format("{} {}{}", n, what, n == 1 ? "" : "s"); };
   if (req.set) {
-    r.change = wires.empty() ? router.set_wire_status(design, nets, *req.set) : router.set_wire_status(design, wires, *req.set);
+    GlobalRouter::StatusUndo* const was = undo ? &undo->statuses_ : nullptr;
+    if (undo) undo->begin(design, eng, "wire_status " + std::string(wire_status_name(*req.set)));
+    r.change = wires.empty() ? router.set_wire_status(design, nets, *req.set, was) : router.set_wire_status(design, wires, *req.set, was);
     const auto& c = r.change;
     const bool routed = router.routed();
     if (c.released > 0) eng.routes_changed();
     if (c.outdated > 0) eng.routed_version = 0;
+    if (undo) undo->serial_ = eng.route_serial();
+    if (undo && c.nets == 0) undo->keep();
     r.text = std::format("{} and {} of {} now {}", count(c.wires, "wire"), count(c.vias, "via"), count(c.nets, "net"), wire_status_name(*req.set));
     if (c.same > 0) r.text += std::format(", those of {} already were", count(c.same, "net"));
     if (c.no_wires > 0) r.text += std::format("; {} without wires, which have no status", count(c.no_wires, "net"));

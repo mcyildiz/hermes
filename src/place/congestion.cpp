@@ -47,7 +47,7 @@ double CongestionMap::max_utilization() const {
       [](double a, double b) { return std::max(a, b); });
 }
 
-void estimate_rudy(const Design& design, CongestionMap& map) {
+void estimate_rudy(const Design& design, CongestionMap& map, const RudyNets* other) {
   // Each net spreads wl / area uniformly over its bounding box.
   //
   // Per GCell row the overlap with a box is (overlap width) * (row overlap
@@ -61,7 +61,7 @@ void estimate_rudy(const Design& design, CongestionMap& map) {
   // order; fine maps scatter by bands of rows (par::RowBands). Either way the
   // result does not depend on the thread count.
   map.clear_demand();
-  const std::size_t n = design.num_nets();
+  const std::size_t nets = design.num_nets(), n = nets + (other ? other->boxes.size() : 0);
   const BinGrid& g = map.grid();
   const int nx = g.nx(), ny = g.ny();
   const std::size_t rowlen = static_cast<std::size_t>(nx) + 1;
@@ -75,12 +75,13 @@ void estimate_rudy(const Design& design, CongestionMap& map) {
   par::parallel_for(0, n, 4096, [&](std::size_t lo, std::size_t hi) {
     for (std::size_t i = lo; i < hi; ++i) {
       const Id net = static_cast<Id>(i);
-      if (design.net_pins(net).size() < 2) {
+      const bool is_net = i < nets;
+      if (is_net && ((other && other->skip[i] != 0) || design.net_pins(net).size() < 2)) {
         box[i].y0 = 1;
         box[i].y1 = 0;
         continue;
       }
-      Rect bb = net_bbox(design, net);
+      Rect bb = is_net ? net_bbox(design, net) : other->boxes[i - nets];
       // Give degenerate (zero-width/height) boxes a minimum extent of 1 DBU.
       bb.xhi = std::max(bb.xhi, bb.xlo + 1);
       bb.yhi = std::max(bb.yhi, bb.ylo + 1);

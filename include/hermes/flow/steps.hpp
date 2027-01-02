@@ -18,6 +18,7 @@
 // Placement, legalization and routing steps end by logging a runtime report
 // (runtime_report.hpp): time per 1M instances or nets, threads, CPU vs wall time.
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -124,6 +125,9 @@ struct LegalizeStepOptions {
   bool hard_blockages = true;  ///< See CellLegalizerOptions::hard_blockages.
   bool detailed_placement = true;  ///< Then shorten wires (see hermes::detailed_placement()).
   DetailedPlacementOptions detailed;  ///< Its options; the cells and the fence come from below.
+  /// For `detailed`: a look at congestion, with the kept wires of a router if
+  /// one is given. Empty: wire length alone.
+  std::function<RouteDemand(const Design&, const GlobalRouter* kept)> congestion;
   bool detailed_timing = true;  ///< Look at slack too, if `eng` has a timing engine (PlacerOptions::detailed_timing).
   TimingPriceOptions timing_price;
   /// Non-empty: only std cells wholly inside this rectangle move, and only
@@ -146,7 +150,7 @@ struct LegalizeStepResult {
 /// Legalizes the current placement (macros, then std cells). Keeps the
 /// router's routes: the next global route updates them incrementally.
 LegalizeStepResult legalize_design(Design& design, const LegalizeStepOptions& opts = {});
-/// The same with eng.timing for detailed placement (not in a fence).
+/// The same with eng.timing and the kept wires of eng.router for detailed placement (not in a fence).
 LegalizeStepResult legalize_design(Design& design, FlowEngines& eng, LegalizeStepOptions opts);
 
 struct IncrementalPlaceStepResult {
@@ -220,6 +224,8 @@ WiresReadResult use_wires_design(const Design& design, FlowEngines& eng, std::sh
 /// is not written is in the log.
 void write_design_and_wires(const Design& design, const FlowEngines& eng, const std::string& path, std::string_view format = {}, const io::Options& opts = {});
 
+class UndoStep;
+
 /// Status of wires (hermes/route/wire_status.hpp): sets it, or asks.
 struct WireStatusRequest {
   std::optional<WireStatus> set;  ///< None: only the report.
@@ -235,7 +241,8 @@ struct WireStatusResult {
   GlobalRouter::KeptNets kept;    ///< Of the whole design, afterwards.
   std::string text;
 };
-WireStatusResult wire_status_design(const Design& design, FlowEngines& eng, const WireStatusRequest& req);
+/// `undo` (hermes/flow/delete.hpp): how to take it back with undo_edit().
+WireStatusResult wire_status_design(Design& design, FlowEngines& eng, const WireStatusRequest& req, UndoStep* undo = nullptr);
 
 // --- Timing / QoR --------------------------------------------------------------
 

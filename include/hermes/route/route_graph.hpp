@@ -101,6 +101,12 @@ class RouteGraph {
     t[static_cast<std::size_t>(n)] = tracks;
   }
   void refresh_capacity(std::uint32_t e);
+  /// Takes tracks of layer l off edge e for good, as if something blocked them.
+  void take_tracks(int l, std::uint32_t e, float tracks) {
+    float& open = lcap0_[static_cast<std::size_t>(l)][e];
+    open = std::max(0.0f, open - tracks);
+    refresh_capacity(e);
+  }
   /// Tracks a via takes on layer l where its net has no wire (0: not counted).
   float stack_tracks(int l) const { return stack_tracks_[static_cast<std::size_t>(l)]; }
   /// [layer][gcell] free area in tracks, with RouteUsageOptions::via_room.

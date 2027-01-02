@@ -308,15 +308,17 @@ bool Session::start_generate_vias(ViaGenerateRequest req, std::string* why) {
 }
 
 bool Session::start_wire_status(WireStatusRequest req, std::string* why) {
-  return start_task(
-      "wire status",
-      [req = std::move(req)](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
-        ctl.begin_stage("wire status", 0.0, 1.0);
-        const WireStatusResult r = wire_status_design(d, eng, req);
-        out.routes_changed = r.change.released > 0;  // else the wires on screen are the same
-        out.summary = r.text;
-      },
-      false, why);
+  const bool sets = req.set.has_value();
+  SessionTask task = [req = std::move(req)](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
+    ctl.begin_stage("wire status", 0.0, 1.0);
+    auto step = std::make_shared<UndoStep>();
+    const WireStatusResult r = wire_status_design(d, eng, req, req.set ? step.get() : nullptr);
+    if (r.change.nets > 0) out.undo = std::move(step);
+    out.routes_same = r.change.released == 0;
+    out.routes_changed = !out.routes_same;
+    out.summary = r.text;
+  };
+  return sets ? start_undoable("wire status", std::move(task), why) : start_task("wire status", std::move(task), false, why);
 }
 
 Session::WireStatusCount Session::wire_status(Id net) const {
@@ -365,7 +367,7 @@ bool Session::launch(std::string kind, SessionTask task, Effect effect, std::str
         // task finished or was cancelled halfway.
         auto take_routes = [&] {
           out->statuses = eng->router.statuses();
-          if (effect == Effect::ReadOnly && !out->route && !out->routes_changed && !ctl.cancelled()) return;  // timing, QoR, save
+          if ((effect == Effect::ReadOnly || out->routes_same) && !out->route && !out->routes_changed && !ctl.cancelled()) return;  // timing, QoR, save
           out->routes_changed = true;
           out->routes = eng->router.shapes(*d);
           if (out->routes && eng->router.routed()) out->usage = std::make_shared<RouteUsage3D>(eng->router.route_usage(*d));
@@ -567,7 +569,9 @@ bool Session::undo(std::string* why) {
       "undo",
       [step](Design& d, FlowEngines& eng, RunControl& ctl, TaskOutput& out) {
         ctl.begin_stage("undo", 0.0, 1.0);
-        out.summary = undo_text(*step, undo_edit(d, eng, *step));
+        const UndoResult r = undo_edit(d, eng, *step);
+        out.routes_same = r.same_wires;
+        out.summary = undo_text(*step, r);
       },
       why);
 }

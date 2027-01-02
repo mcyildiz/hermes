@@ -90,6 +90,7 @@
 #include "hermes/par/job.hpp"
 #include "hermes/par/stage_clock.hpp"
 #include "hermes/place/congestion.hpp"
+#include "hermes/route/kept_tracks.hpp"
 #include "hermes/route/pin_density.hpp"
 #include "hermes/route/route_demand.hpp"
 #include "hermes/route/route_graph.hpp"
@@ -377,20 +378,28 @@ class GlobalRouter {
   /// GCell map sized to the router's grid with capacities and blockages set.
   CongestionMap make_map(const Design& design) const;
   /// Fast routability estimate used inside placement (RUDY, converted to
-  /// tracks when the map is in tracks).
+  /// tracks when the map is in tracks). Wires that are kept (wire_kept()) count
+  /// where they are, and their nets only with what they still need.
   void estimate_congestion(const Design& design, CongestionMap& map) const;
   /// A quick look at where the wires will go: the L and Z routes of the pattern
   /// stage on a grid of its own, of square GCells `gcell_rows` rows high (0, or
   /// a grid in the design: the router's own). No rip-up and reroute, no
   /// detours, no layers, no timing. The routes of this router are not touched.
-  RouteDemand pattern_demand(const Design& design, double gcell_rows = 0.0) const;
+  /// Of these, only wires that are kept (wire_kept()) count; `kept`: those of
+  /// another router instead.
+  RouteDemand pattern_demand(const Design& design, double gcell_rows = 0.0, const GlobalRouter* kept = nullptr) const;
+  /// The tracks that kept wires take on this grid, and what their nets still
+  /// need. Null: no net has any. Made once, as long as wires and grid stay.
+  std::shared_ptr<const KeptTracks> kept_tracks(const Design& design, const BinGrid& grid) const;
   /// Spots where more nets must leave than there are tracks, with the cells
   /// where they are now, on the router's GCells and empty layers. Needs no
-  /// routes and does not look at them. See pin_density.hpp.
+  /// routes and does not look at them, but for wires that are kept: they take
+  /// tracks. A net whose kept wires lead out of a GCell is not counted beside
+  /// them, also if it needs more. See pin_density.hpp.
   DenseSpots dense_spots(const Design& design, int max_size = 4) const { return dense_spots(design, DenseSpotOptions{.max_size = max_size}); }
   DenseSpots dense_spots(const Design& design, const DenseSpotOptions& o) const;
 
-  /// The GCell graph with its track capacities, without routes;
+  /// The GCell graph with its track capacities, without routes and kept wires;
   /// `via_room`: see RouteUsageOptions::via_room.
   RouteGraph empty_graph(const Design& design, bool via_room = false) const;
 
@@ -541,9 +550,38 @@ class GlobalRouter {
     std::size_t no_layers = 0;  ///< Nets left as they were: their wires have no layers yet.
     std::size_t released = 0;   ///< Nets where wires were kept and may change now. Without routes these wires are gone.
     std::size_t outdated = 0;   ///< Of these: the next update() reroutes them.
+    std::size_t lost = 0;       ///< restore_statuses(): nets with other wires by now, left as they are.
   };
-  StatusChange set_wire_status(const Design& design, std::span<const WirePick> wires, WireStatus to);
-  StatusChange set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to);
+  /// What set_wire_status() changed, to take it back. Movable; empty by
+  /// default. Only the nets with a change: 4 bytes for one whose wires were
+  /// all Global, about one byte per wire and via where just the status
+  /// differs, and the wires themselves only where the router gave them up.
+  class StatusUndo {
+   public:
+    StatusUndo();
+    ~StatusUndo();
+    StatusUndo(StatusUndo&&) noexcept;
+    StatusUndo& operator=(StatusUndo&&) noexcept;
+    std::size_t nets() const;
+    std::size_t memory_bytes() const;
+
+   private:
+    friend class GlobalRouter;
+    struct Data;
+    std::unique_ptr<Data> data_;
+  };
+  StatusChange set_wire_status(const Design& design, std::span<const WirePick> wires, WireStatus to, StatusUndo* undo = nullptr);
+  StatusChange set_wire_status(const Design& design, std::span<const Id> nets, WireStatus to, StatusUndo* undo = nullptr);
+  struct StatusRestored {
+    std::size_t nets = 0;       ///< Have their old status again.
+    std::size_t outdated = 0;   ///< Of these: the next update() reroutes them, or joins them to their pins.
+    std::size_t lost = 0;       ///< Have not: they have other wires by now.
+    bool wires = false;         ///< Wires may have changed, not only their status.
+  };
+  /// Takes the newest change back. Exactly, if nothing was routed since. Else
+  /// wires that were kept before come back in place of what their nets have
+  /// now, and wires that are still there get their status.
+  StatusRestored restore_statuses(const Design& design, StatusUndo undo);
   struct KeptNets {
     std::size_t nets = 0;       ///< With wires that are kept.
     std::size_t open = 0;       ///< Of these, not connected: a pin that no wire reaches, or wires in pieces.
@@ -602,7 +640,8 @@ class GlobalRouter {
 
  private:
   GlobalRouterOptions opts_;
-  StatusChange change_status(const Design& design, std::span<const Id> of_nets, std::span<const WirePick> of_wires, WireStatus to);
+  struct StatusMarks;
+  StatusChange change_status(const Design& design, std::span<const Id> of_nets, std::span<const WirePick> of_wires, const StatusMarks* marks, WireStatus to, StatusUndo* undo);
 
   std::unique_ptr<State> st_;
 };

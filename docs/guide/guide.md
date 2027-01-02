@@ -326,7 +326,7 @@ Detailed routing does not exist yet.
 
 ### Via types {#vias k="via cut class enclosure viarule generate via types design rules"}
 
-Via types come from the LEF and DEF. When a design is loaded, Hermes adds more from the design rules: for each cut layer the allowed cuts, alone and in pairs, with the metal along either direction. The detailed router will choose among them; the global router does not use them yet.
+Via types come from the LEF and DEF. When a design is loaded, Hermes adds more from the design rules: for each cut layer the allowed cuts, alone and in pairs, with the metal along either direction. The global router's vias use the ordinary type of each cut layer: one cut, metal along both layers, the LEF's `DEFAULT` type first. Where that type's metal would stick out of a pin and another one-cut type fits inside, the via gets that one. The detailed router will choose among all types.
 
 ```
 via_types                  # all types: cuts, enclosures, source
@@ -507,7 +507,7 @@ The window stays usable while a step runs. You can zoom, select and change layer
 |---|---|
 | `` ` `` | Console |
 | L, I, A | Layers, inspector, assistant panel |
-| W | Wires and vias on or off |
+| W | Wires on or off |
 | R, then drag | Set the region |
 | F, Home, Cmd + 0 | Fit the whole design |
 | Z, double-click | Zoom to the selection |
@@ -533,6 +533,7 @@ Routing layers, vias, rows and the GCell grid start hidden. Use **All layers** a
 |---|---|
 | `layer metals on` | All routing layers |
 | `layer M3 on` | One layer |
+| `layer vias on` | Vias with their real cuts and enclosures, also while wires are off. Dots when zoomed out |
 | `layer tracks on` | Tracks of the visible layers, once zoomed in |
 | `layer PG on` | Power and ground metal, striped |
 | `layer obstructions on` | LEF obstructions, crossed lines |

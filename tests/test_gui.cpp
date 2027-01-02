@@ -1414,6 +1414,69 @@ void test_generate_vias() {
   std::filesystem::remove_all(dir);
 }
 
+// Vias of the router: cuts and metal of their type, whatever the Wires switch says.
+void test_via_shapes() {
+  Design d = small(2000);
+  RoutingLayer a, b, c;
+  a.name = "A", b.name = "B", c.name = "C";
+  b.dir = LayerDir::Vertical;
+  a.width = b.width = c.width = 20;
+  a.pitch = b.pitch = c.pitch = 40;
+  d.set_routing_layers({a, b, c});
+  auto types = std::make_shared<ViaTypes>();
+  types->set_cut_layers({{"V1", 0, 1, -1, {}}, {"V2", 1, 2, -1, {}}});
+  types->add({.name = "low", .source = ViaSource::Lef, .is_default = true, .cut_layer = 0, .cuts = {{-10, -10, 10, 10}}, .pads = {{0, {-15, -10, 15, 10}}, {1, {-10, -18, 10, 18}}}});
+  types->add({.name = "high", .source = ViaSource::Lef, .is_default = true, .cut_layer = 1, .cuts = {{-12, -12, 12, 12}}, .pads = {{1, {-12, -19, 12, 19}}, {2, {-16, -12, 16, 12}}}});
+  d.set_via_types(types);
+  auto sc = build_scene(snap_of(d));
+  DetailOptions o;
+  o.window = {d.die().xlo - 1000, d.die().ylo - 1000, d.die().xhi + 1000, d.die().yhi + 1000};  // some pins stick out of the die
+  o.pins = o.wires = false;  // the Wires switch is off
+  o.routes = route(d);
+  o.via_types = d.via_types();
+  const RouteShapes& R = *o.routes;
+  std::size_t n[2] = {0, 0}, stacks = 0;
+  for (Id i = 0; i < static_cast<Id>(R.num_nets()); ++i)
+    for (const RouteShapes::Via& v : R.vias(i)) {
+      ++stacks;
+      for (std::size_t l = v.lo; l < v.hi; ++l) {
+        ++n[l];
+        CHECK(R.via_type(v, l) == static_cast<std::int32_t>(l));
+      }
+    }
+  CHECK(R.stack().source == "lef" && n[0] > 0 && n[1] > 0);
+  // Too small to see: a dot per stack.
+  auto det = build_detail(*sc, o);
+  CHECK(det->wires.empty() && det->num_vias == n[0] + n[1] && det->vias.size() == stacks);
+  const auto count = [&](int layer) { return static_cast<std::size_t>(std::ranges::count_if(det->vias, [&](const Instance& i) { return style::layer_of(i.style) == layer && !(i.style & style::kMarker); })); };
+  const int m = LayerSet::kFirstMetal;
+  o.via_shapes.set();
+  det = build_detail(*sc, o);
+  CHECK(det->num_vias == n[0] + n[1] && det->vias.size() == 3 * (n[0] + n[1]) && det->via_nets.size() == det->vias.size());
+  CHECK(count(m) == n[0] && count(m + 1) == n[0] + n[1] && count(m + 2) == n[1] && count(LayerSet::kVias) == n[0] + n[1]);
+  CHECK(style::layer_of(det->vias.back().style) == LayerSet::kVias && det->vias[0].x1 - det->vias[0].x0 == 30 && det->vias[0].y1 - det->vias[0].y0 == 20);
+  // A click on one gives its net.
+  LayerSet ls;
+  ls.set_metals(R.stack());
+  ls[LayerSet::kVias].visible = true;
+  ls[LayerSet::kWires].visible = ls[LayerSet::kStdCells].visible = ls[LayerSet::kPins].visible = false;
+  const Instance& top = det->vias.back();
+  const PickContext ctx{sc.get(), det.get(), &ls, 0.1, 4.0, nullptr};
+  const PickResult r = pick(ctx, {static_cast<Dbu>(top.x0) + 12 + d.die().xlo, static_cast<Dbu>(top.y0) + 12 + d.die().ylo});
+  CHECK(r.kind == PickResult::Kind::Net && r.id == det->via_nets.back());
+  // Only the top layer on: its vias, whole. No layer on: all.
+  o.layer_mask.reset().set(static_cast<std::size_t>(m + 2));
+  det = build_detail(*sc, o);
+  CHECK(det->num_vias == n[1] && count(m) == 0 && count(m + 1) == n[1] && count(m + 2) == n[1]);
+  o.layer_mask.reset();
+  CHECK(build_detail(*sc, o)->num_vias == n[0] + n[1]);
+  // Cuts are shown from 2 pixels on.
+  TechInfo t;
+  t.stack = R.stack();
+  set_via_types(t, d);
+  CHECK(t.cut_size == (std::vector<Dbu>{20, 24, 0}) && visible_cuts(t, 0.09).to_ulong() == 2 && visible_cuts(t, 0.1).to_ulong() == 3 && visible_cuts(t, 0.01).none());
+}
+
 void test_wire_status() {
   Session s;
   ClickView v;
@@ -1686,6 +1749,7 @@ int main() {
       {"layer_info", test_layer_info},
       {"via_types_report", test_via_types_report},
       {"generate_vias", test_generate_vias},
+      {"via_shapes", test_via_shapes},
       {"fractional_width", test_fractional_width},
       {"pick", test_pick},
       {"ndr_wires", test_ndr_wires},

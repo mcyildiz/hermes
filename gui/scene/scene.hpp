@@ -10,7 +10,7 @@
 //   2. Scene::cells     one rectangle per std cell, sorted by tile so the
 //                       renderer draws only the tile rows in view.
 //      Scene::macros    always drawn as rectangles (few, large).
-//   3. Detail           pins, and the global router's wires and vias on the
+//   3. Detail           pins, and the routes' wires and vias on the
 //                       visible layers, in a window around the view, built
 //                       on demand.
 //
@@ -92,6 +92,7 @@ struct TechInfo {
   Rect die;
   std::shared_ptr<const PgNetwork> pg;  ///< Power/ground metal; layers index the stack. Null if none.
   std::shared_ptr<const ViaTypes> via_types;  ///< Of pg and of the routes; their layers index the stack. Null if none.
+  std::vector<Dbu> cut_size;    ///< By the lower layer: the smallest side of a cut of its via types; 0 = no cuts known.
   std::shared_ptr<const MasterShapes> obs;  ///< Obstructions by master, the same way. Null if none.
 };
 
@@ -167,7 +168,10 @@ struct DetailOptions {
   std::shared_ptr<const RouteShapes> routes;
   /// Power/ground metal to include (layers of layer_mask only); null = none.
   std::shared_ptr<const PgNetwork> pg;
-  std::shared_ptr<const ViaTypes> via_types;  ///< TechInfo::via_types; needed for the vias of pg.
+  std::shared_ptr<const ViaTypes> via_types;  ///< TechInfo::via_types; needed for the vias of pg and for via_shapes.
+  /// Vias up from these layers (LayerStack index) are drawn with their cuts
+  /// and metal; the others, too small to see that, as one dot per stack.
+  LayerMask via_shapes;
   /// Obstructions of the cells to include (layers of layer_mask only); null = none.
   std::shared_ptr<const MasterShapes> obs;
   bool cell_obs = true;           ///< Those of std cells, too, not only of macros.
@@ -184,7 +188,12 @@ struct Detail {
   std::vector<Id> wire_nets;      ///< Parallel to wires.
   /// wires of display layer L are [layer_begin[L], layer_begin[L + 1]).
   std::vector<std::uint32_t> layer_begin;
-  std::vector<Instance> vias;     ///< Markers (Vias layer).
+  /// Vias of the layers in layer_mask, or all if it has no routing layer: the
+  /// metal of their types (in the layers' colors, bottom up), then the cuts and
+  /// dots (Vias layer). With `pg`, the cuts of its vias, too.
+  std::vector<Instance> vias;
+  std::vector<Id> via_nets;       ///< Parallel to vias; kInvalidId: of `pg`.
+  std::size_t num_vias = 0;       ///< Of the routes, one per cut layer.
   std::vector<Instance> pg;       ///< PG rectangles as read (vias: their pads), sorted by display layer.
   std::vector<std::uint32_t> pg_begin;  ///< As layer_begin, for pg.
   std::vector<Instance> obs;      ///< Obstructions as read, sorted by display layer.
@@ -246,7 +255,7 @@ struct PickContext {
 };
 
 /// The object under world point p, honoring layer visibility and
-/// selectability. Order: pins, wires, power/ground metal,
+/// selectability. Order: pins, wires, vias (both give the net), power/ground metal,
 /// obstructions (both: the top layer wins), std cells, macros (the smallest
 /// object wins; make wires unselectable to click through them).
 PickResult pick(const PickContext& ctx, Point p);

@@ -92,6 +92,7 @@ add_library(hermes_core
   src/route/pin_access.cpp
   src/route/pin_density.cpp
   src/route/via_generator.cpp
+  src/route/via_choice.cpp
   src/qor/qor.cpp
   src/track/run_tracker.cpp
   src/track/http_post.cpp

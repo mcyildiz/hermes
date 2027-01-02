@@ -3224,6 +3224,7 @@ Design read_lef_def(const std::vector<std::string>& lef_paths, const std::string
 // ---------------------------------------------------------------------------
 
 #include "hermes/par/parallel.hpp"
+#include "hermes/route/via_choice.hpp"
 
 namespace hermes::io {
 
@@ -3259,16 +3260,10 @@ void put_pt(std::string& out, Point p) {
 class WireWriter {
  public:
   WireWriter(const Design& d, const StoredWires& w, bool global) : d_(d), w_(w), global_(global), used_(d.via_types() ? d.via_types()->size() : 0) {
-    // Vias of the global router have no type yet: the default one of each cut
-    // layer, or the first there is.
-    plain_.assign(d.routing_layers().size(), -1);
-    for (std::size_t i = 0; i < used_.size(); ++i) {
-      const ViaType& t = types()[static_cast<std::int32_t>(i)];
-      const std::int32_t lo = t.lower();
-      if (t.orient != Orient::N || lo < 0 || t.upper() != lo + 1) continue;
-      std::int32_t& p = plain_[static_cast<std::size_t>(lo)];
-      if (p < 0 || (t.is_default && !types()[p].is_default)) p = static_cast<std::int32_t>(i);
-    }
+    // Most vias of the global router are the ordinary type of each cut layer.
+    const ViaChoice choice(d);
+    plain_.assign(choice.ordinary().begin(), choice.ordinary().end());
+    plain_.resize(d.routing_layers().size(), -1);
     par::parallel_for(0, w.data().vias.size(), 1 << 16, [&](std::size_t lo, std::size_t hi) {
       for (std::size_t k = lo; k < hi; ++k) {
         if (!wanted(w.data().via_status[k])) continue;

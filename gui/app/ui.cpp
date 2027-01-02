@@ -363,7 +363,7 @@ void layers_panel(App& app, float x, float y, float h) {
       case LayerKind::Pins:
         return det && app.detail_wanted() ? count_str(det->pins.size()) : "";
       case LayerKind::Vias:
-        return det && app.detail_wanted() ? count_str(det->vias.size()) : "";
+        return det && app.detail_wanted() ? count_str(det->num_vias) : "";
       case LayerKind::Pg:
         return tech && tech->pg ? count_str(tech->pg->wires.size() + tech->pg->vias.size()) : "";
       case LayerKind::Obstructions:
@@ -428,7 +428,10 @@ void layers_panel(App& app, float x, float y, float h) {
                           : l.kind == LayerKind::Obstructions
                               ? "Show the obstructions of macros and cells (LEF OBS) on the layers that are on:\n"
                                 "crossed lines, in the layer's color. Those of standard cells show when you zoom in."
-                          : l.kind == LayerKind::Wires ? "Show the wires and vias of the layers that are on (key: W).\n"
+                          : l.kind == LayerKind::Vias ? "Show the vias of the layers that are on (of all layers if none is):\n"
+                                                        "cuts and the metal around them at their real size. Dots when you zoom out,\n"
+                                                        "and in designs without via types. With PG on, also the cuts of its vias."
+                          : l.kind == LayerKind::Wires ? "Show the wires of the layers that are on (key: W).\n"
                                                          "Off: the layers stay on for the overflow view and the tracks."
                                                        : "Show %s",
                           l.name.c_str());
@@ -484,8 +487,8 @@ void layers_panel(App& app, float x, float y, float h) {
     ImGui::PushStyleColor(ImGuiCol_Text, stale ? kWarn : kMuted);
     if (!routes) ImGui::TextWrapped("No routes yet. Run Route, then turn on the layers to see.");
     else if (stale) ImGui::TextWrapped("The design changed after routing. Run Route to update the wires.");
-    else if (!L.wires_on() && (L.any_metal_visible() || L.visible(LayerSet::kVias)))
-      ImGui::TextWrapped("Wires and vias are hidden (W shows them).");
+    else if (!L.wires_on() && L.any_metal_visible())
+      ImGui::TextWrapped("Wires are hidden (W shows them).");
     else if (det && det->truncated && app.detail_wanted()) ImGui::TextWrapped("Too many wires to show all: zoom in.");
     ImGui::PopStyleColor();
     if (routes && ImGui::IsItemHovered())
@@ -664,6 +667,11 @@ void net_details(App& app, const DesignSnapshot& s, Id id) {
       const auto st = app.session.wire_status(id);
       for (const WireStatusInfo& i : wire_statuses())
         if (const std::string t = st.text(i.status); !t.empty()) row((std::string(i.name) + " wires").c_str(), t);
+    }
+    if (!app.selected_vias.empty() && app.session.tech() && app.session.tech()->via_types) {
+      std::string t;
+      for (const auto& [type, n] : app.selected_vias) t += std::format("{}{} {}", t.empty() ? "" : "\n", n, (*app.session.tech()->via_types)[type].name);
+      row("Vias", t);
     }
     if (app.fly_lines) {
       const Id from = net_source(s, id);

@@ -8,11 +8,30 @@
 
 namespace hermes::gui {
 
+void set_via_types(TechInfo& t, const Design& d) {
+  t.via_types = t.stack.source == "lef" ? d.via_types() : nullptr;
+  t.cut_size.assign(t.stack.layers.size(), 0);
+  if (!t.via_types) return;
+  for (const ViaType& v : t.via_types->all()) {
+    const std::int32_t lo = v.lower();
+    if (lo < 0 || static_cast<std::size_t>(lo) >= t.cut_size.size()) continue;
+    Dbu& s = t.cut_size[static_cast<std::size_t>(lo)];
+    for (const Rect& c : v.cuts)
+      if (const Dbu q = std::min(c.width(), c.height()); s == 0 || q < s) s = q;
+  }
+}
+
+LayerMask visible_cuts(const TechInfo& t, double px_per_dbu) {
+  LayerMask m;
+  for (std::size_t l = 0; l < t.cut_size.size(); ++l) m[l] = static_cast<double>(t.cut_size[l]) * px_per_dbu >= 2.0;
+  return m;
+}
+
 void add_layer_rules(TechInfo& t, const Design& d) {
   const std::size_t n = t.stack.layers.size();
   t.die = d.die();
   t.pg = t.stack.source == "lef" ? d.pg() : nullptr;
-  t.via_types = t.stack.source == "lef" ? d.via_types() : nullptr;
+  set_via_types(t, d);
   t.obs = t.stack.source == "lef" ? d.master_shapes() : nullptr;
   if (t.obs && std::ranges::none_of(t.obs->masters, [](const auto& m) { return m.obs_end > m.begin; })) t.obs = nullptr;
   t.rules.assign(n, {});

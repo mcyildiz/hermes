@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <format>
+#include <map>
 #include <fstream>
 #include <numeric>
 #include <utility>
@@ -761,7 +762,8 @@ bool App::view_settled() const {
   if (several && (asked_set_ != several || asked_version_ != scene_->version || asked_routes_ != session.routes())) return false;
   if (detail_wanted_) {
     if (!detail_ || detail_->version != scene_->version) return false;
-    if (detail_->opts.routes && detail_->opts.routes != session.routes()) return false;
+    const bool want_routes = (layers.wires_on() && layers.any_metal_visible()) || layers.visible(LayerSet::kVias);
+    if ((want_routes || detail_->opts.routes) && detail_->opts.routes != session.routes()) return false;
   }
   return true;
 }
@@ -782,7 +784,7 @@ std::string App::stats() const {
                      scene_->density_ms);
   if (detail_)
     s += std::format("detail: {} pins, {} nets, {} wires ({} NDR width), {} vias, {} PG shapes, {} obstructions in {:.1f} ms{}\n", detail_->pins.size(),
-                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->vias.size(), detail_->pg.size(), detail_->obs.size(), detail_->build_ms,
+                     detail_->nets, detail_->wires.size(), detail_->ndr_wires, detail_->num_vias, detail_->pg.size(), detail_->obs.size(), detail_->build_ms,
                      detail_->truncated ? " (truncated)" : "");
   s += std::format("view: {:.4g} um/px, mode {}, {} cells in view\n", view_.world_per_px() / std::max(1e-12, dbu_per_um() > 0 ? dbu_per_um() : 1.0),
                    density_mode_ ? "density" : detail_wanted_ ? "cells+detail" : "cells", fstats.visible_cells);
@@ -918,6 +920,7 @@ void App::sync_design() {
   selection = hover = {};
   clicked_wire.reset();
   selected_wires.clear();
+  selected_vias.clear();
   detail_pending_ = false;
   sel_built_ = {};
   back_.clear();
@@ -982,9 +985,10 @@ void App::request_detail_if_needed() {
   const bool pins = close && layers.visible(LayerSet::kPins);
   const auto routes = session.routes();
   const bool wires = routes && layers.wires_on() && layers.any_metal_visible();
-  const bool vias = routes && layers.wires_on() && layers.visible(LayerSet::kVias);
   const auto tech = session.tech();
   const auto pg = tech && layers.visible(LayerSet::kPg) && layers.any_metal_visible() ? tech->pg : nullptr;
+  const bool vias = (routes || pg) && layers.visible(LayerSet::kVias);
+  const LayerMask via_shapes = vias && tech ? visible_cuts(*tech, view_.scale) : LayerMask();
   // Obstructions of macros at any zoom, of the std cells once their pins show.
   const auto obs = tech && layers.visible(LayerSet::kObs) && layers.any_metal_visible() ? tech->obs : nullptr;
   if (!pins && !wires && !vias && !pg && !obs) return;
@@ -992,9 +996,9 @@ void App::request_detail_if_needed() {
   const double hw = view_.fb_w * 0.5 / view_.scale, hh = view_.fb_h * 0.5 / view_.scale;
   const Rect vis{static_cast<Dbu>(view_.cx - hw), static_cast<Dbu>(view_.cy - hh), static_cast<Dbu>(view_.cx + hw),
                  static_cast<Dbu>(view_.cy + hh)};
-  const std::pair key((pins ? 1u : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) | (pg ? 16 : 0) |
+  const std::tuple key((pins ? 1u : 0) | (wires ? 2 : 0) | (vias ? 4 : 0) | (ndr_only ? 8 : 0) | (pg ? 16 : 0) |
                             (obs ? 32 : 0) | (obs && close ? 64 : 0),
-                      wires || pg || obs ? layers.visible_mask() : LayerSet::Mask());
+                      wires || vias || pg || obs ? layers.visible_mask() : LayerSet::Mask(), via_shapes, vias ? tech ? tech->via_types.get() : nullptr : nullptr);
   const auto want_routes = wires || vias ? routes : nullptr;
   auto covers = [&](const Rect& w) {
     return w.xlo <= vis.xlo && w.ylo <= vis.ylo && w.xhi >= vis.xhi && w.yhi >= vis.yhi;
@@ -1017,6 +1021,7 @@ void App::request_detail_if_needed() {
   o.routes = want_routes;
   o.pg = pg;
   o.via_types = tech ? tech->via_types : nullptr;
+  o.via_shapes = via_shapes;
   o.obs = obs;
   o.cell_obs = close;
   pending_detail_ = o;
@@ -1044,6 +1049,7 @@ void App::update_selection_geometry() {
   sel_built_ = selection;
   sel_version_ = snap->version();
   selected_wires.clear();
+  selected_vias.clear();
   fly_lines = fly_lines_left_out = 0;
   std::vector<Instance> rects, wires, guides, marks;
   const std::uint32_t rs = style::make(LayerSet::kStdCells);
@@ -1083,6 +1089,12 @@ void App::update_selection_geometry() {
         per[static_cast<std::size_t>(i)].layer = i;
         selected_wires.push_back(per[static_cast<std::size_t>(i)]);
       }
+    std::map<std::int32_t, std::size_t> types;
+    if (routes)
+      for (const RouteShapes::Via& v : routes->vias(selection.id))
+        for (std::size_t l = v.lo; l < v.hi; l = v.type() >= 0 ? v.hi : l + 1)
+          if (const std::int32_t t = routes->via_type(v, l); t >= 0) ++types[t];
+    selected_vias.assign(types.begin(), types.end());
     if (wires.empty()) fly_lines = guides.size();
     if (clicked_wire) wires.push_back(*clicked_wire);  // last: drawn in the selection color
     for (Id p : snap->net_pins(selection.id)) add_pin(p);
@@ -1115,6 +1127,7 @@ void App::update_several_geometry() {
     }
     several_totals = v->totals;
     selected_wires.clear();
+    selected_vias.clear();
     fly_lines = fly_lines_left_out = 0;
     nets_without_wires = h.nets_without_wires;
     nets_without_lines = h.nets_without_lines;
@@ -1399,7 +1412,15 @@ void App::render() {
           r.draw_segments(BufferId::Wires, lb[l], lb[l + 1] - lb[l], s);
       DrawStyle m = st;
       m.alpha = 0.9f;
-      if (layers.wires_on()) r.draw_rects(BufferId::Vias, 0, r.size(BufferId::Vias), m);
+      if (layers.visible(LayerSet::kVias)) {
+        // With the metal of layers that are off, too: a via is shown whole.
+        DrawStyle v = m;
+        v.visible_mask.set();
+        v.fill_alpha = 0.7f;
+        v.border_px = std::max(1.0f, ui_scale * 0.75f);
+        v.alpha = overflow_on() ? 0.3f : 0.9f;
+        r.draw_rects(BufferId::Vias, 0, r.size(BufferId::Vias), v);
+      }
       if (row_px >= 10) r.draw_rects(BufferId::Pins, 0, r.size(BufferId::Pins), m);
     }
     // The overflow view needs its layers on, so it goes over their wires.

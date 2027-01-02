@@ -27,6 +27,7 @@
 #include "hermes/route/global_router.hpp"
 #include "hermes/route/pin_access.hpp"
 #include "hermes/route/tracks.hpp"
+#include "hermes/route/via_choice.hpp"
 #include "../src/route/net_tree.hpp"
 
 using namespace hermes;
@@ -3173,6 +3174,85 @@ void test_typed_vias() {
   CHECK(threw);
 }
 
+// The type of each via of the router: the ordinary one of its cut layer, or on
+// a pin that is too narrow for that, one that fits.
+void test_via_choice() {
+  Design d("choice");
+  d.set_die({0, 0, 40000, 40000});
+  d.set_row_height(1000);
+  std::vector<RoutingLayer> ls;
+  std::vector<TrackGrid> ts;
+  for (int i = 0; i < 4; ++i) {
+    RoutingLayer m;
+    m.name = "M" + std::to_string(i + 1);
+    m.dir = i % 2 ? LayerDir::Vertical : LayerDir::Horizontal;
+    m.pitch = 200;
+    m.width = 80;
+    ls.push_back(m);
+    for (const LayerDir dir : {LayerDir::Horizontal, LayerDir::Vertical}) ts.push_back({i, dir, 0, 200, 201});
+  }
+  d.set_routing_layers(ls);
+  d.set_tracks(ts);
+  const Rect cut{-40, -40, 40, 40}, h{-80, -40, 80, 40}, v{-40, -80, 40, 80};
+  ViaTypes t;
+  t.set_cut_layers({{"V1", 0, 1, -1, {}}, {"V2", 1, 2, -1, {}}, {"V3", 2, 3, -1, {}}});
+  const auto add = [&](const char* name, std::int32_t lo, std::vector<Rect> cuts, Rect below, Rect above, bool def, ViaSource s) {
+    return t.add({.name = name, .source = s, .is_default = def, .cut_layer = lo, .cuts = std::move(cuts), .pads = {{lo, below}, {lo + 1, above}}});
+  };
+  constexpr auto L = ViaSource::Lef, G = ViaSource::Generated, D = ViaSource::Def;
+  add("two", 0, {cut, {120, -40, 200, 40}}, {-80, -40, 240, 40}, {-40, -80, 200, 80}, true, L);  // two cuts
+  add("across", 0, {cut}, h, h, true, L);                                                   // M2 runs the other way
+  add("power", 0, {cut}, v, v, false, D);
+  const std::int32_t tall = add("tall", 0, {cut}, v, v, false, G);
+  const std::int32_t wide = add("wide", 0, {cut}, h, v, false, G);
+  const std::int32_t big = add("big", 1, {cut}, {-40, -100, 40, 100}, h, true, L);  // DEFAULT goes before less metal
+  add("small", 1, {cut}, v, h, false, L);
+  const ViaChoice c(t, d.routing_layers(), 1000);
+  CHECK(std::ranges::equal(c.ordinary(), std::vector<std::int32_t>{wide, big, -1, -1}));
+  CHECK(c.depends_on_pins() && c.at_pin(0).size() == 2 && c.at_pin(0)[0].type == wide && c.at_pin(0)[1].type == tall);
+  CHECK(ViaChoice().ordinary().empty() && !ViaChoice().depends_on_pins() && ViaChoice(d).ordinary().empty());
+
+  auto shapes = std::make_shared<PinShapes>();
+  shapes->add(std::vector<PinShapes::Box>{{-50, -500, 50, 500, 0}});  // too narrow for "wide"
+  shapes->add(std::vector<PinShapes::Box>{{-500, -50, 500, 50, 0}});
+  shapes->add(std::vector<PinShapes::Box>{{-50, -50, 50, 50, 0}});    // for both
+  d.set_pin_shapes(shapes);
+  const Id net = d.add_net("n");
+  const Point at[] = {{2000, 2000}, {30000, 24000}, {12000, 34000}};
+  for (std::int32_t i = 0; i < 3; ++i) {
+    const Id cell = d.add_cell("c" + std::to_string(i), 100, 1000);
+    d.move_cell(cell, at[i]);
+    d.set_pin_shape(d.connect(cell, net, "A", {0, 0}), i);
+  }
+  d.flush();
+  GlobalRouter plain(opts_no_m1());
+  const auto res = plain.route(d);
+  const auto before = plain.shapes(d);
+  CHECK(before && before->via_type(before->vias(net)[0], 0) == -1);
+  d.set_via_types(std::make_shared<ViaTypes>(t));
+  d.flush();
+  GlobalRouter r(opts_no_m1());
+  CHECK(r.route(d).vias == res.vias);
+  const auto s = r.shapes(d);
+  CHECK(s && s->num_wires() == before->num_wires());
+  std::size_t on_pin = 0, vias = 0;
+  for (const ViaStack& q : s->vias(net)) {
+    vias += q.count();
+    for (std::size_t l = q.lo; l < q.hi; ++l) {
+      const bool narrow = l == 0 && std::abs(q.x - at[0].x) <= 50 && std::abs(q.y - at[0].y) <= 500;
+      on_pin += narrow;
+      CHECK(s->via_type(q, l) == (narrow ? tall : l == 0 ? wide : l == 1 ? big : -1));
+      CHECK(!narrow || (q.type() == tall && q.count() == 1));
+    }
+  }
+  CHECK(on_pin == 1 && vias == res.vias);
+  // The same in the wires that files get.
+  const auto w = r.wires(d, true);
+  std::vector<ViaStack> stored;
+  w->each(w->find(net), [](const WireShape&, WireStatus) {}, [&](const ViaStack& q, WireStatus) { stored.push_back(q); });
+  CHECK(std::ranges::equal(stored, s->vias(net)));
+}
+
 // Wires longer than one record holds are one wire everywhere.
 void test_long_wires() {
   const std::int32_t m = PackedWire::kMaxLength;
@@ -3653,6 +3733,7 @@ int main(int argc, char** argv) {
       {"connected_by_place", test_connected_by_place},
       {"many_layers", test_many_layers},
       {"typed_vias", test_typed_vias},
+      {"via_choice", test_via_choice},
       {"long_wires", test_long_wires},
       {"wire_widths", test_wire_widths},
       {"shapes_match_routes", test_shapes_match_routes},

@@ -486,7 +486,7 @@ void Session::poll() {
   if (out && out->undo) undo_.push_back(std::move(out->undo));  // also if it was cancelled too late
   if (out && out->via_types_changed && tech_) {
     auto t = std::make_shared<TechInfo>(*tech_);
-    t->via_types = design_->via_types();
+    set_via_types(*t, *design_);
     tech_ = std::move(t);
   }
   if (out && st == JobState::Done) {

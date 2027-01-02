@@ -662,9 +662,17 @@ metal on the layers below and above, with its name, resistance and source.
   cuts of their array; a `PATTERN` that leaves some out is not applied (warning).
 * **A placed via** is a point and the number of its type. New types are added at
   the end, so numbers stay. Types that nothing uses are kept.
-* **The global router** still makes stacks without a type: a point, the lowest and the
-  highest layer. The same 12 bytes also hold the type of a via that has one
-  (`ViaStack::type()`, up to 262,143 types with 7 layer bits).
+* **The global router** makes stacks: a point, the lowest and the highest layer, and 18
+  bits for a type (`ViaStack::type()`, up to 262,143 types with 7 layer bits). Every via
+  has a type, but most need not store it (`route/via_choice.hpp`): each cut layer has an
+  **ordinary** type, and a stack without a type is that one on every cut layer
+  (`RouteShapes::via_type()`). It is the type with one cut and its metal along both
+  layers' directions; among several, the LEF's `DEFAULT` one, then one that keeps the
+  rules, then the one with the least metal. Where a stack starts on a pin that the
+  ordinary type's metal would stick out of, and another one-cut type fits inside, that
+  type is stored with the via. Types do not change wires, overflow or the via count, and
+  timing takes via resistance per cut layer as before. The GUI and the DEF writer use the
+  same types. Vias of wide (non-default rule) wires get the same types as others.
 * **In a design file** the table is the section `via.types`. Older files load: their
   power/ground via types come without cuts and with the source "unknown". Older
   versions of hermes can read new files.
@@ -1470,6 +1478,7 @@ summary with map buttons), an optional **Console**, an optional
   tile rows in view with one instanced draw each, plus macros and I/O pins,
   and (3) a **detail** window around the view: pins on zoom-in, and wires and
   vias of the visible layers, built in the background and replaced as you pan.
+  Vias are drawn with their cuts and metal once a cut is 2 pixels wide, else as dots.
 * **Frames don't depend on design size.** Geometry goes to the GPU once per
   scene; a frame sets the view and issues a few dozen instanced draws. When
   nothing changes the app sleeps (no busy loop).
@@ -1496,9 +1505,15 @@ capacitance, and tracks. They come from the technology LEF (or a Bookshelf
 `.route` file) and the DEF `TRACKS`; `*` marks a value hermes derived and `-` one
 the design does not give.
 
-**Wires** (key W, `layer wires off`) hides the wires and vias of all layers but
+**Wires** (key W, `layer wires off`) hides the wires of all layers but
 leaves the layers on, to see only the overflow or the tracks. A selected net stays
 highlighted.
+
+**Vias** (`layer vias on`) draws the vias of the layers that are on, or of all layers if
+none is: the cuts in white and the metal below and above in the layers' colors, at the
+real size of the via's type. It does not depend on the Wires switch. With PG on, it adds
+the cuts of power/ground vias. Zoomed out, and in designs without via types (Bookshelf), a
+via is a dot. A click on a via selects its net; the inspector lists the net's via types.
 
 **Tracks** (`layer tracks on`) draws the preferred-direction tracks of the
 visible routing layers once they are a few pixels apart. A design without

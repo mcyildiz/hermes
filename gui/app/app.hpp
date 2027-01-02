@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "assist/ai_host.hpp"
@@ -139,6 +140,8 @@ class App final : public ViewApi {
     bool ndr = false;
   };
   std::vector<LayerWires> selected_wires;
+  /// Vias of the selected net: type (TechInfo::via_types), how many.
+  std::vector<std::pair<std::int32_t, std::size_t>> selected_vias;
   /// Fly lines of the selected net (it is not routed), and those over the limit.
   std::size_t fly_lines = 0, fly_lines_left_out = 0;
   std::vector<HeatmapEntry> heatmaps;
@@ -293,7 +296,7 @@ class App final : public ViewApi {
   std::uint64_t pending_detail_version_ = 0;
   bool detail_pending_ = false;
   bool view_changed_ = false;     ///< Camera or filter moved; update() has not seen it yet.
-  std::pair<unsigned, LayerSet::Mask> detail_layers_key_;
+  std::tuple<unsigned, LayerSet::Mask, LayerMask, const ViaTypes*> detail_layers_key_;
   bool pin_density_wanted_ = false;
   // Selection geometry.
   Selection sel_built_;

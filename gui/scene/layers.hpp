@@ -5,7 +5,7 @@
 // Fixed layers come first (die, rows, cells, macros, pins, ...), then one
 // layer per routing (metal) layer of the design's stack, then vias, the
 // GCell grid, the tracks (drawn for the visible routing layers, in their colors)
-// Wires, one switch for the wires and vias of all routing layers, and PG and
+// Wires, one switch for the wires of all routing layers, and PG and
 // Obstructions, one each for the power/ground metal and the cells' obstructions
 // (LEF OBS) on the visible routing layers. Each layer has a color, a visible flag and a selectable flag;
 // picking ignores layers that are hidden or not selectable. Rows, routing
@@ -69,7 +69,8 @@ class LayerSet {
   Mask visible_mask() const;
   /// Of the routing layers only.
   LayerMask visible_metals() const;
-  /// Wires and vias are drawn and picked (on their own layers' terms). Off:
+  /// Wires are drawn and picked (on their own layers' terms; vias have their
+  /// own switch). Off:
   /// the layers stay on for the overflow view and the tracks.
   bool wires_on() const { return visible(kWires); }
   bool any_metal_visible() const;

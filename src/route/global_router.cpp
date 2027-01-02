@@ -4,6 +4,7 @@
 #include "short_wires.hpp"
 #include "wire_parts.hpp"
 #include "hermes/route/pin_access.hpp"
+#include "hermes/route/via_choice.hpp"
 #include "net_tree.hpp"
 
 #include <algorithm>
@@ -2625,6 +2626,61 @@ WireShape shape_of(const WireSegment& w, Point o) {
 }
 ViaStack shape_of(const ViaShape& v, Point o) {
   return {static_cast<std::int32_t>(v.at.x - o.x), static_cast<std::int32_t>(v.at.y - o.y), v.from, v.to, v.type};
+}
+
+/// f(via, its index in r.vias) for the vias of a net. Where a stack starts on a
+/// pin and the ordinary type does not fit inside, its lowest via comes alone,
+/// with the type that does.
+template <class F>
+void typed_vias(const Design& d, const GlobalRouter::State& s, const ViaChoice& choice, Id net, const LocalRoute& r, F&& f) {
+  const PinShapes* const shapes = choice.depends_on_pins() && s.stack().source == "lef" ? d.pin_shapes().get() : nullptr;
+  if (!shapes) {
+    for (std::size_t i = 0; i < r.vias.size(); ++i) f(r.vias[i], i);
+    return;
+  }
+  struct Low {
+    Point at;
+    std::uint32_t via;
+    std::int32_t layer, type = -2;  // -2: not on a pin
+  };
+  thread_local std::vector<Low> low;
+  thread_local std::vector<std::int32_t> type;
+  low.clear();
+  for (std::size_t i = 0; i < r.vias.size(); ++i)
+    if (const ViaShape& v = r.vias[i]; v.type < 0 && !choice.at_pin(static_cast<std::size_t>(v.from)).empty()) low.push_back({v.at, static_cast<std::uint32_t>(i), v.from});
+  const auto by_x = [](const Low& a, const Low& b) { return a.at.x < b.at.x; };
+  std::sort(low.begin(), low.end(), by_x);
+  type.assign(r.vias.size(), -1);
+  if (!low.empty())
+    for (Id p : d.net_pins(net)) {
+      const std::int32_t q = d.pin(p).shape;
+      if (q < 0) continue;
+      const Point at = pin_location(d, p);
+      for (const PinShapes::Box& b : shapes->of(q)) {
+        const Rect box{at.x + b.xlo, at.y + b.ylo, at.x + b.xhi, at.y + b.yhi};
+        for (auto v = std::lower_bound(low.begin(), low.end(), Low{{box.xlo, 0}, 0, 0}, by_x); v != low.end() && v->at.x <= box.xhi; ++v) {
+          if (v->layer != b.layer || v->at.y < box.ylo || v->at.y > box.yhi || v->type == -1) continue;
+          const auto options = choice.at_pin(static_cast<std::size_t>(b.layer));
+          const auto fits = [&](const ViaChoice::Option& o) {
+            return v->at.x + o.metal.xlo >= box.xlo && v->at.y + o.metal.ylo >= box.ylo && v->at.x + o.metal.xhi <= box.xhi && v->at.y + o.metal.yhi <= box.yhi;
+          };
+          // The ordinary one (-1) wins over any other, whichever rectangle of the pin it is in.
+          const auto o = std::find_if(options.begin(), options.end(), fits);
+          if (o == options.end()) continue;
+          v->type = o == options.begin() ? -1 : v->type < 0 ? o->type : v->type;
+          type[v->via] = v->type;
+        }
+      }
+    }
+  for (std::size_t i = 0; i < r.vias.size(); ++i) {
+    if (type[i] < 0) {
+      f(r.vias[i], i);
+      continue;
+    }
+    ViaShape v = r.vias[i];
+    f(ViaShape{v.at, v.from, v.from + 1, type[i]}, i);
+    if (++v.from < v.to) f(v, i);
+  }
 }
 LayerDirections directions(const LayerStack& stack) {
   LayerDirections v;
@@ -6023,6 +6079,7 @@ std::shared_ptr<const StoredWires> GlobalRouter::wires(const Design& design, boo
   const Point from = s.stored ? s.stored->from() : Point{s.grid().region().xlo, s.grid().region().ylo};
   const LayerDirections vertical = s.stored ? s.stored->vertical() : directions(s.stack());
   std::vector<StoredWires> parts((nn + kBlock - 1) / kBlock, StoredWires(from, vertical));
+  const ViaChoice choice(design);
   par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
     StoredWires& out = parts[b];
     std::vector<WireStatus> w, v;
@@ -6041,7 +6098,7 @@ std::shared_ptr<const StoredWires> GlobalRouter::wires(const Design& design, boo
       forms.resize(w.size());
       out.begin_net(net, s.place[n]);
       for (std::size_t i = 0; i < w.size(); ++i) out.add(shape_of(r.wires[i], from), w[i], forms[i]);
-      for (std::size_t i = 0; i < v.size(); ++i) out.add(shape_of(r.vias[i], from), v[i]);
+      typed_vias(design, s, choice, net, r, [&](const ViaShape& q, std::size_t i) { out.add(shape_of(q, from), v[i]); });
       if (h != 0)
         for (const WirePatch& q : s.stored->patches(s.stored->find(net)))
           if (wire_kept(q.status)) out.add(q);
@@ -6128,6 +6185,7 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
   };
   std::vector<Part> parts((nn + kBlock - 1) / kBlock);
   std::vector<StoredWires> stores(parts.size(), StoredWires(from, vertical));
+  const ViaChoice choice(design);
   par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
     Part& p = parts[b];
     std::vector<WireStatus> w, v;
@@ -6184,8 +6242,9 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
       forms.resize(w.size());
       for (std::size_t i = 0; i < w.size(); ++i)
         if (whole || wire_kept(w[i])) stores[b].add(shape_of(r.wires[i], from), w[i], forms[i]);
-      for (std::size_t i = 0; i < v.size(); ++i)
-        if (whole || wire_kept(v[i])) stores[b].add(shape_of(r.vias[i], from), v[i]);
+      typed_vias(design, s, choice, net, r, [&](const ViaShape& q, std::size_t i) {
+        if (whole || wire_kept(v[i])) stores[b].add(shape_of(q, from), v[i]);
+      });
       if (s.hold_of(net) != 0)
         for (WirePatch q : s.stored->patches(s.stored->find(net))) {
           if ((s.hold_of(net) & kWhole) == 0 && !wire_kept(q.status)) continue;  // outdated
@@ -6424,6 +6483,8 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
   out->stack_ = stack;
   out->grid_ = grid;
   out->vertical_ = directions(stack);
+  const ViaChoice choice = stack.source == "lef" ? ViaChoice(design) : ViaChoice();
+  out->ordinary_vias_.assign(choice.ordinary().begin(), choice.ordinary().end());
   out->wire_begin_.assign(nn + 1, 0);
   out->via_begin_.assign(nn + 1, 0);
   const Point o{grid.region().xlo, grid.region().ylo};
@@ -6440,7 +6501,7 @@ std::shared_ptr<const RouteShapes> GlobalRouter::shapes(const Design& design) co
         pack_wire(shape_of(w, o), out->vertical_, [&](const PackedWire& q) { p.wires.push_back(q); });
         ++p.per_layer[static_cast<std::size_t>(w.layer)];
       }
-      for (const ViaShape& v : r.vias) p.vias.push_back(shape_of(v, o));
+      typed_vias(design, s, choice, static_cast<Id>(n), r, [&](const ViaShape& v, std::size_t) { p.vias.push_back(shape_of(v, o)); });
       if (const std::uint8_t h = s.hold_of(static_cast<Id>(n)); h != 0 && s.stored->has_patches())
         for (const WirePatch& q : s.stored->patches(s.stored->find(static_cast<Id>(n)))) {
           if ((h & kWhole) == 0 && !wire_kept(q.status)) continue;

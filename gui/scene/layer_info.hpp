@@ -14,6 +14,11 @@ namespace hermes::gui {
 
 /// Fills TechInfo's rules, tracks and die (stack must be set).
 void add_layer_rules(TechInfo& t, const Design& d);
+/// Only its via types and cut sizes: after new types were made.
+void set_via_types(TechInfo& t, const Design& d);
+
+/// DetailOptions::via_shapes for a zoom: the cuts are at least 2 pixels.
+LayerMask visible_cuts(const TechInfo& t, double px_per_dbu);
 
 /// Table of each layer's default width, spacing, pitch, RC and tracks.
 /// `only`: one layer name ("" = all; an unknown name gives an empty string).

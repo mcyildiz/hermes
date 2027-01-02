@@ -33,7 +33,7 @@ static_assert(sizeof(WireSegment) == 40);  // width sits in what was padding
 struct ViaShape {
   Point at;
   int from = 0, to = 0;  ///< Layers (from < to): one via per cut in between.
-  std::int32_t type = -1;  ///< Index into Design::via_types(); -1: not chosen.
+  std::int32_t type = -1;  ///< Index into Design::via_types(); -1: the ordinary one of each cut layer (ViaChoice).
   std::size_t count() const { return static_cast<std::size_t>(to - from); }
 };
 
@@ -64,6 +64,11 @@ class RouteShapes {
   /// Empty for a net without a route.
   WireRange wires(Id net) const { return {slice(wires_, wire_begin_, net), vertical_}; }
   std::span<const Via> vias(Id net) const { return slice(vias_, via_begin_, net); }
+  /// The type (index into Design::via_types()) that `v` is between routing
+  /// layers `lower` and `lower` + 1; -1: the design has none there.
+  std::int32_t via_type(const Via& v, std::size_t lower) const {
+    return v.type() >= 0 ? v.type() : lower < ordinary_vias_.size() ? ordinary_vias_[lower] : -1;
+  }
 
   /// Width of a wire with WireShape::own_rule; `it`: from wires().
   std::int32_t own_width(const WireRange::iterator& it) const {
@@ -102,6 +107,7 @@ class RouteShapes {
   std::vector<PackedWire> wires_;
   std::size_t num_wires_ = 0;
   std::vector<Via> vias_;
+  std::vector<std::int32_t> ordinary_vias_;  // ViaChoice::ordinary()
   std::vector<std::pair<std::uint32_t, std::int32_t>> widths_;  // ascending: place in wires_, width
   std::vector<Patch> patches_;  // by net
   std::vector<std::size_t> per_layer_;

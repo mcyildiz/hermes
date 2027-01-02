@@ -358,7 +358,13 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
     }
   }
 
-  // The router's wires and vias that meet the window.
+  // Vias of the layers that are on; of all if none is.
+  const bool any_metal = (o.layer_mask >> LayerSet::kFirstMetal).any();
+  const auto via_on = [&](std::size_t lower) {
+    const auto dl = static_cast<std::size_t>(metal_display_layer(static_cast<int>(lower)));
+    return !any_metal || o.layer_mask[dl] || (dl + 1 < o.layer_mask.size() && o.layer_mask[dl + 1]);
+  };
+  // The routes' wires and vias that meet the window.
   if (o.routes && (o.wires || o.vias)) {
     const RouteShapes& R = *o.routes;
     const Point org{R.grid().region().xlo, R.grid().region().ylo};
@@ -366,8 +372,10 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
     constexpr std::size_t kBlocks = 64;
     const std::size_t bs = (nn + kBlocks - 1) / kBlocks;
     struct Part {
-      std::vector<Instance> wires, vias;
+      std::vector<Instance> wires;
       std::vector<Id> nets;
+      std::vector<std::pair<Instance, Id>> vias;
+      std::size_t num_vias = 0;
       std::size_t hit = 0;
     };
     std::vector<Part> parts(kBlocks);
@@ -377,7 +385,8 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
       for (std::size_t i = b * bs; i < e; ++i) {
         const Id net = static_cast<Id>(i);
         const auto ws = R.wires(net);
-        if (ws.empty() || s.net(net).removed) continue;
+        const auto vs = R.vias(net);
+        if ((ws.empty() && vs.empty()) || s.net(net).removed) continue;
         const Id rule = s.net(net).rule;
         if (o.only_ndr && rule == kInvalidId) continue;
         const std::size_t before = p.wires.size() + p.vias.size();
@@ -393,10 +402,28 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
           for (const RouteShapes::Patch& q : R.patches(net)) put(q.layer, [&] { return patch_instance(R, sc, q); });
         }
         if (o.vias)
-          for (const RouteShapes::Via& v : R.vias(net)) {
-            const float x = sc.fx(org.x + v.x), y = sc.fy(org.y + v.y);
+          for (const RouteShapes::Via& v : vs) {
+            const Point at{org.x + v.x, org.y + v.y};
+            const float x = sc.fx(at.x), y = sc.fy(at.y);
             if (x < wx0 || x > wx1 || y < wy0 || y > wy1) continue;
-            p.vias.push_back({x, y, 2.0f, static_cast<float>(v.hi), style::make(LayerSet::kVias, style::kMarker)});
+            bool dot = false;
+            for (std::size_t l = v.lo; l < v.hi; ++l) {
+              if (!via_on(l)) continue;
+              ++p.num_vias;
+              const std::int32_t type = o.via_types && o.via_shapes[l] ? R.via_type(v, l) : -1;
+              if (type < 0 || static_cast<std::size_t>(type) >= o.via_types->size() || (*o.via_types)[type].cuts.empty()) {
+                dot = true;
+                continue;
+              }
+              const ViaType& t = (*o.via_types)[type];
+              const auto put = [&](const Rect& b, std::uint32_t st) {
+                p.vias.push_back({{sc.fx(at.x + b.xlo), sc.fy(at.y + b.ylo), sc.fx(at.x + b.xhi), sc.fy(at.y + b.yhi), st}, net});
+              };
+              for (const ViaType::Pad& q : t.pads) put(q.box, style::make(metal_display_layer(q.layer)));
+              for (const Rect& c : t.cuts) put(c, style::make(LayerSet::kVias));
+              if (v.type() >= 0) break;  // the whole via
+            }
+            if (dot) p.vias.push_back({{x, y, 2.0f, 0.0f, style::make(LayerSet::kVias, style::kMarker)}, net});
           }
         p.hit += p.wires.size() + p.vias.size() > before;
       }
@@ -405,18 +432,27 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
     for (const Part& p : parts) {
       tw += p.wires.size();
       tv += p.vias.size();
+      d.num_vias += p.num_vias;
       d.nets += p.hit;
     }
     d.truncated = tw > o.max_segments || tv > o.max_segments;
     d.wires.reserve(std::min(tw, o.max_segments));
     d.wire_nets.reserve(std::min(tw, o.max_segments));
-    d.vias.reserve(std::min(tv, o.max_segments));
+    // The metal by layer, cuts and dots on top of it all.
+    constexpr std::size_t kLast = LayerSet::kMaxLayers;
+    const auto place = [](const Instance& i) { const int l = style::layer_of(i.style); return l == LayerSet::kVias ? kLast : static_cast<std::size_t>(l); };
+    std::array<std::size_t, kLast + 1> at{};
+    for (const Part& p : parts)
+      for (const auto& v : p.vias) ++at[place(v.first)];
+    for (std::size_t sum = 0; std::size_t& a : at) sum += std::exchange(a, sum);
+    d.vias.resize(std::min(tv, o.max_segments));
+    d.via_nets.resize(d.vias.size());
     for (const Part& p : parts) {
       const auto nw = static_cast<std::ptrdiff_t>(std::min(o.max_segments - d.wires.size(), p.wires.size()));
       d.wires.insert(d.wires.end(), p.wires.begin(), p.wires.begin() + nw);
       d.wire_nets.insert(d.wire_nets.end(), p.nets.begin(), p.nets.begin() + nw);
-      const auto nv = static_cast<std::ptrdiff_t>(std::min(o.max_segments - d.vias.size(), p.vias.size()));
-      d.vias.insert(d.vias.end(), p.vias.begin(), p.vias.begin() + nv);
+      for (const auto& [v, net] : p.vias)
+        if (const std::size_t k = at[place(v)]++; k < d.vias.size()) d.vias[k] = v, d.via_nets[k] = net;
     }
   }
   // Power/ground rectangles that meet the window: a count per block and
@@ -462,6 +498,30 @@ std::shared_ptr<Detail> build_detail(const Scene& sc, const DetailOptions& o) {
         if (k < d.pg.size()) d.pg[k] = {sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(l, style::kPgMetal)};
       });
     });
+  }
+  // The cuts of power/ground vias, where they are large enough to see.
+  if (o.vias && o.pg && o.via_types && o.via_shapes.any()) {
+    const auto& pv = o.pg->vias;
+    constexpr std::size_t kBlock = std::size_t{1} << 14;
+    std::vector<std::vector<Instance>> parts((pv.size() + kBlock - 1) / kBlock);
+    par::parallel_for_each(0, parts.size(), [&](std::size_t b) {
+      for (std::size_t i = b * kBlock, e = std::min(pv.size(), i + kBlock); i < e; ++i) {
+        const ViaType& t = (*o.via_types)[pv[i].type];
+        const Point at = pv[i].at;
+        const auto moved = [&](const Rect& r) { return Rect{at.x + r.xlo, at.y + r.ylo, at.x + r.xhi, at.y + r.yhi}; };
+        const std::int32_t lo = t.lower();
+        if (lo < 0 || !o.via_shapes[static_cast<std::size_t>(lo)] || !via_on(static_cast<std::size_t>(lo))) continue;
+        if (std::ranges::none_of(t.pads, [&](const ViaType::Pad& p) { return moved(p.box).overlaps(w); })) continue;
+        for (const Rect& c : t.cuts)
+          if (const Rect r = moved(c); r.overlaps(w)) parts[b].push_back({sc.fx(r.xlo), sc.fy(r.ylo), sc.fx(r.xhi), sc.fy(r.yhi), style::make(LayerSet::kVias)});
+      }
+    });
+    for (const auto& p : parts) {
+      const std::size_t n = std::min(p.size(), o.max_segments - std::min(o.max_segments, d.vias.size()));
+      d.truncated = d.truncated || n < p.size();
+      d.vias.insert(d.vias.end(), p.begin(), p.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+    d.via_nets.resize(d.vias.size(), kInvalidId);
   }
   // Obstructions that meet the window: one task per block of macros or tile
   // row of std cells, then sorted by layer.
@@ -768,6 +828,18 @@ PickResult pick(const PickContext& ctx, Point p) {
       }
     }
     if (r.kind != PickResult::Kind::None) return r;
+  }
+
+  // Vias: the one on top.
+  if (ctx.detail && L.pickable(LayerSet::kVias)) {
+    const auto& v = ctx.detail->vias;
+    for (std::size_t i = v.size(); i-- > 0;) {
+      if (ctx.detail->via_nets[i] == kInvalidId) continue;
+      const bool dot = (v[i].style & style::kMarker) != 0;
+      const double x0 = v[i].x0, y0 = v[i].y0, x1 = dot ? x0 : v[i].x1, y1 = dot ? y0 : v[i].y1;
+      const double grow = dot ? tol : std::max(0.0, tol - std::min(x1 - x0, y1 - y0)) * 0.5;
+      if (px >= x0 - grow && px <= x1 + grow && py >= y0 - grow && py <= y1 + grow) return {PickResult::Kind::Net, ctx.detail->via_nets[i]};
+    }
   }
 
   r = pick_metal(ctx, p, tol);

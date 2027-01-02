@@ -208,7 +208,7 @@ An `.hdb` saved by an old version may lack newer data, such as pin shapes. Load 
 
 ### Wires in files {#wire-files k="def nets routed fixed cover wires vias read write save global_wires routed def signal"}
 
-Hermes reads the wires and vias of `NETS` in a DEF, with their status: `FIXED` and `COVER` become `fixed`, `ROUTED` becomes `detailed`. `save x.def` and `save x.hdb` write both kinds, and reading the file again gives the same wires. Wires of the global router are left out, since `global_route` makes them again. To keep them, too:
+Hermes reads the wires and vias of `NETS` in a DEF, with their status: `FIXED` and `COVER` become `fixed`, `ROUTED` becomes `detailed`. `save x.def` and `save x.hdb` write both kinds, and reading the file again gives the same wires. Wires of the global router are left out, since `global_route` makes them again. An `.hdb` keeps them only for nets that also have detailed or fixed wires. To keep them all:
 
 ```
 save x.hdb hdb.global_wires=true

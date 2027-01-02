@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <sstream>
 
 #include "hermes/config/declare.hpp"
@@ -353,6 +354,10 @@ class HdbWriter final : public Writer {
     so.compress = o.get_bool("hdb.compress", true);
     so.note = o.get("hdb.note");
     if (o.get_bool("hdb.wires", true)) so.wires = wires;
+    // As in a DEF: also those of nets that have other wires, too.
+    std::optional<StoredWires> ours;
+    if (so.wires && !o.get_bool("hdb.global_wires", false) && so.wires->totals().nets[static_cast<std::size_t>(WireStatus::Global)] > 0)
+      so.wires = &ours.emplace(so.wires->without_global());
     save_design(d, path, so);
   }
   bool takes_wires() const override { return true; }

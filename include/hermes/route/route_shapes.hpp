@@ -34,6 +34,7 @@ struct ViaShape {
   Point at;
   int from = 0, to = 0;  ///< Layers (from < to): one via per cut in between.
   std::int32_t type = -1;  ///< Index into Design::via_types(); -1: not chosen.
+  std::size_t count() const { return static_cast<std::size_t>(to - from); }
 };
 
 /// How full the tracks of each layer are.

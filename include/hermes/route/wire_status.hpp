@@ -159,7 +159,11 @@ class StoredWires {
   void set_place(std::size_t i, std::uint64_t place) { d_.nets[i].place = place; }
   void set_net(std::size_t i, Id net) { d_.nets[i].net = net; }
   /// Net i of another one; `only_kept`: without the wires that are not kept.
-  void add_net(const StoredWires& o, std::size_t i, bool only_kept);
+  void add_net(const StoredWires& o, std::size_t i, bool only_kept) { add_net(o, i, only_kept ? wire_kept : nullptr); }
+  /// Only those whose status `want` takes; null: all.
+  void add_net(const StoredWires& o, std::size_t i, bool (*want)(WireStatus));
+  /// Those that are not Global.
+  StoredWires without_global() const;
   /// Those of `old` that `take` wants (0: no, 1: only what is kept, 2: all),
   /// and all of `parts`, whose nets replace those of `old`. `parts`: in
   /// ascending order, one after the other; each is emptied once it is copied.
@@ -220,6 +224,7 @@ class StoredWires {
   /// How many shapes of a net have each status, of those that are here.
   std::vector<std::size_t> count(Id net) const;
   /// Of all nets: wires, vias and patches by status, and nets with any of it.
+  /// By status; vias: one per cut layer.
   struct Totals {
     std::vector<std::size_t> wires, vias, patches, nets;
   };

@@ -55,6 +55,8 @@ struct ViaStack {
     if (type >= kMaxTypes) throw std::out_of_range("too many via types");
   }
   std::int32_t type() const { return static_cast<std::int32_t>(type_code) - 1; }
+  /// How many vias it is: one per cut layer.
+  std::size_t count() const { return hi - lo; }
   bool operator==(const ViaStack&) const = default;
 };
 

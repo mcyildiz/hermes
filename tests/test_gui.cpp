@@ -1544,6 +1544,20 @@ void test_wire_status() {
   CHECK(!s.routes());  // global wires are not saved, unless asked for
   run({"global_route", "wire_status fixed " + A, "save " + file + " hdb.global_wires=true", "open " + file});
   CHECK(!wires(b).empty() && is(b, WireStatus::Global) && is(a, WireStatus::Fixed));
+  // A net with one fixed wire: its global ones are left out.
+  run({"wire_status global all", "global_route mode=full", "wire_status fixed clicked"});
+  const auto before_save = wires(a);
+  CHECK(before_save.size() >= 12);
+  if (before_save.size() < 12) return;
+  const std::vector<int> one(before_save.begin() + 8, before_save.begin() + 12);
+  run({"save " + file, "open " + file});
+  CHECK(wires(a) == one && wires(b).empty() && is(a, WireStatus::Fixed));
+  run({"global_route", "wire_status fixed " + A});
+  // Vias are counted as global_route does.
+  std::size_t cuts = 0;
+  for (Id n = 0; n < static_cast<Id>(s.snapshot()->num_nets()); ++n)
+    for (std::size_t k : s.wire_status(n).vias) cuts += k;
+  CHECK(cuts == s.last_route()->stats.vias);
   const auto fixed = wires(a);
   run({"place", "global_route"});
   CHECK(std::equal(fixed.begin(), fixed.end(), wires(a).begin()) && s.last_route()->kept.open == 0);

@@ -329,11 +329,13 @@ Session::WireStatusCount Session::wire_status(Id net) const {
   c.vias = c.wires;
   if (const std::size_t i = statuses_ ? statuses_->find(net) : StoredWires::kNone; i != StoredWires::kNone)
     statuses_->each(
-        i, [&](const WireShape&, WireStatus s) { ++c.wires[static_cast<std::size_t>(s)]; }, [&](const ViaStack&, WireStatus s) { ++c.vias[static_cast<std::size_t>(s)]; });
+        i, [&](const WireShape&, WireStatus s) { ++c.wires[static_cast<std::size_t>(s)]; }, [&](const ViaStack& q, WireStatus s) { c.vias[static_cast<std::size_t>(s)] += q.count(); });
   // Wires that are not stored there are global.
   constexpr auto g = static_cast<std::size_t>(WireStatus::Global);
   c.wires[g] += r->wires(net).size() - std::accumulate(c.wires.begin(), c.wires.end(), std::size_t{0});
-  c.vias[g] += r->vias(net).size() - std::accumulate(c.vias.begin(), c.vias.end(), std::size_t{0});
+  std::size_t vias = 0;  // one per cut layer
+  for (const ViaStack& q : r->vias(net)) vias += q.count();
+  c.vias[g] += vias - std::accumulate(c.vias.begin(), c.vias.end(), std::size_t{0});
   return c;
 }
 

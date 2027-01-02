@@ -3465,7 +3465,9 @@ void test_long_wires() {
   CHECK(longest > m && s->num_wires() == w.size() && s->wires(n).size() == w.size());
   r.set_wire_status(d, std::span(&n, 1), WireStatus::Fixed);
   const auto c = r.count_statuses(d, std::span(&n, 1));
-  CHECK(c.wires[2] == w.size() && c.vias[2] == v.size() && pieces(d, r, n) == 1);
+  std::size_t cuts = 0;  // a stack is one via per cut layer
+  for (const ViaShape& q : v) cuts += q.count();
+  CHECK(c.wires[2] == w.size() && c.vias[2] == cuts && pieces(d, r, n) == 1);
 }
 
 // Every wire has a width: the layer's default, or that of the net's rule.

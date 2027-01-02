@@ -520,13 +520,14 @@ class GlobalRouter {
     std::size_t open = 0;       ///< and of the others, those where wires do not connect all pins.
   };
   WiresTaken set_wires(const Design& design, std::shared_ptr<StoredWires> wires);
-  /// The wires to write into a file: all that are not Global (with the Global
-  /// ones of the same net, if they are all as they were when the status was
-  /// set), or all there are. Null: none.
+  /// The wires for a file: all there are, or those of the nets that have others
+  /// than Global ones (StoredWires::without_global() takes the Global ones out).
+  /// Null: none.
   std::shared_ptr<const StoredWires> wires(const Design& design, bool with_global) const;
   /// Nets that have Detailed wires.
   std::size_t detailed_nets() const;
-  /// Wires and vias of nets, by WireStatus.
+  /// Wires and vias of nets, by WireStatus. A stack counts as one via per cut
+  /// layer, as in the results of a route and in a DEF.
   struct StatusCount {
     std::vector<std::size_t> wires, vias;
     std::size_t nets = 0;       ///< With wires.

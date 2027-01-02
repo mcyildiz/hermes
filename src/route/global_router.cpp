@@ -5994,9 +5994,10 @@ GlobalRouter::StatusCount count_picked(const GlobalRouter& router, const GlobalR
           if (!router.has_wires(net) || !net_live(design, net)) continue;
           ++c.nets;
           c.nets_kept += router.has_kept(net);
-          statuses_of(s, net, real_route(design, s, net), w, v);
+          const LocalRoute& r = real_route(design, s, net);
+          statuses_of(s, net, r, w, v);
           t.each(k, false, w.size(), [&](std::size_t i) { ++c.wires[static_cast<std::size_t>(w[i])]; });
-          t.each(k, true, v.size(), [&](std::size_t i) { ++c.vias[static_cast<std::size_t>(v[i])]; });
+          t.each(k, true, v.size(), [&](std::size_t i) { c.vias[static_cast<std::size_t>(v[i])] += r.vias[i].count(); });
         }
         return c;
       },
@@ -6271,18 +6272,18 @@ GlobalRouter::StatusChange GlobalRouter::change_status(const Design& design, std
         p.was.marked.marks.insert(p.was.marked.marks.end(), w.begin(), w.end());
         p.was.marked.marks.insert(p.was.marked.marks.end(), v.begin(), v.end());
       }
-      const auto set = [&](std::vector<WireStatus>& of, std::size_t i, std::size_t& changed) {
+      const auto set = [&](std::vector<WireStatus>& of, std::size_t i, std::size_t& changed, std::size_t count) {
         ++asked;
         const WireStatus now = !mark ? to : mark[&of == &v ? w.size() + i : i];
         if (of[i] == now) return;
         freed = freed || (wire_kept(of[i]) && !wire_kept(now));
         to_global = to_global || now == WireStatus::Global;
         of[i] = now;
-        ++changed;
+        changed += count;
       };
       for (std::size_t q = begin[k]; q < begin[k + 1]; ++q) {
-        picks.each(order[q], false, w.size(), [&](std::size_t i) { set(w, i, wires); });
-        picks.each(order[q], true, v.size(), [&](std::size_t i) { set(v, i, vias); });
+        picks.each(order[q], false, w.size(), [&](std::size_t i) { set(w, i, wires, 1); });
+        picks.each(order[q], true, v.size(), [&](std::size_t i) { set(v, i, vias, r.vias[i].count()); });
       }
       if (asked == 0 || wires + vias == 0) {
         ++(asked == 0 ? p.c.no_wires : p.c.same);
